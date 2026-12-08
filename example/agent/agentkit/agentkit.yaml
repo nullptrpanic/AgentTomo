@@ -11,4 +11,4 @@ launch_types:
   local: {}
 docker_build:
   base_image:
-    builder: golang:1.26.5
+    builder: golang:1.26.10
