@@ -256,10 +256,12 @@ impl Observer {
                 let mut events = if self.client {
                     model.websocket_request(&semantic.bytes)
                 } else {
-                    model.event(std::str::from_utf8(&semantic.bytes).unwrap_or(""))
+                    model.event(&crate::agent::StreamEvent::data(
+                        std::str::from_utf8(&semantic.bytes).unwrap_or(""),
+                    ))
                 };
                 for event in &mut events {
-                    event.data["message_started_unix_ns"] = json!(message.started);
+                    event.message_started_unix_ns = Some(message.started);
                 }
                 context.semantic(events);
             } else {
@@ -324,7 +326,7 @@ pub(in crate::proxy::http) fn observe(
         extensions,
         client,
     );
-    observer.model = message.model_observer();
+    observer.model = message.new_model_observer();
     observer.context = Some(message.clone());
     Box::new(Observed { io, observer })
 }

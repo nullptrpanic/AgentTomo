@@ -2,7 +2,7 @@
 mod body;
 mod io;
 mod streams;
-pub(crate) mod transport;
+pub use agenttomo_core::proxy::transport;
 
 use crate::{
     proxy::{
@@ -18,7 +18,7 @@ use axum::{
     body::Bytes,
     http::{HeaderMap, Method, Request, Response, StatusCode},
 };
-use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use io::{BoxIo, Counters, Metered};
 use serde_json::{Value, json};
@@ -70,6 +70,7 @@ pub struct Inspection {
     streams: Arc<crate::recording::streams::Store>,
     ids: AtomicU64,
     agents: crate::agent::Hub,
+    detector: Arc<dyn crate::agent::ModelDetector>,
     semantic: crate::agent::store::Store,
     semantic_serial: Mutex<()>,
 }
@@ -78,6 +79,16 @@ impl Inspection {
         directory: &Path,
         options: Options,
         agents: crate::agent::Hub,
+    ) -> stdio::Result<Option<Arc<Self>>> {
+        Self::create_with_detector(directory, options, agents, crate::agent::default_detector())
+            .await
+    }
+
+    pub async fn create_with_detector(
+        directory: &Path,
+        options: Options,
+        agents: crate::agent::Hub,
+        detector: Arc<dyn crate::agent::ModelDetector>,
     ) -> stdio::Result<Option<Arc<Self>>> {
         if !options.enabled {
             return Ok(None);
@@ -89,6 +100,7 @@ impl Inspection {
             streams: crate::recording::streams::Store::create(directory, options.streams).await?,
             ids: AtomicU64::new(1),
             agents,
+            detector,
             semantic: crate::agent::store::Store::create(directory).await?,
             semantic_serial: Mutex::new(()),
         })))
@@ -142,29 +154,37 @@ struct Session {
     writes: TaskTracker,
     finished: CancellationToken,
     scheme: &'static str,
+    verified_host: Option<String>,
 }
 #[derive(Clone)]
 struct MessageContext {
     session: Session,
     request_id: u64,
+    steps: Arc<crate::agent::StepTracker>,
     start: Instant,
     unix_ns: u128,
     status: Option<StatusCode>,
     connect: bool,
     agent: Option<crate::agent::Scope>,
-    model_protocol: Option<crate::agent::Protocol>,
+    model_protocol: Option<Arc<dyn crate::agent::ModelProtocol>>,
+    model_observer: Option<Arc<std::sync::Mutex<crate::agent::Observer>>>,
     encoding: String,
 }
 impl MessageContext {
-    fn model_observer(&self) -> Option<crate::agent::Observer> {
-        self.agent
-            .clone()
-            .zip(self.model_protocol)
-            .map(|(scope, protocol)| {
-                crate::agent::Observer::new(scope, self.session.inspection.agents.clone(), protocol)
-            })
+    fn shared_model_observer(&self) -> Option<Arc<std::sync::Mutex<crate::agent::Observer>>> {
+        self.model_observer.clone()
     }
-    fn semantic(&self, events: Vec<crate::agent::Event>) {
+    fn new_model_observer(&self) -> Option<crate::agent::Observer> {
+        self.model_protocol.as_deref().map(|protocol| {
+            crate::agent::Observer::with_steps(
+                self.agent.clone(),
+                self.session.inspection.agents.clone(),
+                protocol,
+                self.steps.clone(),
+            )
+        })
+    }
+    fn semantic(&self, events: Vec<crate::agent::BoundModelEvent>) {
         if events.is_empty() {
             return;
         }
@@ -172,41 +192,38 @@ impl MessageContext {
         self.session.writes.spawn(async move {
             let _ordered = message.session.inspection.semantic_serial.lock().await;
             for mut event in events {
-                if let Some(content) = event.content {
-                    if let Some(text) = content.as_str() {
-                        if event.kind == "agent.message" {
-                            event.data["text_bytes"] = text.len().into();
-                        }
-                        event.data["preview"] = text.chars().take(4096).collect::<String>().into();
+                let kind = event.kind();
+                let payload_meta = if let Some(content) = event.take_payload() {
+                    let (preview, text_bytes) = if let Some(text) = content.as_str() {
+                        let bytes = matches!(
+                            kind,
+                            agenttomo_core::trajectory::kind::MESSAGE
+                                | agenttomo_core::trajectory::kind::REASONING
+                        )
+                        .then_some(text.len());
+                        (text.chars().take(4096).collect::<String>(), bytes)
                     } else {
-                        event.data["preview"] = "Structured content".into();
-                    }
-                    event.data["payload"] =
-                        match message.session.inspection.semantic.save(&content).await {
-                            Ok(reference) => reference,
-                            Err(error) => json!({"status":"unavailable","error":error.to_string()}),
-                        };
-                }
-                event.data["request_id"] = message.request_id.into();
-                event.data["started_unix_ns"] =
-                    if let Some(started) = event.data.get("message_started_unix_ns") {
-                        started.clone()
-                    } else if event.kind == "agent.model.request" {
-                        json!(message.unix_ns)
-                    } else {
-                        event.data["captured_unix_ns"].clone()
+                        ("Structured content".to_owned(), None)
                     };
-                event.data["start_source"] = if event.data.get("message_started_unix_ns").is_some()
-                {
-                    "proxy_frame_header"
+                    let reference = match message.session.inspection.semantic.save(&content).await {
+                        Ok(reference) => reference,
+                        Err(error) => {
+                            agenttomo_core::trajectory::PayloadRef::unavailable(error.to_string())
+                        }
+                    };
+                    Some(agenttomo_core::trajectory::SerializedPayload {
+                        reference,
+                        preview,
+                        text_bytes,
+                    })
                 } else {
-                    "model_protocol"
-                }
-                .into();
+                    None
+                };
+                let data = event.into_data(message.request_id, message.unix_ns, payload_meta);
                 let _ = message
                     .session
                     .events
-                    .send(message.session.context.event(event.kind, event.data))
+                    .send(message.session.context.event(kind, data))
                     .await;
             }
         });
@@ -235,7 +252,7 @@ impl MessageContext {
     }
 }
 
-pub async fn forward(
+pub(crate) async fn forward(
     client: BoxIo,
     upstream: BoxIo,
     inspection: Arc<Inspection>,
@@ -257,21 +274,22 @@ pub async fn forward(
         io: client,
         counts: counts.clone(),
     });
-    let (client, upstream, scheme, inspect): (BoxIo, BoxIo, _, _) = if tls {
-        let (client, upstream, inspect) = decrypt(
-            client,
-            Box::new(upstream),
-            &inspection,
-            context,
-            events,
-            &finished,
-            None,
-        )
-        .await?;
-        (client, upstream, "https", inspect)
-    } else {
-        (client, Box::new(upstream), "http", true)
-    };
+    let (client, upstream, scheme, inspect, verified_host): (BoxIo, BoxIo, _, _, Option<String>) =
+        if tls {
+            let (client, upstream, inspect, verified_host) = decrypt(
+                client,
+                Box::new(upstream),
+                &inspection,
+                context,
+                events,
+                &finished,
+                None,
+            )
+            .await?;
+            (client, upstream, "https", inspect, verified_host)
+        } else {
+            (client, Box::new(upstream), "http", true, None)
+        };
     let (is_http, client, upstream) = if inspect {
         io::detect(client, upstream, &finished).await?
     } else {
@@ -285,14 +303,15 @@ pub async fn forward(
             writes: TaskTracker::new(),
             finished: finished.clone(),
             scheme,
+            verified_host,
         };
         let error = bridge(client, upstream, session).await.err();
-        return Ok(transfer::Outcome {
+        Ok(transfer::Outcome {
             up: counts.up.load(Ordering::Relaxed),
             down: Some(counts.down.load(Ordering::Relaxed)),
             reason: if error.is_some() { "failed" } else { "closed" },
             error,
-        });
+        })
     } else {
         // No HTTP parser sees opaque protocols. Existing passive SNI/Host
         // observation and half-close behavior stay available in this branch.
@@ -302,7 +321,7 @@ pub async fn forward(
             outcome.up = counts.up.load(Ordering::Relaxed);
         }
         outcome.down = Some(counts.down.load(Ordering::Relaxed));
-        return Ok(outcome);
+        Ok(outcome)
     }
 }
 
@@ -315,7 +334,7 @@ async fn decrypt(
     events: &mpsc::Sender<Observation>,
     finished: &CancellationToken,
     connect_host: Option<&str>,
-) -> stdio::Result<(BoxIo, BoxIo, bool)> {
+) -> stdio::Result<(BoxIo, BoxIo, bool, Option<String>)> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let handshake = async {
         let start =
@@ -374,8 +393,14 @@ async fn decrypt(
             .1
             .alpn_protocol()
             .map(String::from_utf8_lossy);
+        let verified_host = agenttomo_core::protocol::normalize_host(&name);
         events.send(context.event("network.protocol", json!({"protocol":"tls","domain":name,"domain_source":name_source,"scope":"connection_preface","tls_intercepted":true,"alpn":alpn,"upstream_alpn":upstream_alpn}))).await.map_err(stdio::Error::other)?;
-        Ok::<_, stdio::Error>((Box::new(local) as BoxIo, Box::new(remote) as BoxIo, inspect))
+        Ok::<_, stdio::Error>((
+            Box::new(local) as BoxIo,
+            Box::new(remote) as BoxIo,
+            inspect,
+            verified_host,
+        ))
     };
     let result = tokio::select! {
         result = timeout_at(deadline, handshake) => result.map_err(stdio::Error::other).and_then(|result| result),
@@ -396,7 +421,7 @@ async fn decrypt(
     }
 }
 
-type HttpBody = UnsyncBoxBody<Bytes, hyper::Error>;
+pub use crate::proxy::HttpBody;
 fn bridge(
     client: BoxIo,
     upstream: BoxIo,
@@ -429,7 +454,7 @@ async fn tunnel(
         _ = session.finished.cancelled() => return Ok(()),
     };
     session.scheme = if tls { "https" } else { "http" };
-    let (client, upstream, inspect): (BoxIo, BoxIo, bool) = if tls {
+    let (client, upstream, inspect, verified_host): (BoxIo, BoxIo, bool, Option<String>) = if tls {
         decrypt(
             Box::new(client),
             Box::new(upstream),
@@ -441,8 +466,16 @@ async fn tunnel(
         )
         .await?
     } else {
-        (Box::new(client), Box::new(upstream), true)
+        (
+            Box::new(client),
+            Box::new(upstream),
+            true,
+            connect_host
+                .as_deref()
+                .and_then(agenttomo_core::protocol::normalize_host),
+        )
     };
+    session.verified_host = verified_host;
     if !inspect {
         return io::opaque(client, upstream, &session.finished).await;
     }
@@ -454,30 +487,87 @@ async fn tunnel(
     }
 }
 
+fn verified_request_host(session: &Session, request: &Request<Incoming>) -> Option<String> {
+    if let Some(host) = &session.verified_host {
+        return Some(host.clone());
+    }
+    let mut hosts = request.headers().get_all("host").iter();
+    let header_host = match (hosts.next(), hosts.next()) {
+        (Some(_), Some(_)) => return None,
+        (Some(value), None) => value
+            .to_str()
+            .ok()
+            .and_then(agenttomo_core::protocol::normalize_host),
+        (None, _) => None,
+    };
+    let uri_host = request
+        .uri()
+        .authority()
+        .and_then(|authority| agenttomo_core::protocol::normalize_host(authority.as_str()));
+    match (uri_host, header_host) {
+        (Some(u), Some(h)) if u == h => Some(u),
+        (Some(_), Some(_)) => None,
+        (Some(u), None) => Some(u),
+        (None, Some(h)) => Some(h),
+        (None, _) => None,
+    }
+}
+
 async fn handle(
     mut request: Request<Incoming>,
     sender: Arc<Mutex<hyper::client::conn::http1::SendRequest<body::Observed>>>,
     session: Session,
 ) -> Result<Response<HttpBody>, stdio::Error> {
-    let model_protocol = crate::agent::Protocol::detect(request.method(), request.uri());
+    let request_host = verified_request_host(&session, &request);
+    let head = crate::agent::RequestHead::new(
+        request.method(),
+        request_host.as_deref(),
+        request.uri(),
+        request.headers(),
+    );
+    let model_protocol = session.inspection.detector.detect(&head);
     let mut session = session;
     let agent = session.context.metadata.as_mut().and_then(|metadata| {
-        let [actor] = metadata.actors.as_slice() else {
+        if metadata.actors.is_empty() {
             return None;
-        };
+        }
         // A persistent connection can carry several turns. Freeze each request
         // when headers arrive, including its later body and stream events.
-        metadata.agent = session.inspection.agents.binding(actor.process_instance_id);
-        metadata
-            .agent
-            .as_ref()
-            .filter(|_| model_protocol.is_some())
-            .map(|binding| binding.scope.clone())
+        // Multiple actors sharing a socket retain attribution when all belong
+        // to the same task scope.
+        let bindings: Vec<_> = metadata
+            .actors
+            .iter()
+            .filter_map(|actor| session.inspection.agents.binding(actor.process_instance_id))
+            .collect();
+        if bindings.len() != metadata.actors.len() {
+            metadata.agent = None;
+            return None;
+        }
+        let first = bindings[0].clone();
+        if bindings.iter().all(|binding| binding.scope == first.scope) {
+            metadata.agent = Some(first.clone());
+            Some(first.scope)
+        } else {
+            metadata.agent = None;
+            None
+        }
     });
-    let encoding = crate::content_encoding::header(request.headers());
+    let encoding = agenttomo_core::content_encoding::header(request.headers());
     let connect = request.method() == Method::CONNECT;
+    let request_id = session.inspection.ids.fetch_add(1, Ordering::Relaxed);
+    let steps = Arc::new(crate::agent::StepTracker::new(request_id));
+    let model_observer = model_protocol.as_deref().map(|protocol| {
+        Arc::new(std::sync::Mutex::new(crate::agent::Observer::with_steps(
+            agent.clone(),
+            session.inspection.agents.clone(),
+            protocol,
+            steps.clone(),
+        )))
+    });
     let message = MessageContext {
-        request_id: session.inspection.ids.fetch_add(1, Ordering::Relaxed),
+        request_id,
+        steps,
         session,
         start: Instant::now(),
         unix_ns: now(),
@@ -485,6 +575,7 @@ async fn handle(
         connect,
         agent,
         model_protocol,
+        model_observer,
         encoding,
     };
     let authority = request
@@ -592,6 +683,7 @@ async fn handle(
                 complete = if connect {
                     let session = Session {
                         scheme: "https",
+                        verified_host: None,
                         writes: TaskTracker::new(),
                         ..upgraded_message.session.clone()
                     };
@@ -609,15 +701,13 @@ async fn handle(
     }
     let response_message = MessageContext {
         status: Some(response.status()),
-        encoding: crate::content_encoding::header(response.headers()),
+        encoding: agenttomo_core::content_encoding::header(response.headers()),
         ..message
     };
     let format = body::Format::response(
         response.headers(),
         response.status(),
-        response_message
-            .model_protocol
-            .filter(|_| response_message.agent.is_some()),
+        response_message.model_protocol.as_deref(),
         upgrade_requested,
     );
     if format == body::Format::Sse {

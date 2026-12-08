@@ -57,9 +57,9 @@ pub(super) enum SseDecoder {
 
 impl SseDecoder {
     pub fn new(
-        encoding: crate::content_encoding::ContentEncoding,
+        encoding: agenttomo_core::content_encoding::ContentEncoding,
     ) -> std::io::Result<Option<Self>> {
-        use crate::content_encoding::ContentEncoding;
+        use agenttomo_core::content_encoding::ContentEncoding;
         Ok(match encoding {
             ContentEncoding::Identity => None,
             ContentEncoding::Gzip => Some(Self::Gzip(Decompress::new_gzip(15))),
@@ -121,7 +121,7 @@ impl SseDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::content_encoding::ContentEncoding;
+    use agenttomo_core::content_encoding::ContentEncoding;
     use std::io::Write;
     #[test]
     fn split_gzip_and_zstd_members_preserve_all_events_and_frame_boundaries() {

@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::execution::protocol::{self, Input};
 use crate::terminal::Pty;
+use agenttomo_core::workspace::WorkspaceRequest;
 
 #[derive(Clone, Default)]
 struct Pending {
@@ -71,7 +72,7 @@ pub(super) async fn record(
     terminal: Option<Pty>,
     mut log: File,
     stop: oneshot::Receiver<()>,
-    agents: mpsc::Sender<crate::agent::workspace::Action>,
+    agents: mpsc::Sender<WorkspaceRequest>,
     acknowledgements: mpsc::Sender<()>,
 ) -> io::Result<()> {
     let mut input = BufReader::new(input);
@@ -83,35 +84,8 @@ pub(super) async fn record(
         let copy = async {
             loop {
                 match protocol::receive(&mut input).await? {
-                    Input::AgentPrompt {
-                        task_id,
-                        prompt,
-                        sample,
-                    } => {
-                        if task_id.len() != 32
-                            || !task_id.bytes().all(|byte| byte.is_ascii_hexdigit())
-                            || sample.is_none() && prompt.trim().is_empty()
-                            || prompt.len() > 8192
-                        {
-                            return Err(io::Error::other("invalid agent prompt"));
-                        }
-                        let agent_instance_id =
-                            std::env::var("AGENTTOMO_AGENT_ID").map_err(io::Error::other)?;
-                        agents
-                            .send(crate::agent::workspace::Action::Start {
-                                scope: crate::agent::Scope {
-                                    agent_instance_id,
-                                    task_id,
-                                },
-                                prompt,
-                                sample,
-                                report_marker: None,
-                            })
-                            .await
-                            .map_err(io::Error::other)?;
-                    }
-                    Input::AgentCancel => agents
-                        .send(crate::agent::workspace::Action::Cancel { scope: None })
+                    Input::Workspace(request) => agents
+                        .send(request)
                         .await
                         .map_err(io::Error::other)?,
                     Input::Resize { rows, cols } => {
@@ -174,14 +148,17 @@ mod tests {
                 .unwrap();
         }
         protocol::send(&mut frontend, &Input::Closed).await.unwrap();
-        protocol::send(&mut frontend, &Input::AgentCancel)
-            .await
-            .unwrap();
+        protocol::send(
+            &mut frontend,
+            &Input::Workspace(WorkspaceRequest::CancelTask { scope: None }),
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(2), actions.recv())
                 .await
                 .unwrap(),
-            Some(crate::agent::workspace::Action::Cancel { .. })
+            Some(WorkspaceRequest::CancelTask { .. })
         ));
         let mut delivered = Vec::new();
         tokio::time::timeout(Duration::from_secs(2), child.read_to_end(&mut delivered))

@@ -1,8 +1,6 @@
 //! Linux process ownership. Every ptrace/wait operation stays on this OS thread.
 
 mod processes;
-#[cfg(all(test, target_arch = "x86_64"))]
-mod report_tests;
 mod syscalls;
 
 use std::collections::{HashMap, HashSet};

@@ -1,7 +1,6 @@
 //! Ordered event persistence, with file preview I/O outside the collector loop.
 use super::{Observation, file_preview};
 use crate::collectors::file::Opened;
-use serde_json::json;
 use std::{
     io,
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -104,27 +103,19 @@ async fn write(
     while let Some(pending) = receiver.recv().await {
         let Observation { source, kind, data } = match pending.content {
             Content::Event(event) => event,
-            Content::File(opened) => Observation {
-                source: "ptrace",
-                kind: "file.open",
-                data: previews.capture(opened).await,
-            },
+            Content::File(opened) => {
+                Observation::new("ptrace", "file.open", previews.capture(opened).await)
+            }
         };
         sequence += 1;
-        let category = match kind.split('.').next() {
-            Some("network") => "network",
-            Some("file") => "file",
-            Some("process") => "process",
-            Some("memory") => "memory",
-            Some("agent") => "agent",
-            _ => "other",
-        };
-        let mut bytes = serde_json::to_vec(&json!({
-            "schema_version": 2, "sequence": sequence, "kind": kind,
-            "category": category, "source": source, "data": data,
-            "observed_unix_ns": pending.observed, "monotonic_ns": pending.elapsed,
-            "recorded_unix_ns": unix_ns()?,
-        }))?;
+        let record = agenttomo_core::fact::FactRecord::from_observation(
+            Observation { source, kind, data },
+            sequence,
+            pending.observed,
+            pending.elapsed,
+            unix_ns()?,
+        );
+        let mut bytes = serde_json::to_vec(&record)?;
         bytes.push(b'\n');
         output.write_all(&bytes).await?;
     }
@@ -135,6 +126,7 @@ async fn write(
 mod tests {
     use super::*;
     use crate::recording::Recording;
+    use serde_json::json;
     use std::{ffi::OsStr, path::PathBuf, time::Duration};
     use tokio::io::{AsyncReadExt, duplex};
 

@@ -7,12 +7,10 @@ use std::{
     },
     task::{Context, Poll},
 };
-use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
-};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
-pub use crate::proxy::BoxIo;
+pub(crate) use crate::proxy::BoxIo;
 
 #[derive(Default)]
 pub struct Counters {
@@ -100,23 +98,12 @@ pub async fn detect(
     ))
 }
 
-pub async fn opaque(
-    mut client: BoxIo,
-    mut upstream: BoxIo,
-    finished: &CancellationToken,
-) -> io::Result<()> {
-    tokio::select! {
-        result = tokio::io::copy_bidirectional(&mut client, &mut upstream) => { result?; },
-        _ = finished.cancelled() => { let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
-            tokio::join!(client.shutdown(), upstream.shutdown())
-        }).await; },
-    }
-    Ok(())
-}
+pub(crate) use agenttomo_core::proxy::transport::opaque;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn idle_preconnection_still_recognizes_http_headers() {

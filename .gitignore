@@ -3,6 +3,7 @@
 !.cargo/
 !.cargo/config.toml
 !.gitignore
+!.dockerignore
 Cargo.lock
 /config.json
 
@@ -10,3 +11,4 @@ Cargo.lock
 /AGENTS.md
 /agents.md
 /docs/superpowers/plans/
+/docs/local/

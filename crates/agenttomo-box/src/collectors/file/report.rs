@@ -375,7 +375,7 @@ impl Mutation {
         if !matches!((evidence.len(), matched), (0, true) | (1, false)) {
             return None;
         }
-        let mut event = json!({"task_id":self.trial.scope.task_id,"agent_instance_id":self.trial.scope.agent_instance_id,
+        let mut event = json!({"task_id":self.trial.scope.task_id,"session_id":self.trial.scope.session_id,
             "path":self.trial.path,"syscall":self.name,"result":result,"matched":matched,
             "captured_unix_ns":crate::agent::now()});
         crate::process::fields(Some(self.identity), &mut event);

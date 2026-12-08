@@ -19,7 +19,7 @@ impl Format {
     pub fn response(
         headers: &axum::http::HeaderMap,
         status: axum::http::StatusCode,
-        protocol: Option<crate::agent::Protocol>,
+        protocol: Option<&dyn crate::agent::ModelProtocol>,
         upgrade_requested: bool,
     ) -> Self {
         if status.is_informational()
@@ -63,14 +63,16 @@ pub struct Observed {
     done: bool,
     message: MessageContext,
     trailers: serde_json::Value,
-    model: Option<crate::agent::Observer>,
+    model: Option<std::sync::Arc<std::sync::Mutex<crate::agent::Observer>>>,
+    model_body: Vec<u8>,
+    model_oversized: bool,
 }
 
 impl Observed {
     pub(super) fn new(inner: Incoming, message: MessageContext, format: Format) -> Self {
         let model = (format == Format::Model
             && (message.status.is_some() || !inner.is_end_stream()))
-        .then(|| message.model_observer())
+        .then(|| message.shared_model_observer())
         .flatten();
         let capture = (format != Format::Sse).then(|| message.session.inspection.store.capture());
         let sse = (format == Format::Sse)
@@ -83,6 +85,8 @@ impl Observed {
             message,
             trailers: serde_json::json!([]),
             model,
+            model_body: Vec::new(),
+            model_oversized: false,
         };
         if body.inner.is_end_stream() {
             body.finish(true);
@@ -94,12 +98,17 @@ impl Observed {
             return;
         }
         self.done = true;
-        if let Some(model) = &mut self.model {
-            self.message.semantic(model.finish_body(
+        if let Some(model) = &self.model {
+            let body = std::mem::take(&mut self.model_body);
+            let oversized = std::mem::take(&mut self.model_oversized);
+            let events = model.lock().unwrap().decode_body(
+                body,
+                oversized,
                 &self.message.encoding,
                 complete,
                 self.message.status,
-            ));
+            );
+            self.message.semantic(events);
         }
         let capture = self.capture.take();
         let streaming = self.sse.is_some();
@@ -129,9 +138,16 @@ impl Body for Observed {
         match &result {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(bytes) = frame.data_ref()
-                    && let Some(model) = &mut self.model
+                    && self.model.is_some()
                 {
-                    model.feed_body(bytes);
+                    if bytes.len()
+                        > crate::agent::MAX_CONTENT.saturating_sub(self.model_body.len())
+                    {
+                        self.model_oversized = true;
+                        self.model_body.clear();
+                    } else if !self.model_oversized {
+                        self.model_body.extend_from_slice(bytes);
+                    }
                 }
                 if let Some(bytes) = frame.data_ref()
                     && let Some(capture) = &mut self.capture
@@ -177,8 +193,16 @@ mod tests {
 
     #[test]
     fn model_stream_fallback_respects_response_headers_and_status() {
-        let protocol =
-            crate::agent::Protocol::detect(&Method::POST, &"/v1/responses".parse().unwrap());
+        let detector = crate::agent::default_detector();
+        let uri: axum::http::Uri = "/v1/responses".parse().unwrap();
+        let empty = HeaderMap::new();
+        let protocol = detector.detect(&crate::agent::RequestHead::new(
+            &Method::POST,
+            None,
+            &uri,
+            &empty,
+        ));
+        let protocol = protocol.as_deref();
         for (content_type, status, upgrade, expected) in [
             (None, StatusCode::OK, false, Format::Sse),
             (None, StatusCode::NO_CONTENT, false, Format::Ordinary),

@@ -1,6 +1,5 @@
 # Content inspection
 
-The approved traffic/file prototype lives in `docs/demos/traffic-inspector/`.
 Production work is incremental. The existing process tree, filters, terminal,
 event JSON details and network forwarding remain available.
 
@@ -44,7 +43,7 @@ hashed CA directories or general Java/NSS/custom runtime stores. Mounts and uppe
 die with the target namespace. Failed setup stops launch with a clear
 error and does not run the target. Capabilities are dropped before target exec.
 
-With `--overlay-root`, the helper overlays [eligible top-level directories plus `/etc/ssl`](root-overlay-design.md).
+With `--overlay-root`, the helper overlays eligible top-level directories plus `/etc/ssl`.
 The CA/bundle goes into the private SSL view without a second certificate-directory overlay.
 Every trust path, including symlink targets, must actually be covered: paths in skipped directories,
 exemptions or read-only mounts fail startup before injection. Other paths retain the original

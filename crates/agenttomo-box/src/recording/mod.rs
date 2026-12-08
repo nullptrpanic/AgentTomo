@@ -2,8 +2,8 @@
 
 mod events;
 pub mod file_preview;
-pub mod http;
-pub mod streams;
+pub(crate) mod http;
+pub(crate) mod streams;
 
 use std::ffi::OsStr;
 use std::io;
@@ -14,11 +14,7 @@ use serde_json::{Value, json};
 use tokio::fs::{DirBuilder, File, OpenOptions};
 use tokio::io::AsyncWriteExt;
 
-pub struct Observation {
-    pub source: &'static str,
-    pub kind: &'static str,
-    pub data: Value,
-}
+pub use agenttomo_core::fact::Observation;
 
 pub fn default_output_dir() -> io::Result<PathBuf> {
     let timestamp = SystemTime::now()
@@ -106,11 +102,11 @@ impl Recording {
     pub async fn event(
         &mut self,
         source: &'static str,
-        kind: &'static str,
+        kind: impl Into<std::borrow::Cow<'static, str>>,
         data: Value,
     ) -> io::Result<()> {
         self.events
-            .send(events::Content::Event(Observation { source, kind, data }))
+            .send(events::Content::Event(Observation::new(source, kind, data)))
             .await
     }
 

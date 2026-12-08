@@ -1,0 +1,24 @@
+[package]
+name = "agenttomo-gateway"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+agenttomo-core = { workspace = true, features = ["proxy"] }
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+nix.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite.workspace = true
+tungstenite.workspace = true

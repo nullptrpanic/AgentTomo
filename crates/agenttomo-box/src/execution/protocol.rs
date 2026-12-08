@@ -2,8 +2,11 @@
 
 use std::io;
 
+use agenttomo_core::workspace::{WorkspaceEvent, WorkspaceRequest};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+const MAX_IPC_FRAME: usize = 256 * 1024;
 
 #[derive(Serialize, Deserialize)]
 pub enum Message {
@@ -13,23 +16,15 @@ pub enum Message {
     Stderr(Vec<u8>),
     RootExit(u8),
     Error(String),
+    Workspace(WorkspaceEvent),
 }
 
 #[derive(Serialize, Deserialize)]
 pub enum Input {
     Bytes(Vec<u8>),
     Closed,
-    Resize {
-        rows: u16,
-        cols: u16,
-    },
-    AgentPrompt {
-        task_id: String,
-        prompt: String,
-        #[serde(default)]
-        sample: Option<String>,
-    },
-    AgentCancel,
+    Resize { rows: u16, cols: u16 },
+    Workspace(WorkspaceRequest),
 }
 
 pub async fn send(
@@ -46,8 +41,10 @@ pub async fn receive<T: serde::de::DeserializeOwned>(
     reader: &mut (impl AsyncBufRead + Unpin),
 ) -> io::Result<T> {
     let mut bytes = Vec::new();
-    // Each sender emits at most an 8 KiB byte chunk. Bound malformed frames.
-    let count = reader.take(64 * 1024).read_until(b'\n', &mut bytes).await?;
+    let count = reader
+        .take(MAX_IPC_FRAME as u64)
+        .read_until(b'\n', &mut bytes)
+        .await?;
     if count == 0 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -71,7 +68,7 @@ pub struct Reader<R> {
 }
 impl<R: AsyncBufRead + Unpin> Reader<R> {
     pub fn new(input: R) -> Self {
-        Self::with_limit(input, 64 * 1024)
+        Self::with_limit(input, MAX_IPC_FRAME)
     }
     pub fn with_limit(input: R, limit: usize) -> Self {
         Self {

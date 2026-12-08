@@ -1,8 +1,9 @@
 use super::{Prefix, Recorder, inflate};
-use crate::content_encoding::ContentEncoding;
 use crate::proxy::http::MessageContext;
+use agenttomo_core::{content_encoding::ContentEncoding, protocol::StreamEvent};
 use serde_json::json;
 use sse_parse::SseParser;
+use std::sync::{Arc, Mutex};
 
 pub(in crate::proxy::http) struct Observer {
     parser: SseParser,
@@ -13,13 +14,13 @@ pub(in crate::proxy::http) struct Observer {
     start: Option<u128>,
     line_has_bytes: bool,
     skip_lf: bool,
-    model: Option<crate::agent::Observer>,
+    model: Option<Arc<Mutex<crate::agent::Observer>>>,
     context: MessageContext,
 }
 impl Observer {
     pub fn new(message: &MessageContext, encoding: &str) -> Self {
         let recorder = Recorder::new(message, "sse", "downstream");
-        let model = message.model_observer();
+        let model = message.shared_model_observer();
         let (decoder, failed) = match ContentEncoding::parse(encoding)
             .ok_or_else(|| std::io::Error::other("unsupported SSE Content-Encoding"))
             .and_then(inflate::SseDecoder::new)
@@ -28,13 +29,13 @@ impl Observer {
             Err(error) => {
                 recorder.error(&error.to_string());
                 if let Some(model) = &model {
-                    message.semantic(model.failure(&error.to_string()));
+                    message.semantic(model.lock().unwrap().failure(&error.to_string()));
                 }
                 (None, true)
             }
         };
         Self {
-            parser: SseParser::new().max_buffer(if message.agent.is_some() {
+            parser: SseParser::new().max_buffer(if message.model_protocol.is_some() {
                 crate::agent::MAX_CONTENT
             } else {
                 1024 * 1024
@@ -61,7 +62,7 @@ impl Observer {
                 if let Err(error) = decoder.feed(chunk, &mut ended, |bytes| self.parsed(bytes)) {
                     self.recorder.error(&error);
                     if let Some(model) = &self.model {
-                        self.context.semantic(model.failure(&error));
+                        self.context.semantic(model.lock().unwrap().failure(&error));
                     }
                     self.failed = true;
                     break;
@@ -106,7 +107,7 @@ impl Observer {
         self.parser.feed(bytes);
         if self.parser.overflows() != before {
             if let Some(model) = &self.model {
-                self.context.semantic(model.failure(
+                self.context.semantic(model.lock().unwrap().failure(
                     "model SSE block exceeded 32 MiB; complete tool evidence is unavailable",
                 ));
             }
@@ -116,8 +117,14 @@ impl Observer {
             self.start = None;
         }
         while let Some(event) = self.parser.next_event() {
-            if let Some(model) = &mut self.model {
-                self.context.semantic(model.event(&event.data));
+            if let Some(model) = &self.model {
+                let stream_event = StreamEvent {
+                    event: (!event.event.is_empty()).then_some(event.event.as_str()),
+                    id: (!event.id.is_empty()).then_some(event.id.as_str()),
+                    data: &event.data,
+                };
+                self.context
+                    .semantic(model.lock().unwrap().event(&stream_event));
             }
             let mut prefix = Prefix::new(self.recorder.store.limits.message_bytes as usize);
             prefix.feed(event.data.as_bytes());
@@ -143,11 +150,15 @@ impl Observer {
         if let Some(model) = &self.model
             && !self.failed
         {
-            self.context.semantic(if truncated {
-                model.failure("incomplete compressed SSE stream")
+            let events = if truncated {
+                model
+                    .lock()
+                    .unwrap()
+                    .failure("incomplete compressed SSE stream")
             } else {
-                model.finish_response(complete)
-            });
+                model.lock().unwrap().finish_response(complete)
+            };
+            self.context.semantic(events);
         }
         self.parser.finish();
     }

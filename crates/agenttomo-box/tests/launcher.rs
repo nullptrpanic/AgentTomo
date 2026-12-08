@@ -37,7 +37,7 @@ fn run_subcommand_executes_the_existing_launcher() {
 }
 
 #[test]
-fn public_help_describes_run_and_playground() {
+fn public_help_describes_run_without_playground_or_internal_subcommands() {
     let output = Command::new(env!("CARGO_BIN_EXE_agenttomo-box"))
         .arg("--help")
         .output()
@@ -45,42 +45,9 @@ fn public_help_describes_run_and_playground() {
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("run"));
-    assert!(help.contains("playground"));
+    assert!(!help.contains("playground"));
     assert!(!help.contains("__collector"));
     assert!(!help.contains("__tracee"));
-    let output = Command::new(env!("CARGO_BIN_EXE_agenttomo-box"))
-        .args(["playground", "--help"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let help = String::from_utf8(output.stdout).unwrap();
-    assert!(help.contains("agenttomo-playground:24.04"));
-    assert!(help.contains("--image"));
-    assert!(!help.contains("--browser"));
-}
-
-#[test]
-fn playground_config_flag_reads_config_json_from_the_working_directory() {
-    let dir = TestDir::new();
-    let run = || {
-        Command::new(env!("CARGO_BIN_EXE_agenttomo-box"))
-            .args(["playground", "-c"])
-            .current_dir(&dir.0)
-            .output()
-            .unwrap()
-    };
-    let missing = run();
-    assert!(!missing.status.success());
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("config.json"));
-
-    fs::write(
-        dir.0.join("config.json"),
-        r#"{"listen":"broken","agents":[]}"#,
-    )
-    .unwrap();
-    let invalid = run();
-    assert!(!invalid.status.success());
-    assert!(String::from_utf8_lossy(&invalid.stderr).contains("listen"));
 }
 
 impl TestDir {

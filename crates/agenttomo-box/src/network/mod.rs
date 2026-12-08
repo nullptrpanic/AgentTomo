@@ -1,11 +1,11 @@
 //! Namespace transport plumbing. Collection and forwarding policy live elsewhere.
-pub mod address;
-pub mod association;
-pub mod namespace;
-pub mod packet;
+pub(crate) mod address;
+pub(crate) mod association;
+pub(crate) mod namespace;
+pub(crate) mod packet;
 pub mod socket;
 
-pub struct Endpoints {
+pub(crate) struct Endpoints {
     pub tcp: Vec<std::net::TcpListener>,
     pub udp: Vec<(std::net::UdpSocket, std::os::fd::OwnedFd)>,
 }

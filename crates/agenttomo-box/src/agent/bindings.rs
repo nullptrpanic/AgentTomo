@@ -1,5 +1,5 @@
 //! Bind a process once. The active-call fallback is explicitly inferred.
-use serde::{Deserialize, Serialize};
+pub use agenttomo_core::trajectory::{Association, Binding, Scope};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -7,18 +7,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Scope {
-    pub agent_instance_id: String,
-    pub task_id: String,
-}
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-pub struct Binding {
-    #[serde(flatten)]
-    pub scope: Scope,
-    pub agenttomo_toolcall_id: Option<String>,
-    pub association: &'static str,
-}
 #[derive(Default)]
 struct State {
     foreground: Option<Scope>,
@@ -33,22 +21,24 @@ struct State {
     live: HashMap<u64, OwnedFd>,
     cancelled: std::collections::HashSet<(String, String)>,
 }
+
 impl State {
     fn binding(&self, instance: u64) -> Option<Binding> {
         let mut binding = self.processes.get(&instance)?.clone();
-        if binding.association == "conversation_runtime" {
+        if binding.association == Association::ConversationRuntime {
             if self.conversation_runtime != Some(instance) || !self.chat_foreground {
                 return None;
             }
             binding.scope = self
                 .foreground
                 .as_ref()
-                .filter(|scope| scope.agent_instance_id == binding.scope.agent_instance_id)?
+                .filter(|scope| scope.session_id == binding.scope.session_id)?
                 .clone();
         }
         Some(binding)
     }
 }
+
 #[derive(Clone, Default)]
 pub struct Hub {
     state: Arc<Mutex<State>>,
@@ -99,7 +89,7 @@ impl Hub {
             return Ok(());
         };
         let cancelled = state.cancelled.contains(&(
-            binding.scope.agent_instance_id.clone(),
+            binding.scope.session_id.clone(),
             binding.scope.task_id.clone(),
         ));
         if state.live.contains_key(&identity.process_instance_id) {
@@ -135,7 +125,7 @@ impl Hub {
         if state.conversation_runtime == Some(instance) {
             // Late events from a stopped process keep its last active turn.
             if let Some(mut binding) = state.processes.get(&instance).cloned() {
-                binding.association = "agent_runtime";
+                binding.association = Association::AgentRuntime;
                 state.processes.insert(instance, binding);
             }
             state.conversation_runtime = None;
@@ -145,7 +135,7 @@ impl Hub {
         let mut state = self.state.lock().unwrap();
         state
             .cancelled
-            .insert((scope.agent_instance_id.clone(), scope.task_id.clone()));
+            .insert((scope.session_id.clone(), scope.task_id.clone()));
         let mut failure = None;
         for (instance, fd) in &state.live {
             if state
@@ -171,14 +161,14 @@ impl Hub {
         let scope = if let Some(scope) = inherited.as_ref() {
             scope.clone()
         } else {
-            let (Some(agent), Some(task)) = (
+            let (Some(session), Some(task)) = (
                 env["AGENTTOMO_AGENT_ID"].as_str(),
                 env["AGENTTOMO_TASK_ID"].as_str(),
             ) else {
                 return;
             };
             let scope = Scope {
-                agent_instance_id: agent.into(),
+                session_id: session.into(),
                 task_id: task.into(),
             };
             if state.launcher.is_some() && (!launch || state.foreground.as_ref() != Some(&scope)) {
@@ -192,24 +182,24 @@ impl Hub {
                 state.launcher.is_none()
                     || state
                         .active
-                        .get(&scope.agent_instance_id)
+                        .get(&scope.session_id)
                         .is_some_and(|(task, tool)| task == &scope.task_id && tool == *id)
             })
             .map(str::to_owned);
         // A known runtime helper can clear a tentative birth binding. Worker
         // bindings otherwise remain frozen across later execs.
         if let Some(binding) = state.processes.get_mut(&instance)
-            && binding.agenttomo_toolcall_id.is_some()
-            && !(runtime && binding.association == "inferred_process_birth")
+            && binding.tool_call_id.is_some()
+            && !(runtime && binding.association == Association::InferredProcessBirth)
         {
-            if binding.association == "inferred_process_birth" {
-                binding.association = "inferred_active_call";
+            if binding.association == Association::InferredProcessBirth {
+                binding.association = Association::InferredActiveCall;
             }
             return;
         }
         let active = state
             .active
-            .get(&scope.agent_instance_id)
+            .get(&scope.session_id)
             .filter(|(active_task, _)| active_task == &scope.task_id)
             .map(|(_, call)| call.clone());
         let tool = if runtime {
@@ -230,15 +220,15 @@ impl Hub {
             instance,
             Binding {
                 scope,
-                agenttomo_toolcall_id: tool,
+                tool_call_id: tool,
                 association: if conversation {
-                    "conversation_runtime"
+                    Association::ConversationRuntime
                 } else if explicit.is_some() {
-                    "explicit_environment"
+                    Association::ExplicitEnvironment
                 } else if inferred {
-                    "inferred_active_call"
+                    Association::InferredActiveCall
                 } else {
-                    "agent_runtime"
+                    Association::AgentRuntime
                 },
             },
         );
@@ -252,23 +242,23 @@ impl Hub {
             state.launch_children.insert(child);
         }
         if let Some(mut binding) = state.binding(parent) {
-            if binding.association == "conversation_runtime" {
-                binding.association = "agent_runtime";
+            if binding.association == Association::ConversationRuntime {
+                binding.association = Association::AgentRuntime;
             }
-            if binding.agenttomo_toolcall_id.is_some() {
+            if binding.tool_call_id.is_some() {
                 binding.association = if matches!(
                     binding.association,
-                    "explicit_environment" | "inherited_explicit"
+                    Association::ExplicitEnvironment | Association::InheritedExplicit
                 ) {
-                    "inherited_explicit"
+                    Association::InheritedExplicit
                 } else {
-                    "inherited_inferred"
+                    Association::InheritedInferred
                 };
-            } else if let Some((task, tool)) = state.active.get(&binding.scope.agent_instance_id)
+            } else if let Some((task, tool)) = state.active.get(&binding.scope.session_id)
                 && task == &binding.scope.task_id
             {
-                binding.agenttomo_toolcall_id = Some(tool.clone());
-                binding.association = "inferred_process_birth";
+                binding.tool_call_id = Some(tool.clone());
+                binding.association = Association::InferredProcessBirth;
             }
             state.processes.entry(child).or_insert(binding);
         }
@@ -291,7 +281,7 @@ impl Hub {
         let mut state = self.state.lock().unwrap();
         let result = state
             .calls
-            .entry((scope.agent_instance_id.clone(), external.to_owned()))
+            .entry((scope.session_id.clone(), external.to_owned()))
             .or_insert_with(|| {
                 (
                     format!("tool-{}", uuid::Uuid::new_v4().simple()),
@@ -301,7 +291,7 @@ impl Hub {
             .clone();
         if activate {
             state.active.insert(
-                scope.agent_instance_id.clone(),
+                scope.session_id.clone(),
                 (scope.task_id.clone(), result.0.clone()),
             );
         }
@@ -312,16 +302,16 @@ impl Hub {
             .lock()
             .unwrap()
             .results
-            .insert((scope.agent_instance_id.clone(), external.to_owned()))
+            .insert((scope.session_id.clone(), external.to_owned()))
     }
     pub fn returned(&self, scope: &Scope, tool: &str) {
         let mut state = self.state.lock().unwrap();
         if state
             .active
-            .get(&scope.agent_instance_id)
+            .get(&scope.session_id)
             .is_some_and(|(task, id)| task == &scope.task_id && id == tool)
         {
-            state.active.remove(&scope.agent_instance_id);
+            state.active.remove(&scope.session_id);
         }
     }
 }
@@ -354,11 +344,11 @@ mod tests {
     fn conversation_socket_owner_tracks_each_turn_and_never_steals_terminal_traffic() {
         let hub = Hub::with_runtimes(vec!["/proc/self/exe".into()]);
         let first = Scope {
-            agent_instance_id: "a".into(),
+            session_id: "a".into(),
             task_id: "one".into(),
         };
         let second = Scope {
-            agent_instance_id: "a".into(),
+            session_id: "a".into(),
             task_id: "two".into(),
         };
         let env = json!({"AGENTTOMO_AGENT_ID":"a","AGENTTOMO_TASK_ID":"one","AGENTTOMO_CONVERSATION_ID":"one"});
@@ -385,7 +375,7 @@ mod tests {
     fn workspace_requires_a_managed_launch_and_preserves_inherited_turns() {
         let hub = Hub::default();
         let scope = Scope {
-            agent_instance_id: "a".into(),
+            session_id: "a".into(),
             task_id: "first".into(),
         };
         let next = Scope {
@@ -408,6 +398,7 @@ mod tests {
         hub.exec(4, &env, false);
         assert_eq!(hub.binding(4).unwrap().scope, next);
     }
+
     #[test]
     fn tracking_a_process_that_already_exited_keeps_its_historical_binding() {
         let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
@@ -427,11 +418,12 @@ mod tests {
         assert!(state.processes.contains_key(&123));
         assert!(!state.live.contains_key(&123));
     }
+
     #[test]
     fn runtime_helpers_keep_later_workers_on_their_current_calls() {
         let hub = Hub::default();
         let scope = Scope {
-            agent_instance_id: "a".into(),
+            session_id: "a".into(),
             task_id: "t".into(),
         };
         let (tool, _) = hub.call(&scope, "call", true);
@@ -440,13 +432,13 @@ mod tests {
             &json!({"AGENTTOMO_AGENT_ID":"a","AGENTTOMO_TASK_ID":"t"}),
             true,
         );
-        assert_eq!(hub.binding(1).unwrap().agenttomo_toolcall_id, None);
+        assert_eq!(hub.binding(1).unwrap().tool_call_id, None);
         hub.fork(1, 2);
         hub.exec(2, &json!({}), true);
-        assert_eq!(hub.binding(2).unwrap().agenttomo_toolcall_id, None);
+        assert_eq!(hub.binding(2).unwrap().tool_call_id, None);
         hub.fork(2, 3);
         assert_eq!(
-            hub.binding(3).unwrap().agenttomo_toolcall_id.as_deref(),
+            hub.binding(3).unwrap().tool_call_id.as_deref(),
             Some(tool.as_str()),
             "a fork-only worker must bind before any exec"
         );
@@ -455,21 +447,22 @@ mod tests {
         hub.fork(2, 4);
         hub.exec(4, &json!({}), false);
         assert_eq!(
-            hub.binding(3).unwrap().agenttomo_toolcall_id.as_deref(),
+            hub.binding(3).unwrap().tool_call_id.as_deref(),
             Some(tool.as_str())
         );
         assert_eq!(
-            hub.binding(4).unwrap().agenttomo_toolcall_id.as_deref(),
+            hub.binding(4).unwrap().tool_call_id.as_deref(),
             Some(next.as_str()),
             "a persistent runtime helper must not pass its first call to later workers"
         );
     }
+
     #[tokio::test]
     async fn cancellation_uses_pinned_processes_and_catches_later_children() {
         use std::os::unix::process::ExitStatusExt;
         let hub = Hub::default();
         let scope = Scope {
-            agent_instance_id: "a".into(),
+            session_id: "a".into(),
             task_id: "t".into(),
         };
         hub.exec(
@@ -502,11 +495,12 @@ mod tests {
             hub.exited(identity);
         }
     }
+
     #[test]
     fn binding_is_frozen_across_exec_fork_and_later_calls() {
         let hub = Hub::default();
         let scope = Scope {
-            agent_instance_id: "a".into(),
+            session_id: "a".into(),
             task_id: "t".into(),
         };
         let (first, _) = hub.call(&scope, "model1", true);
@@ -516,26 +510,30 @@ mod tests {
         hub.exec(1, &env, false);
         hub.fork(1, 2);
         assert_eq!(
-            hub.binding(2).unwrap().agenttomo_toolcall_id.as_deref(),
+            hub.binding(2).unwrap().tool_call_id.as_deref(),
             Some(first.as_str())
         );
-        assert_eq!(hub.binding(2).unwrap().association, "inherited_inferred");
+        assert_eq!(
+            hub.binding(2).unwrap().association,
+            Association::InheritedInferred
+        );
         hub.exec(
             3,
             &json!({"AGENTTOMO_AGENT_ID":"a","AGENTTOMO_TASK_ID":"other"}),
             false,
         );
-        assert_eq!(hub.binding(3).unwrap().agenttomo_toolcall_id, None);
+        assert_eq!(hub.binding(3).unwrap().tool_call_id, None);
     }
+
     #[test]
     fn model_call_ids_are_scoped_and_replayed_results_are_deduplicated() {
         let hub = Hub::default();
         let scope = Scope {
-            agent_instance_id: "a".into(),
+            session_id: "a".into(),
             task_id: "t".into(),
         };
         let other = Scope {
-            agent_instance_id: "b".into(),
+            session_id: "b".into(),
             task_id: "t".into(),
         };
         assert_ne!(

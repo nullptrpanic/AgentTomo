@@ -3,8 +3,8 @@
 pub(crate) mod child;
 pub(crate) mod collector;
 mod mounts;
-pub(crate) mod protocol;
-pub(crate) mod rootfs;
+pub mod protocol;
+pub mod rootfs;
 mod streams;
 pub(crate) mod trust;
 
@@ -88,6 +88,7 @@ pub async fn run(
                 Message::Stderr(bytes) => forward("stderr", tokio::io::stderr(), &bytes).await?,
                 Message::RootExit(code) => return Ok(code),
                 Message::Error(error) => return Err(io::Error::other(error)),
+                Message::Workspace(_) => {}
             }
         }
     };

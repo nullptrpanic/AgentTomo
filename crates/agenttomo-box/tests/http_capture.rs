@@ -129,6 +129,15 @@ fn json_model_responses_keep_http_evidence_and_semantic_outcomes() {
         );
         assert!(!events.iter().any(|e| e["kind"] == "network.stream.open"));
         assert_eq!(data("agent.model.complete")["status"], outcome);
+        assert_eq!(data("agent.model.complete")["protocol"], "openai.responses");
+        assert_eq!(data("agent.model.complete")["session_id"], "fixture");
+        assert_eq!(data("agent.model.complete")["step_kind"], "llm");
+        assert!(
+            data("agent.model.complete")["step_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("step-"))
+        );
+        assert!(data("agent.model.complete")["transport_request_id"].is_u64());
         let payload = &data("agent.model.complete")["payload"];
         let offset = payload["offset"].as_u64().unwrap() as usize;
         let size = payload["captured_bytes"].as_u64().unwrap() as usize;
@@ -147,6 +156,195 @@ fn json_model_responses_keep_http_evidence_and_semantic_outcomes() {
             );
         }
     }
+}
+
+#[test]
+fn standalone_run_parses_model_traffic_without_agent_scope_binding() {
+    let body = r#"{"id":"response-standalone","status":"completed","output":[{"id":"reply","type":"message","content":[{"type":"output_text","text":"standalone answer"}]}]}"#;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_headers(&mut stream);
+        let mut request = [0; 2];
+        stream.read_exact(&mut request).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let fixture = fixture();
+    let mut command = fixture.command(&format!(
+        "exec curl --noproxy '*' --max-time 5 -sS -d '{{}}' http://{address}/v1/responses"
+    ));
+    command.arg("--capture-http");
+    let output = Fixture::wait(command);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap();
+    let events = fixture.events();
+    let data = |kind: &str| {
+        &events
+            .iter()
+            .find(|e| e["kind"] == kind)
+            .unwrap_or_else(|| panic!("missing {kind}"))["data"]
+    };
+    assert_eq!(data("agent.model.complete")["status"], "completed");
+    assert_eq!(data("agent.model.complete")["protocol"], "openai.responses");
+    assert!(data("agent.model.complete").get("session_id").is_none());
+    assert!(data("agent.model.complete").get("task_id").is_none());
+    assert_eq!(data("agent.message")["preview"], "standalone answer");
+}
+
+#[test]
+fn agentkit_run_sse_captures_tool_calls_results_and_completes_on_clean_eof() {
+    let request_body = serde_json::json!({
+        "appName": "harness_app",
+        "userId": "u1",
+        "sessionId": "s1",
+        "streaming": true,
+        "harness": {"model_name": "doubao-seed-2-1-turbo"},
+        "newMessage": {"role": "user", "parts": [{"text": "run id"}]}
+    })
+    .to_string();
+    let sse_frames = [
+        serde_json::json!({
+            "invocationId": "inv-e2e-1",
+            "interactionId": "turn-1",
+            "author": "harness_agent",
+            "partial": false,
+            "finishReason": "STOP",
+            "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 12, "totalTokenCount": 52},
+            "content": {
+                "role": "model",
+                "parts": [
+                    {"text": "Need to check user identity.", "thought": true},
+                    {"functionCall": {"id": "call_exec_1", "name": "Execute", "args": {"command": "id"}}}
+                ]
+            }
+        }),
+        serde_json::json!({
+            "invocationId": "inv-e2e-1",
+            "interactionId": "turn-1-tool",
+            "author": "harness_agent",
+            "partial": false,
+            "content": {
+                "role": "user",
+                "parts": [
+                    {"functionResponse": {"id": "call_exec_1", "name": "Execute", "response": {"stdout": "uid=0(root)\n", "exit_code": 0}}}
+                ]
+            }
+        }),
+        serde_json::json!({
+            "invocationId": "inv-e2e-1",
+            "interactionId": "turn-2",
+            "author": "harness_agent",
+            "partial": false,
+            "finishReason": "STOP",
+            "usageMetadata": {"promptTokenCount": 60, "candidatesTokenCount": 8, "totalTokenCount": 68},
+            "content": {
+                "role": "model",
+                "parts": [{"text": "You are root."}]
+            }
+        }),
+    ];
+    let sse_body: String = sse_frames
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n"))
+        .collect();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let req_len = request_body.len();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let headers = String::from_utf8(read_headers(&mut stream)).unwrap();
+        assert!(headers.starts_with("POST /run_sse HTTP/1.1"), "{headers}");
+        let mut received = vec![0; req_len];
+        stream.read_exact(&mut received).unwrap();
+        // Close cleanly via Transfer-Encoding: chunked without [DONE].
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            sse_body.len(),
+            sse_body
+        )
+        .unwrap();
+        stream.flush().unwrap();
+    });
+
+    let fixture = fixture();
+    std::fs::write(fixture.0.join("req.json"), &request_body).unwrap();
+    let mut command = fixture.command(&format!(
+        "export AGENTTOMO_AGENT_ID=fixture AGENTTOMO_TASK_ID=task; exec curl --noproxy '*' --max-time 10 -fsS -H 'Content-Type: application/json' --data-binary @req.json http://{address}/run_sse"
+    ));
+    command.arg("--capture-http");
+    let output = Fixture::wait(command);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap();
+
+    let events = fixture.events();
+    let data = |kind: &str| {
+        &events
+            .iter()
+            .find(|e| e["kind"] == kind)
+            .unwrap_or_else(|| panic!("missing {kind} in {events:?}"))["data"]
+    };
+    assert!(!events.iter().any(|e| e["kind"] == "agent.capture.error"));
+    assert_eq!(data("agent.model.request")["protocol"], "volcengine.agentkit.run_sse");
+    assert_eq!(data("agent.model.request")["step_kind"], "agent");
+    assert_eq!(data("agent.model.request")["model"], "doubao-seed-2-1-turbo");
+    // Shared Observer preserves request model_name for Started when frame omits modelVersion.
+    assert_eq!(data("agent.model.started")["model"], "doubao-seed-2-1-turbo");
+    assert_eq!(data("agent.reasoning")["preview"], "Need to check user identity.");
+    assert_eq!(data("agent.tool.started")["name"], "Execute");
+    assert_eq!(data("agent.tool.call")["name"], "Execute");
+    assert_eq!(data("agent.tool.call")["execution"], "provider_or_native");
+    assert_eq!(data("agent.tool.result")["name"], "Execute");
+    assert_eq!(
+        data("agent.tool.call")["tool_call_id"],
+        data("agent.tool.result")["tool_call_id"]
+    );
+    assert_eq!(
+        data("agent.model.request")["step_id"],
+        data("agent.model.complete")["step_id"]
+    );
+    assert_eq!(data("agent.message")["preview"], "You are root.");
+    assert_eq!(data("agent.message")["message_kind"], "final");
+    assert_eq!(data("agent.model.complete")["status"], "completed");
+    assert_eq!(data("agent.model.complete")["step_kind"], "agent");
+    assert_eq!(data("agent.model.complete")["usage"]["input_tokens"], 100);
+    assert_eq!(data("agent.model.complete")["usage"]["output_tokens"], 20);
+    assert_eq!(data("agent.model.complete")["usage"]["total_tokens"], 120);
+
+    // Verify full structured tool arguments and output are persisted in agent-payloads.bin.
+    let stored = std::fs::read(fixture.0.join("run/agent-payloads.bin")).unwrap();
+    let load_payload = |kind: &str| -> Value {
+        let p = &data(kind)["payload"];
+        let offset = p["offset"].as_u64().unwrap() as usize;
+        let size = p["captured_bytes"].as_u64().unwrap() as usize;
+        serde_json::from_slice(&stored[offset..offset + size]).unwrap()
+    };
+    assert_eq!(
+        load_payload("agent.tool.call"),
+        serde_json::json!({"command": "id"})
+    );
+    assert_eq!(
+        load_payload("agent.tool.result"),
+        serde_json::json!({"stdout": "uid=0(root)\n", "exit_code": 0})
+    );
 }
 
 #[test]

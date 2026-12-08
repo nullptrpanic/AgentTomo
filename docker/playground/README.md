@@ -27,10 +27,10 @@ docker run --rm -it agenttomo-playground:24.04
 通过 Playground 使用：
 
 ```bash
-cargo run -p agenttomo-box -- playground
+cargo run -p agenttomo-playground
 
 # 也可以显式指定其他本地兼容镜像。
-cargo run -p agenttomo-box -- playground --image my-compatible-image:latest
+cargo run -p agenttomo-playground -- --image my-compatible-image:latest
 ```
 
 网络后端要求内核支持 namespace 内的 IPv4/IPv6 TPROXY 和策略路由。运行时仍以当前用户 UID/GID 执行，清空 capabilities，启用 no-new-privileges，为嵌套 user/net namespace 使用 seccomp=unconfined、apparmor=unconfined（开发用，放宽容器策略）。查看接口和普通 HTTP/DNS 请求可以直接使用；修改网络配置、抓包、附加跟踪其他进程等操作仍受容器权限限制。

@@ -1,29 +1,43 @@
-//! Model-wire evidence and process correlation. Agent launch adapters are separate.
-mod adapter;
-mod agentkit;
+//! Model-wire evidence, process correlation, and agent-agnostic sandbox workspace execution.
 mod bindings;
-mod chat_completions;
-mod codex;
-mod protocol;
-mod responses;
-pub mod store;
+pub(crate) mod store;
 mod wire;
-pub mod workspace;
+pub(crate) mod workspace;
 
-pub use adapter::{
-    Adapter, AgentConfig, Installation, ObservationRules, discover, observation_rules,
+use std::{collections::BTreeSet, path::PathBuf};
+
+pub use agenttomo_core::protocol::{
+    self, ChainDetector, HostMatch, MAX_CONTENT, ModelDecoder, ModelDetector, ModelEvent,
+    ModelProtocol, PathMatch, RequestHead, RouteDetector, RouteRule, StepKind, StreamEnd,
+    StreamEvent, default_detector,
 };
-pub use bindings::{Binding, Hub, Scope};
-pub use protocol::{Event, Protocol};
-pub use wire::Observer;
-
-pub const MAX_CONTENT: usize = 32 * 1024 * 1024;
+pub use agenttomo_core::trajectory::BoundModelEvent;
+pub use agenttomo_core::workspace::{ObservationRules, WorkspaceSpec};
+pub use bindings::{Association, Binding, Hub, Scope};
+pub use wire::{Observer, StepTracker};
 
 pub fn now() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos()
+}
+
+/// Merge workspace-declared observation rules with baseline private-path exclusions.
+/// Exclusions never classify a process as an agent runtime.
+pub fn observation_rules(workspace: Option<&WorkspaceSpec>) -> ObservationRules {
+    let mut rules = workspace
+        .map(|spec| spec.observation_rules.clone())
+        .unwrap_or_default();
+    let mut private_paths: BTreeSet<PathBuf> = [PathBuf::from(crate::records::sandbox::ROOT)]
+        .into_iter()
+        .collect();
+    if let Some(spec) = workspace {
+        private_paths.insert(spec.home.clone());
+    }
+    private_paths.extend(rules.private_paths);
+    rules.private_paths = private_paths.into_iter().collect();
+    rules
 }
 
 /// Read only correlation variables. Other environment values never enter logs.
@@ -63,11 +77,52 @@ pub fn environment(pid: nix::unistd::Pid) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    #[test]
+    fn no_agent_does_not_select_a_runtime_but_keeps_private_preview_paths() {
+        let rules = super::observation_rules(None);
+        assert!(rules.runtime_executables.is_empty());
+        for path in ["/records/codex/auth.json", "/records/custom/secret.json"] {
+            assert!(
+                rules
+                    .private_paths
+                    .iter()
+                    .any(|root| Path::new(path).starts_with(root)),
+                "expected {path} to be excluded from file previews"
+            );
+        }
+        let custom = super::WorkspaceSpec {
+            metadata: agenttomo_core::workspace::AgentMetadata {
+                id: "custom".into(),
+                name: "Custom".into(),
+                avatar: "C".into(),
+                authentication_hint: String::new(),
+                supports_security_tests: false,
+            },
+            home: "/records/custom".into(),
+            prepend_path: Vec::new(),
+            env: Default::default(),
+            env_file: None,
+            observation_rules: super::ObservationRules {
+                runtime_executables: vec!["/opt/custom/bin/agent".into()],
+                private_paths: vec!["/root/.custom-config".into()],
+            },
+        };
+        let merged = super::observation_rules(Some(&custom));
+        assert!(
+            merged
+                .private_paths
+                .iter()
+                .any(|root| Path::new("/root/.custom-config/token.json").starts_with(root))
+        );
+    }
+
     #[test]
     fn runtime_rules_match_the_running_executable() {
         let pid = nix::unistd::getpid();
         let scope = super::Scope {
-            agent_instance_id: "a".into(),
+            session_id: "a".into(),
             task_id: "t".into(),
         };
         let env = serde_json::json!({"AGENTTOMO_AGENT_ID":"a","AGENTTOMO_TASK_ID":"t"});
@@ -76,7 +131,7 @@ mod tests {
             hub.call(&scope, "call", true);
             hub.observe_exec(1, &env, pid);
             assert_eq!(
-                hub.binding(1).unwrap().association == "agent_runtime",
+                hub.binding(1).unwrap().association == super::Association::AgentRuntime,
                 is_runtime
             );
         }

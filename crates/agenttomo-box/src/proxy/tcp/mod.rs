@@ -35,11 +35,7 @@ impl Context {
     pub(super) fn event(&self, kind: &'static str, mut data: serde_json::Value) -> Observation {
         data["connection_id"] = self.connection_id.into();
         association::fields(self.key, self.metadata.as_ref(), &mut data);
-        Observation {
-            source: "tcp_proxy",
-            kind,
-            data,
-        }
+        Observation::new("tcp_proxy", kind, data)
     }
 }
 

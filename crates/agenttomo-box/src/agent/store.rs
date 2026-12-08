@@ -1,6 +1,7 @@
 //! Append complete semantic payloads, independently of network preview windows.
 use super::MAX_CONTENT;
-use serde_json::{Value, json};
+use agenttomo_core::trajectory::PayloadRef;
+use serde_json::Value;
 use std::{io, path::Path};
 use tokio::{fs::File, io::AsyncWriteExt, sync::Mutex};
 
@@ -20,7 +21,7 @@ impl Store {
             failed: false,
         })))
     }
-    pub async fn save(&self, value: &Value) -> io::Result<Value> {
+    pub async fn save(&self, value: &Value) -> io::Result<PayloadRef> {
         let bytes = serde_json::to_vec(value)?;
         if bytes.len() > MAX_CONTENT {
             return Err(io::Error::other("semantic payload exceeded 32 MiB"));
@@ -41,7 +42,7 @@ impl Store {
                 "512 MiB semantic payload budget exhausted",
             ));
         }
-        let reference = json!({"offset":*offset,"captured_bytes":bytes.len(),"status":"complete","encoding":"json"});
+        let reference = PayloadRef::complete_json(*offset, bytes.len());
         let result = async {
             file.write_all(&bytes).await?;
             file.flush().await
@@ -59,6 +60,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     #[tokio::test]
     async fn a_storage_error_never_publishes_or_reuses_a_partial_range() {
         let file = tokio::fs::OpenOptions::new()
