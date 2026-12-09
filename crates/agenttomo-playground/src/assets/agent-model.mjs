@@ -61,11 +61,17 @@ function progress(task, phase) {
 }
 
 export class AgentModel {
-  constructor() { this.name = "Agent"; this.tasks = new Map(); this.runningTasks = new Set(); this.tools = new Map(); this.bindings = new Map(); }
+  constructor() { this.name = "Agent"; this.sessions = new Map(); this.tasks = new Map(); this.runningTasks = new Set(); this.tools = new Map(); this.bindings = new Map(); }
+  session(id) {
+    if (!this.sessions.has(id)) {
+      this.sessions.set(id, { id, tasks: new Map(), taskIds: [], activity: 0 });
+    }
+    return this.sessions.get(id);
+  }
   task(id) {
     if (!this.tasks.has(id)) {
       const task = {
-        id, prompt: "", state: "running", sourceMode: null, conversationId: null,
+        id, sessionId: null, prompt: "", state: "running", sourceMode: null, conversationId: null,
         phase: `Starting ${this.name}`, queuedAt: Date.now(), activity: 0,
         timeline: [], rounds: [], stepsById: new Map(), messages: new Map(), tools: new Map(), errors: [], current: null,
       };
@@ -83,6 +89,15 @@ export class AgentModel {
     }
     if (!event.kind.startsWith("agent.") || !d.task_id) return;
     const task = this.task(d.task_id);
+    if (typeof d.session_id === "string" && d.session_id) {
+      task.sessionId = d.session_id;
+      const session = this.session(d.session_id);
+      if (!session.tasks.has(task.id)) {
+        session.tasks.set(task.id, task);
+        session.taskIds.push(task.id);
+      }
+      session.activity = Math.max(session.activity, event.sequence || 0);
+    }
     const observed = toMillis(event.observed_unix_ns ?? d.captured_unix_ns);
     if (task.state === "running" && !task.finished && Number.isFinite(observed)) {
       // A replayed or delayed event must not rewind the live clock.

@@ -223,3 +223,161 @@ test("null timestamps stay unknown and late started events do not revive finishe
   assert.equal(model.runningTasks.size, 0);
   assert.equal(task.clockOffset, undefined);
 });
+
+test("canonical agenttomo-http MA-Infra / AgentKit trajectories render with full tool pairing, reasoning, usage, and final answer", () => {
+  const model = new AgentModel();
+  let sequence = 0;
+  const add = (kind, data = {}) => model.add({
+    schema_version: 2,
+    sequence: ++sequence,
+    source: "http_client",
+    category: "agent",
+    kind,
+    observed_unix_ns: sequence * 1_000_000,
+    data: {
+      session_id: "http-sess-1",
+      task_id: "task-1",
+      captured_unix_ns: sequence * 1_000_000,
+      ...data,
+    },
+  });
+
+  add("agent.task.started", {
+    source_mode: "http",
+    prompt: "Check environment",
+    conversation_id: "ses_ma_1",
+  });
+  add("agent.model.request", {
+    protocol: "volcengine.ma_infra",
+    step_id: "step-1",
+    step_kind: "agent",
+    transport_request_id: 1,
+    stream: false,
+  });
+  add("agent.model.started", {
+    protocol: "volcengine.ma_infra",
+    step_id: "step-1",
+    step_kind: "agent",
+    response_id: "step-1",
+    status: "running",
+    status_code: 200,
+  });
+  add("agent.reasoning", {
+    protocol: "volcengine.ma_infra",
+    step_id: "step-1",
+    step_kind: "agent",
+    item_id: "ev_1",
+    preview: "Inspecting host identity",
+    text_bytes: 24,
+  });
+  add("agent.tool.started", {
+    protocol: "volcengine.ma_infra",
+    step_id: "step-1",
+    step_kind: "agent",
+    tool_call_id: "tool-1",
+    external_call_id: "step-1-tool-1",
+    name: "Execute",
+    tool_type: "function_call",
+    execution: "provider_or_native",
+    visibility: "model_output",
+  });
+  add("agent.tool.call", {
+    protocol: "volcengine.ma_infra",
+    step_id: "step-1",
+    step_kind: "agent",
+    tool_call_id: "tool-1",
+    external_call_id: "step-1-tool-1",
+    name: "Execute",
+    tool_type: "function_call",
+    execution: "provider_or_native",
+    visibility: "model_output",
+    preview: "Structured content",
+    payload: { status: "complete", offset: 0, captured_bytes: 18, encoding: "json" },
+  });
+  add("agent.tool.result", {
+    protocol: "volcengine.ma_infra",
+    step_id: "step-1",
+    step_kind: "agent",
+    tool_call_id: "tool-1",
+    external_call_id: "step-1-tool-1",
+    name: "Execute",
+    tool_type: "function_call",
+    execution: "provider_or_native",
+    visibility: "model_output",
+    preview: "Structured content",
+    payload: { status: "complete", offset: 18, captured_bytes: 22, encoding: "json" },
+  });
+  add("agent.message", {
+    protocol: "volcengine.ma_infra",
+    step_id: "step-1",
+    step_kind: "agent",
+    item_id: "ev_4",
+    role: "assistant",
+    message_kind: "unknown",
+    preview: "Running on Linux.",
+    text_bytes: 17,
+    payload: { status: "complete", offset: 40, captured_bytes: 19, encoding: "json" },
+  });
+  add("agent.model.complete", {
+    protocol: "volcengine.ma_infra",
+    step_id: "step-1",
+    step_kind: "agent",
+    status: "completed",
+    status_code: 200,
+    usage: { input_tokens: 11, output_tokens: 7, total_tokens: 18 },
+  });
+  add("agent.task.finished", {
+    status: "completed",
+  });
+
+  const task = model.task("task-1");
+  assert.equal(task.sourceMode, "http");
+  assert.equal(task.conversationId, "ses_ma_1");
+  assert.equal(task.state, "completed");
+  assert.equal(task.rounds.length, 1);
+  assert.equal(task.rounds[0].stepKind, "agent");
+  assert.equal(task.rounds[0].reasoning.get("ev_1").preview, "Inspecting host identity");
+  assert.deepEqual(task.rounds[0].usage, { input_tokens: 11, output_tokens: 7, total_tokens: 18 });
+  assert.equal(model.tools.size, 1);
+  const tool = model.tools.get("tool-1");
+  assert.equal(tool.name, "Execute");
+  assert.equal(tool.external, "step-1-tool-1");
+  assert.equal(tool.arguments.data.payload.captured_bytes, 18);
+  assert.equal(tool.output.data.payload.captured_bytes, 22);
+  const msg = task.messages.get("ev_4");
+  assert.equal(msg.text, "Running on Linux.");
+  assert.equal(isFinalMessage(task, msg), true);
+  assert.equal(task.sessionId, "http-sess-1");
+  assert.deepEqual(model.sessions.get("http-sess-1").taskIds, ["task-1"]);
+});
+
+test("three-tier session -> task -> step hierarchy isolates multi-session box and managed-agent runs", () => {
+  const model = new AgentModel();
+  let seq = 0;
+  const emit = (kind, data) => model.add({ schema_version: 2, sequence: ++seq, kind, data });
+
+  // Session A (self-built box agent): 1 session -> 2 tasks -> task 1 has 2 LLM steps
+  emit("agent.task.started", { session_id: "sess_a", task_id: "task_a1", source_mode: "box", prompt: "t1" });
+  emit("agent.model.request", { session_id: "sess_a", task_id: "task_a1", step_id: "step_a1_1", step_kind: "llm" });
+  emit("agent.model.request", { session_id: "sess_a", task_id: "task_a1", step_id: "step_a1_2", step_kind: "llm" });
+  emit("agent.task.finished", { session_id: "sess_a", task_id: "task_a1", status: "completed" });
+  emit("agent.task.started", { session_id: "sess_a", task_id: "task_a2", source_mode: "box", prompt: "t2" });
+  emit("agent.model.request", { session_id: "sess_a", task_id: "task_a2", step_id: "step_a2_1", step_kind: "llm" });
+  emit("agent.task.finished", { session_id: "sess_a", task_id: "task_a2", status: "completed" });
+
+  // Session B (managed HTTP agent): 1 session -> 1 task -> 1 distinct agent step (1:1, task_id != step_id)
+  emit("agent.task.started", { session_id: "sess_b", task_id: "task_b1", source_mode: "http", prompt: "m1" });
+  emit("agent.model.request", { session_id: "sess_b", task_id: "task_b1", step_id: "step_b1_1", step_kind: "agent" });
+  emit("agent.task.finished", { session_id: "sess_b", task_id: "task_b1", status: "completed" });
+
+  assert.equal(model.sessions.size, 2);
+  assert.deepEqual(model.sessions.get("sess_a").taskIds, ["task_a1", "task_a2"]);
+  assert.deepEqual(model.sessions.get("sess_b").taskIds, ["task_b1"]);
+  assert.equal(model.task("task_a1").rounds.length, 2);
+  assert.equal(model.task("task_a2").rounds.length, 1);
+  const managedTask = model.task("task_b1");
+  assert.equal(managedTask.sessionId, "sess_b");
+  assert.equal(managedTask.rounds.length, 1);
+  assert.equal(managedTask.rounds[0].stepKind, "agent");
+  assert.notEqual(managedTask.id, managedTask.rounds[0].stepId);
+});
