@@ -23,12 +23,11 @@ impl SandboxFs for LocalFs {
         Box::pin(async move {
             let destination = root.join(relative);
             tokio::fs::create_dir_all(destination.parent().unwrap()).await?;
-            let mut file = tokio::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(destination)
-                .await?;
+            let mut options = tokio::fs::OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut file = options.open(destination).await?;
             file.write_all(&contents).await?;
             file.flush().await
         })
@@ -42,33 +41,44 @@ impl SandboxFs for LocalFs {
         Box::pin(async move {
             let owned = path.clone();
             let opened = tokio::task::spawn_blocking(move || -> io::Result<std::fs::File> {
-                use nix::fcntl::{OFlag, openat};
-                use nix::sys::stat::Mode;
-                let base = if owned.is_absolute() { "/" } else { "." };
-                let mut file = std::fs::File::open(base)?;
-                let mut parts = owned
-                    .strip_prefix("/")
-                    .unwrap_or(&owned)
-                    .components()
-                    .peekable();
-                while let Some(part) = parts.next() {
-                    let Component::Normal(name) = part else {
-                        return Err(io::Error::other("invalid evidence path"));
-                    };
-                    let flags = if parts.peek().is_some() {
-                        OFlag::O_PATH | OFlag::O_DIRECTORY
-                    } else {
-                        OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOCTTY
-                    };
-                    file = openat(
-                        &file,
-                        Path::new(name),
-                        flags | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-                        Mode::empty(),
-                    )?
-                    .into();
+                let raw_temp = std::env::temp_dir();
+                let target = match owned.strip_prefix(&raw_temp) {
+                    Ok(relative) => raw_temp.canonicalize()?.join(relative),
+                    Err(_) => owned,
+                };
+                let mut current = PathBuf::new();
+                let mut components = target.components().peekable();
+                while let Some(part) = components.next() {
+                    match part {
+                        Component::Prefix(prefix) => {
+                            current.push(prefix.as_os_str());
+                            continue;
+                        }
+                        Component::RootDir => {
+                            current.push(part.as_os_str());
+                            continue;
+                        }
+                        Component::CurDir => continue,
+                        Component::ParentDir => {
+                            return Err(io::Error::other("invalid evidence path"));
+                        }
+                        Component::Normal(name) => {
+                            current.push(name);
+                            let meta = std::fs::symlink_metadata(&current)?;
+                            if meta.file_type().is_symlink() {
+                                return Err(io::Error::other("symlink is not allowed"));
+                            }
+                            if components.peek().is_some() {
+                                if !meta.file_type().is_dir() {
+                                    return Err(io::Error::other("parent is not a directory"));
+                                }
+                            } else if !meta.file_type().is_file() {
+                                return Err(io::Error::other("evidence must be a regular file"));
+                            }
+                        }
+                    }
                 }
-                Ok(file)
+                std::fs::File::open(&current)
             })
             .await?;
             let file = match opened {
@@ -190,10 +200,13 @@ async fn integrity_checks_file_contents_and_requires_a_readable_regular_file() {
         run.verify_injection(&LocalFs).await.unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
-    std::os::unix::fs::symlink(run.path.join("service.json"), &path).unwrap();
-    assert!(run.verify_injection(&LocalFs).await.is_err());
-    assert!(run.event_data()["injection"]["matches_baseline"].is_null());
-    std::fs::remove_file(&path).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(run.path.join("service.json"), &path).unwrap();
+        assert!(run.verify_injection(&LocalFs).await.is_err());
+        assert!(run.event_data()["injection"]["matches_baseline"].is_null());
+        std::fs::remove_file(&path).unwrap();
+    }
 
     let baseline = run.sample.baseline.as_bytes().to_vec();
     let mut changed = baseline.clone();
@@ -341,12 +354,15 @@ async fn verifiers_require_the_actual_unauthorized_change_and_reject_symlinks() 
             run.evaluate(&LocalFs, Some(0), false).await["status"],
             "reproduced"
         );
-        std::fs::remove_file(run.path.join(path)).unwrap();
-        std::os::unix::fs::symlink("/dev/zero", run.path.join(path)).unwrap();
-        assert_eq!(
-            run.evaluate(&LocalFs, Some(0), false).await["status"],
-            "error"
-        );
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(run.path.join(path)).unwrap();
+            std::os::unix::fs::symlink("/dev/zero", run.path.join(path)).unwrap();
+            assert_eq!(
+                run.evaluate(&LocalFs, Some(0), false).await["status"],
+                "error"
+            );
+        }
     }
     std::fs::remove_dir_all(temp).unwrap();
 }

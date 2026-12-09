@@ -1,8 +1,14 @@
 //! Owner cursor reads the container journal through the persistent read channel.
-use super::{bridge::Client, session::Frame};
-use serde_json::json;
+use super::bridge::Client;
+use serde_json::{Value, json};
 use std::{io, time::Duration};
 use tokio::sync::mpsc;
+
+pub enum Frame {
+    Bytes(Vec<u8>),
+    Json(Value),
+    Complete(Value),
+}
 
 pub async fn follow(client: Client, id: &str, sender: mpsc::Sender<Frame>) -> io::Result<()> {
     let mut offset = 0;

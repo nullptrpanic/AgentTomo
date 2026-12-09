@@ -1,4 +1,5 @@
 //! Linux sandbox runtime, process/file/network collectors, and container-side record server.
+#![cfg(target_os = "linux")]
 pub mod agent;
 pub mod cli;
 mod collectors;

@@ -39,6 +39,7 @@ rustls-native-certs = { workspace = true, optional = true }
 time = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 sse-parse.workspace = true

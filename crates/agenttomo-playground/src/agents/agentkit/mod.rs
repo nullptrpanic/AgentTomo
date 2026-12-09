@@ -8,7 +8,6 @@ mod veadk;
 use std::{
     collections::BTreeMap,
     io,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -38,7 +37,17 @@ struct Installed {
 fn executable(path: &Path) -> Option<PathBuf> {
     let path = path.canonicalize().ok()?;
     let meta = path.metadata().ok()?;
-    (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(path)
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+    }
+    Some(path)
 }
 
 fn locate(variable: &str, name: &str) -> Option<PathBuf> {

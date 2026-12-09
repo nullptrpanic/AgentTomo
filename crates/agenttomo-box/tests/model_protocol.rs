@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use agenttomo_box::agent::{
     Hub, ModelDetector, Observer, RequestHead, RouteDetector, RouteRule, Scope, StepKind,
     StreamEvent, default_detector,

@@ -1,22 +1,30 @@
 //! Host Web workbench for AgentTomo: owner WebSockets manage Docker sessions,
 //! pluggable host-side agent drivers, security samples, and read-only session journals.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
 mod agent_egress;
 pub mod agents;
 mod assets;
 mod bridge;
 pub mod cli;
 pub mod config;
+#[cfg(target_os = "linux")]
 mod docker;
 mod samples;
 pub mod sandbox;
+#[cfg(target_os = "linux")]
 mod session;
 mod trace_feed;
 
 pub use agenttomo_gateway as gateway;
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Write};
+use std::io;
+#[cfg(target_os = "linux")]
+use std::io::Write;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -26,6 +34,7 @@ use agenttomo_core::{
     session::{constant_time_eq, valid_session},
     workspace::AgentMetadata,
 };
+#[cfg(target_os = "linux")]
 use agenttomo_gateway::Gateway;
 use axum::{
     Json, Router,
@@ -64,17 +73,26 @@ pub fn run_cli_with_registry(registry: Registry) -> ExitCode {
 }
 
 struct Settings {
+    #[cfg(target_os = "linux")]
     image: String,
+    #[cfg(target_os = "linux")]
     image_id: String,
+    #[cfg(target_os = "linux")]
     box_binary: PathBuf,
+    #[cfg(target_os = "linux")]
     session_tmpfs_size_mib: u32,
     token: String,
+    #[cfg(target_os = "linux")]
     file_preview: agenttomo_box::recording::file_preview::Limits,
+    #[cfg(target_os = "linux")]
     http: agenttomo_box::proxy::http::Options,
+    #[cfg(target_os = "linux")]
     rootfs: agenttomo_box::execution::rootfs::Options,
     registered_agents: Vec<AgentMetadata>,
     agents: Vec<Arc<dyn Installation>>,
+    #[cfg(target_os = "linux")]
     proxy: Option<agenttomo_core::proxy::outbound::Proxy>,
+    #[cfg(target_os = "linux")]
     credential_gateway: Option<Arc<Gateway>>,
 }
 
@@ -87,12 +105,14 @@ struct App {
     shutdown: CancellationToken,
     sessions: TaskTracker,
     running: Arc<Mutex<HashMap<String, Option<i32>>>>,
+    #[cfg(target_os = "linux")]
     proxy_peers: agent_egress::Peers,
     bridges: Arc<Mutex<HashMap<String, bridge::Client>>>,
     ended_viewers: Arc<Mutex<VecDeque<(String, String)>>>,
 }
 
 impl App {
+    #[cfg(any(target_os = "linux", test))]
     fn remember_ended_viewer(&self, id: String, viewer: String) {
         let mut ended = self.ended_viewers.lock().unwrap();
         if ended.len() >= MAX_ENDED_VIEWERS {
@@ -151,12 +171,14 @@ impl Access {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn executable(path: &Path) -> Option<PathBuf> {
     let path = std::fs::canonicalize(path).ok()?;
     let meta = path.metadata().ok()?;
     (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(path)
 }
 
+#[cfg(target_os = "linux")]
 fn resolve_box_binary(explicit: Option<&Path>) -> io::Result<PathBuf> {
     if let Some(path) = explicit {
         return executable(path).ok_or_else(|| {
@@ -200,69 +222,82 @@ pub async fn run(options: PlaygroundArgs) -> io::Result<()> {
 
 pub async fn run_with_registry(options: PlaygroundArgs, registry: Registry) -> io::Result<()> {
     let config = config::Config::load_with_registry(&options, &registry)?;
-    let registered_agents = registry
-        .adapters()
-        .iter()
-        .map(|adapter| adapter.metadata())
-        .collect();
-    let box_binary = resolve_box_binary(options.box_bin.as_deref())?;
-    let image_id = docker::check(&config.image).await?;
-    let shutdown = CancellationToken::new();
-    let proxy_peers = agent_egress::Peers::default();
-    let credential_gateway = (!config.agents.is_empty())
-        .then(|| Gateway::new().map(Arc::new))
-        .transpose()?;
-    let proxy = agent_egress::configure(
-        config.proxy,
-        proxy_peers.clone(),
-        shutdown.clone(),
-        credential_gateway.clone(),
-    )
-    .await?;
-    let mut http = options.http.options();
-    http.enabled = config.capture_http;
-    let app = App {
-        settings: Arc::new(Settings {
-            image: config.image,
-            image_id,
-            box_binary,
-            session_tmpfs_size_mib: options.session_tmpfs_size_mib,
-            token: uuid::Uuid::new_v4().simple().to_string(),
-            file_preview: options.file_preview.limits(),
-            http,
-            rootfs: options.rootfs.options(),
-            registered_agents,
-            agents: config.agents,
-            proxy,
-            credential_gateway,
-        }),
-        shutdown,
-        sessions: TaskTracker::new(),
-        running: Default::default(),
-        proxy_peers,
-        bridges: Default::default(),
-        ended_viewers: Default::default(),
-    };
-    let listener = tokio::net::TcpListener::bind(config.listen).await?;
-    let address = listener.local_addr()?;
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    println!(
-        "AgentTomo playground: http://{address}/?token={}",
-        app.settings.token
-    );
-    io::stdout().flush()?;
-    let shutdown = app.shutdown.clone();
-    let result = axum::serve(listener, router(app.clone()))
-        .with_graceful_shutdown(async move {
-            tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
-            shutdown.cancel();
-        })
-        .await;
-    app.shutdown.cancel();
-    app.sessions.close();
-    app.sessions.wait().await;
-    result
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = config;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "local Docker sandboxes require a Linux host; agenttomo-playground cannot start sandboxes on this OS",
+        ))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let registered_agents = registry
+            .adapters()
+            .iter()
+            .map(|adapter| adapter.metadata())
+            .collect();
+        let box_binary = resolve_box_binary(options.box_bin.as_deref())?;
+        let image_id = docker::check(&config.image).await?;
+        let shutdown = CancellationToken::new();
+        let proxy_peers = agent_egress::Peers::default();
+        let credential_gateway = (!config.agents.is_empty())
+            .then(|| Gateway::new().map(Arc::new))
+            .transpose()?;
+        let proxy = agent_egress::configure(
+            config.proxy,
+            proxy_peers.clone(),
+            shutdown.clone(),
+            credential_gateway.clone(),
+        )
+        .await?;
+        let mut http = options.http.options();
+        http.enabled = config.capture_http;
+        let app = App {
+            settings: Arc::new(Settings {
+                image: config.image,
+                image_id,
+                box_binary,
+                session_tmpfs_size_mib: options.session_tmpfs_size_mib,
+                token: uuid::Uuid::new_v4().simple().to_string(),
+                file_preview: options.file_preview.limits(),
+                http,
+                rootfs: options.rootfs.options(),
+                registered_agents,
+                agents: config.agents,
+                proxy,
+                credential_gateway,
+            }),
+            shutdown,
+            sessions: TaskTracker::new(),
+            running: Default::default(),
+            proxy_peers,
+            bridges: Default::default(),
+            ended_viewers: Default::default(),
+        };
+        let listener = tokio::net::TcpListener::bind(config.listen).await?;
+        let address = listener.local_addr()?;
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut interrupt =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        println!(
+            "AgentTomo playground: http://{address}/?token={}",
+            app.settings.token
+        );
+        io::stdout().flush()?;
+        let shutdown = app.shutdown.clone();
+        let result = axum::serve(listener, router(app.clone()))
+            .with_graceful_shutdown(async move {
+                tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
+                shutdown.cancel();
+            })
+            .await;
+        app.shutdown.cancel();
+        app.sessions.close();
+        app.sessions.wait().await;
+        result
+    }
 }
 
 fn router(app: App) -> Router {
@@ -426,29 +461,42 @@ async fn websocket(
     if app.shutdown.is_cancelled() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    let agents = &app.settings.agents;
-    let installation = if let Some(id) = request.agent {
-        let Some(agent) = agents.iter().find(|agent| agent.metadata().id == id) else {
-            return (StatusCode::BAD_REQUEST, "Requested agent is unavailable.").into_response();
-        };
-        Some(agent)
-    } else {
-        agents.first()
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = upgrade;
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Local Docker sandboxes require a Linux host.",
+        )
+            .into_response()
     }
-    .cloned();
-    let tracked = app.sessions.token();
-    let upgrade = if let Some(token) = &request.access.token {
-        upgrade.protocols([format!("agenttomo.{token}")])
-    } else {
+    #[cfg(target_os = "linux")]
+    {
+        let agents = &app.settings.agents;
+        let installation = if let Some(id) = request.agent {
+            let Some(agent) = agents.iter().find(|agent| agent.metadata().id == id) else {
+                return (StatusCode::BAD_REQUEST, "Requested agent is unavailable.")
+                    .into_response();
+            };
+            Some(agent)
+        } else {
+            agents.first()
+        }
+        .cloned();
+        let tracked = app.sessions.token();
+        let upgrade = if let Some(token) = &request.access.token {
+            upgrade.protocols([format!("agenttomo.{token}")])
+        } else {
+            upgrade
+        };
         upgrade
-    };
-    upgrade
-        .max_message_size(64 * 1024)
-        .max_frame_size(64 * 1024)
-        .on_upgrade(move |socket| async move {
-            let _tracked = tracked;
-            session::serve(socket, app, installation).await;
-        })
+            .max_message_size(64 * 1024)
+            .max_frame_size(64 * 1024)
+            .on_upgrade(move |socket| async move {
+                let _tracked = tracked;
+                session::serve(socket, app, installation).await;
+            })
+    }
 }
 
 fn same_origin(headers: &HeaderMap) -> bool {
@@ -473,22 +521,32 @@ mod tests {
     async fn access_token_protects_the_page_and_assets_are_embedded() {
         let app = App {
             settings: Arc::new(Settings {
+                #[cfg(target_os = "linux")]
                 image: String::new(),
+                #[cfg(target_os = "linux")]
                 image_id: String::new(),
+                #[cfg(target_os = "linux")]
                 box_binary: PathBuf::new(),
+                #[cfg(target_os = "linux")]
                 session_tmpfs_size_mib: 512,
                 token: "test-token".into(),
+                #[cfg(target_os = "linux")]
                 file_preview: Default::default(),
+                #[cfg(target_os = "linux")]
                 http: Default::default(),
+                #[cfg(target_os = "linux")]
                 rootfs: Default::default(),
                 registered_agents: Vec::new(),
                 agents: Vec::new(),
+                #[cfg(target_os = "linux")]
                 proxy: None,
+                #[cfg(target_os = "linux")]
                 credential_gateway: None,
             }),
             shutdown: CancellationToken::new(),
             sessions: TaskTracker::new(),
             running: Default::default(),
+            #[cfg(target_os = "linux")]
             proxy_peers: Default::default(),
             bridges: Default::default(),
             ended_viewers: Default::default(),

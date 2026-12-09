@@ -30,14 +30,8 @@ use crate::{
     agents::{AgentSession, Installation, TurnRequest},
     bridge, docker, samples,
     sandbox::SandboxClient,
-    trace_feed,
+    trace_feed::{self, Frame},
 };
-
-pub enum Frame {
-    Bytes(Vec<u8>),
-    Json(Value),
-    Complete(Value),
-}
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

@@ -182,19 +182,135 @@ impl Gateway {
     }
 }
 
+#[cfg(unix)]
 fn local_interface_ips() -> io::Result<Vec<IpAddr>> {
-    let mut local = Vec::new();
-    for interface in nix::ifaddrs::getifaddrs()? {
-        if let Some(address) = interface.address {
-            if let Some(v4) = address.as_sockaddr_in() {
-                local.push(IpAddr::V4(v4.ip()));
-            }
-            if let Some(v6) = address.as_sockaddr_in6() {
-                local.push(IpAddr::V6(v6.ip()).to_canonical());
+    use std::net::Ipv6Addr;
+
+    struct IfAddrs(*mut libc::ifaddrs);
+    impl Drop for IfAddrs {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { libc::freeifaddrs(self.0) };
             }
         }
     }
+
+    let mut head = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _guard = IfAddrs(head);
+
+    let mut local = Vec::new();
+    let mut current = head;
+    while !current.is_null() {
+        let ifa = unsafe { &*current };
+        if !ifa.ifa_addr.is_null() {
+            let family = i32::from(unsafe { (*ifa.ifa_addr).sa_family });
+            if family == libc::AF_INET {
+                let addr =
+                    unsafe { std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
+                local.push(IpAddr::V4(Ipv4Addr::from(
+                    addr.sin_addr.s_addr.to_ne_bytes(),
+                )));
+            } else if family == libc::AF_INET6 {
+                let addr =
+                    unsafe { std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in6>()) };
+                local.push(IpAddr::V6(Ipv6Addr::from(addr.sin6_addr.s6_addr)).to_canonical());
+            }
+        }
+        current = ifa.ifa_next;
+    }
     Ok(local)
+}
+
+#[cfg(windows)]
+fn local_interface_ips() -> io::Result<Vec<IpAddr>> {
+    use std::net::Ipv6Addr;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR},
+        NetworkManagement::IpHelper::{
+            GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_FRIENDLY_NAME,
+            GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+        },
+        Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6},
+    };
+
+    const MAX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+    let flags = GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    let mut size: u32 = 16 * 1024;
+    let mut buffer: Vec<u64>;
+    let mut attempts = 0;
+
+    loop {
+        let len = usize::try_from(size)
+            .map_err(|_| io::Error::other("interface address buffer size overflow"))?;
+        if len > MAX_BUFFER_BYTES {
+            return Err(io::Error::other("interface address buffer exceeded limit"));
+        }
+        buffer = vec![0u64; len.div_ceil(std::mem::size_of::<u64>()).max(1)];
+        let status = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_UNSPEC),
+                flags,
+                std::ptr::null(),
+                buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut size,
+            )
+        };
+        if status == NO_ERROR {
+            break;
+        }
+        if status == ERROR_BUFFER_OVERFLOW && attempts < 4 && size > 0 {
+            attempts += 1;
+            continue;
+        }
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+
+    if (size as usize) < std::mem::size_of::<IP_ADAPTER_ADDRESSES_LH>() {
+        return Ok(Vec::new());
+    }
+
+    let mut local = Vec::new();
+    let mut adapter = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !adapter.is_null() {
+        let entry = unsafe { &*adapter };
+        let mut unicast = entry.FirstUnicastAddress;
+        while !unicast.is_null() {
+            let addr = unsafe { &*unicast };
+            let sockaddr = addr.Address.lpSockaddr;
+            let sockaddr_len = addr.Address.iSockaddrLength;
+            if !sockaddr.is_null() && sockaddr_len >= std::mem::size_of::<u16>() as i32 {
+                let family = unsafe { (*sockaddr).sa_family };
+                if family == AF_INET && sockaddr_len >= std::mem::size_of::<SOCKADDR_IN>() as i32 {
+                    let v4 = unsafe { std::ptr::read_unaligned(sockaddr.cast::<SOCKADDR_IN>()) };
+                    let bytes = unsafe { v4.sin_addr.S_un.S_addr.to_ne_bytes() };
+                    local.push(IpAddr::V4(Ipv4Addr::from(bytes)));
+                } else if family == AF_INET6
+                    && sockaddr_len >= std::mem::size_of::<SOCKADDR_IN6>() as i32
+                {
+                    let v6 = unsafe { std::ptr::read_unaligned(sockaddr.cast::<SOCKADDR_IN6>()) };
+                    let bytes = unsafe { v6.sin6_addr.u.Byte };
+                    local.push(IpAddr::V6(Ipv6Addr::from(bytes)).to_canonical());
+                }
+            }
+            unicast = addr.Next;
+        }
+        adapter = entry.Next;
+    }
+    Ok(local)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_interface_ips() -> io::Result<Vec<IpAddr>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "local network interface enumeration is unsupported on this platform",
+    ))
 }
 
 async fn connect(
@@ -678,6 +794,15 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn local_interface_enumeration_includes_loopback() {
+        let ips = local_interface_ips().unwrap();
+        assert!(
+            ips.iter().any(|ip| ip.is_loopback()),
+            "expected at least one loopback address, got {ips:?}"
+        );
     }
 
     #[test]

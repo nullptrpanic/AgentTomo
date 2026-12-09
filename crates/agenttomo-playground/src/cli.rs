@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
 use agenttomo_box::cli::{FilePreviewArgs, HttpArgs, RootfsArgs};
 use agenttomo_core::proxy::outbound::Proxy;
 use clap::Parser;
@@ -33,10 +34,30 @@ pub struct PlaygroundArgs {
     /// Maximum tmpfs size for diagnostics, agent state and IPC, in MiB
     #[arg(long, default_value_t = 512, value_parser = clap::value_parser!(u32).range(1..))]
     pub session_tmpfs_size_mib: u32,
+    #[cfg(target_os = "linux")]
     #[command(flatten)]
     pub file_preview: FilePreviewArgs,
+    #[cfg(target_os = "linux")]
     #[command(flatten)]
     pub http: HttpArgs,
+    #[cfg(target_os = "linux")]
     #[command(flatten)]
     pub rootfs: RootfsArgs,
+    #[cfg(not(target_os = "linux"))]
+    /// Capture HTTP/1.1 bodies and decrypt TLS using an OverlayFS-injected task CA (Linux host only)
+    #[arg(long = "capture-http")]
+    pub capture_http: bool,
+}
+
+impl PlaygroundArgs {
+    pub(crate) fn capture_http_flag(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.http.enabled
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.capture_http
+        }
+    }
 }

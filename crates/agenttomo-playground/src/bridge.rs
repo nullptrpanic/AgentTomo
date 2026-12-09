@@ -1,6 +1,6 @@
 //! Persistent read channels over Docker exec's private stdin/stdout.
 //! No published port, writable host mount, per-request process or host cache.
-use std::{error::Error as _, io, process::Stdio, sync::Arc, time::Duration};
+use std::{error::Error as _, io, sync::Arc, time::Duration};
 
 use axum::{
     body::{Body, to_bytes},
@@ -9,11 +9,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use hyper::client::conn::http1::SendRequest;
+#[cfg(any(target_os = "linux", test))]
 use hyper_util::rt::TokioIo;
 use tokio::sync::Mutex;
 
 use super::{Access, App};
-use agenttomo_box::execution::protocol;
 
 const MAX_RESPONSE: usize = 32 * 1024 * 1024;
 
@@ -54,6 +54,7 @@ impl Client {
         }))
     }
 
+    #[cfg(target_os = "linux")]
     pub async fn connect(container: &str, id: &str) -> io::Result<Self> {
         let client = Self::new(container, id);
         let connection = tokio::time::timeout(
@@ -91,6 +92,7 @@ impl Client {
         &self.0.viewer
     }
 
+    #[cfg(target_os = "linux")]
     async fn open(container: &str, id: &str, token: &str) -> io::Result<Connection> {
         let mut child = tokio::process::Command::new("docker")
             .args([
@@ -102,14 +104,14 @@ impl Client {
                 "--session",
                 id,
             ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
             .process_group(0)
             .kill_on_drop(true)
             .spawn()?;
         let mut input = child.stdin.take().unwrap();
-        protocol::send(&mut input, &token).await?;
+        agenttomo_box::execution::protocol::send(&mut input, &token).await?;
         let io = TokioIo::new(tokio::io::join(child.stdout.take().unwrap(), input));
         let (sender, connection) = hyper::client::conn::http1::handshake(io)
             .await
@@ -122,6 +124,14 @@ impl Client {
             sender,
             worker: worker.abort_handle(),
         })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn open(_container: &str, _id: &str, _token: &str) -> io::Result<Connection> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "sandbox read channel requires a Linux host",
+        ))
     }
 
     pub async fn request(&self, request: Request) -> io::Result<Response> {
@@ -365,7 +375,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             received.recv().await,
-            Some(super::super::session::Frame::Complete(_))
+            Some(super::super::trace_feed::Frame::Complete(_))
         ));
         assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 3);
         server.abort();

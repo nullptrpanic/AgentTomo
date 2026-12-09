@@ -273,7 +273,12 @@ mod tests {
         tokio::fs::write(&source, b"model = 'example'\n")
             .await
             .unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&source, home.join("config.toml")).unwrap();
+        #[cfg(not(unix))]
+        tokio::fs::copy(&source, home.join("config.toml"))
+            .await
+            .unwrap();
         let auth = b"{\"OPENAI_API_KEY\":\"local-fixture\"}";
         tokio::fs::write(home.join("auth.json"), auth)
             .await
@@ -359,10 +364,11 @@ mod tests {
     fn runtime_mounts_exclude_neighboring_files_from_a_home_bin_installation() {
         use crate::agents::Installation as _;
         let root = std::env::temp_dir().join(format!("agenttomo-install-{}", uuid::Uuid::new_v4()));
-        let home = root.join(".codex");
         for directory in ["bin", ".codex", "codex-path", "codex-resources/voice"] {
             std::fs::create_dir_all(root.join(directory)).unwrap();
         }
+        let root = root.canonicalize().unwrap();
+        let home = root.join(".codex");
         for name in [
             "bin/codex",
             "bin/codex-code-mode-host",
@@ -393,13 +399,16 @@ mod tests {
             assert_eq!(destination, &format!("{DISTRIBUTION}/{relative}"));
         }
         assert_eq!(mounts.len(), 5);
-        std::os::unix::fs::symlink(&install.home, root.join("codex-resources/zsh")).unwrap();
-        assert!(install.mounts().is_err());
-        std::fs::remove_file(root.join("codex-resources/zsh")).unwrap();
-        let target = root.join("codex-resources/voice/fixture");
-        std::fs::write(&target, b"fixture").unwrap();
-        std::os::unix::fs::symlink(target, install.home.join("auth.json")).unwrap();
-        assert!(install.mounts().is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&install.home, root.join("codex-resources/zsh")).unwrap();
+            assert!(install.mounts().is_err());
+            std::fs::remove_file(root.join("codex-resources/zsh")).unwrap();
+            let target = root.join("codex-resources/voice/fixture");
+            std::fs::write(&target, b"fixture").unwrap();
+            std::os::unix::fs::symlink(target, install.home.join("auth.json")).unwrap();
+            assert!(install.mounts().is_err());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

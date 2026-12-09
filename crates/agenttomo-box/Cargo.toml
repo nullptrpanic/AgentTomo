@@ -3,7 +3,7 @@ name = "agenttomo-box"
 edition.workspace = true
 version.workspace = true
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 agenttomo-core = { workspace = true, features = ["proxy", "storage"] }
 axum.workspace = true
 clap.workspace = true
@@ -27,7 +27,7 @@ tokio-util.workspace = true
 uuid.workspace = true
 zstd.workspace = true
 
-[dev-dependencies]
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 rcgen.workspace = true
 tokio-tungstenite.workspace = true
 tower.workspace = true

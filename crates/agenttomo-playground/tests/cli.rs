@@ -52,3 +52,25 @@ fn playground_config_flag_reads_config_json_from_the_working_directory() {
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("listen"));
 }
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn non_linux_host_refuses_to_start_local_docker_sandboxes() {
+    let dir = TempDir::new();
+    fs::write(
+        dir.0.join("config.json"),
+        r#"{"listen":"127.0.0.1:0","agents":[]}"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_agenttomo-playground"))
+        .arg("-c")
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Linux host"),
+        "expected Linux-host guard message, got: {stderr}"
+    );
+}

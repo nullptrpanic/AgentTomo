@@ -4,7 +4,6 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
-agenttomo-box.workspace = true
 agenttomo-core = { workspace = true, features = ["proxy"] }
 agenttomo-gateway.workspace = true
 axum.workspace = true
@@ -24,6 +23,11 @@ toml.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-nix.workspace = true
 tokio-tungstenite.workspace = true
 tower.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+agenttomo-box.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nix.workspace = true

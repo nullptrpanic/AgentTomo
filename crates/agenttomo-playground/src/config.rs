@@ -94,7 +94,8 @@ impl Config {
             options.proxy.clone().or(file_proxy)
         };
         let agents = registry.discover(file.agents.as_deref())?;
-        let capture_http = options.http.enabled || file.capture_http.unwrap_or(!agents.is_empty());
+        let capture_http =
+            options.capture_http_flag() || file.capture_http.unwrap_or(!agents.is_empty());
         if !capture_http && !agents.is_empty() {
             return Err(io::Error::other(
                 "agent chat requires capture_http=true; set agents to [] for a terminal without HTTP capture",
@@ -133,7 +134,7 @@ mod tests {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!("agenttomo-config-{}", uuid::Uuid::new_v4()));
             fs::create_dir(&path).unwrap();
-            Self(path)
+            Self(path.canonicalize().unwrap())
         }
 
         fn load(&self, file: Value, flags: &[&str]) -> io::Result<Config> {
@@ -235,7 +236,13 @@ mod tests {
         let bin = fixture.0.join("bin");
         fs::create_dir(&bin).unwrap();
         for file in ["codex", "codex-code-mode-host"] {
-            fs::copy("/bin/true", bin.join(file)).unwrap();
+            let target = bin.join(file);
+            fs::write(&target, b"fixture-binary").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
         let mut file = json!({"agents":[
             {"name":"agentkit", "path":"bin/codex", "apikey":"fixture-key", "endpoint":"ep-fixture"},
