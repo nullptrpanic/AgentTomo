@@ -161,14 +161,53 @@ impl Proxy {
     }
 }
 
-pub async fn connect(
-    destination: SocketAddr,
-    proxy: Option<&Proxy>,
-    domain: Option<&str>,
-) -> io::Result<BoxIo> {
-    let Some(proxy) = proxy else {
-        return Ok(Box::new(TcpStream::connect(destination).await?));
+fn format_authority(host: &str, port: u16) -> io::Result<(String, String)> {
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || port == 0
+        || !trimmed.is_ascii()
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#')
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid upstream host or port",
+        ));
+    }
+    let (raw, is_bracketed) = if let Some(inner) = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        (inner, true)
+    } else if trimmed.contains('[') || trimmed.contains(']') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "malformed bracketed upstream host",
+        ));
+    } else {
+        (trimmed, false)
     };
+    if raw.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid upstream host or port",
+        ));
+    }
+    let authority = if is_bracketed || raw.contains(':') {
+        let ip: std::net::Ipv6Addr = raw.parse().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid IPv6 upstream host")
+        })?;
+        format!("[{ip}]:{port}")
+    } else {
+        format!("{raw}:{port}")
+    };
+    Ok((raw.to_owned(), authority))
+}
+
+async fn connect_via_proxy(proxy: &Proxy, authority: &str) -> io::Result<BoxIo> {
     let stream = TcpStream::connect((proxy.host(), proxy.port()))
         .await
         .map_err(|error| {
@@ -184,13 +223,10 @@ pub async fn connect(
         .map_err(io::Error::other)?;
     // Dropping a timed-out connect must also drop its connection driver/socket.
     let _driver = AbortOnDropHandle::new(tokio::spawn(connection.with_upgrades()));
-    let authority = domain
-        .map(|host| format!("{host}:{}", destination.port()))
-        .unwrap_or_else(|| destination.to_string());
     let request = Request::builder()
         .method("CONNECT")
-        .uri(&authority)
-        .header("host", &authority)
+        .uri(authority)
+        .header("host", authority)
         .body(Empty::new())
         .map_err(io::Error::other)?;
     let response = sender
@@ -209,6 +245,31 @@ pub async fn connect(
         .await
         .map_err(io::Error::other)?;
     Ok(Box::new(TokioIo::new(tunnel)))
+}
+
+/// Connect to an upstream `(host, port)` either directly or through an explicit
+/// HTTP CONNECT proxy (without requiring local DNS resolution when proxied).
+pub async fn connect_host(host: &str, port: u16, proxy: Option<&Proxy>) -> io::Result<BoxIo> {
+    let (raw_host, authority) = format_authority(host, port)?;
+    if let Some(proxy) = proxy {
+        return connect_via_proxy(proxy, &authority).await;
+    }
+    Ok(Box::new(TcpStream::connect((raw_host.as_str(), port)).await?))
+}
+
+pub async fn connect(
+    destination: SocketAddr,
+    proxy: Option<&Proxy>,
+    domain: Option<&str>,
+) -> io::Result<BoxIo> {
+    let Some(proxy) = proxy else {
+        return Ok(Box::new(TcpStream::connect(destination).await?));
+    };
+    let authority = match domain {
+        Some(host) => format_authority(host, destination.port())?.1,
+        None => destination.to_string(),
+    };
+    connect_via_proxy(proxy, &authority).await
 }
 
 #[cfg(test)]
@@ -321,5 +382,54 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_host_validates_hosts_and_brackets_ipv6_for_connect() {
+        for bad in [
+            "",
+            "evil@host",
+            "host/path",
+            "host\r\nX-Inject: 1",
+            "not:ipv6:host",
+            "[example.com]",
+            "[::1",
+        ] {
+            assert!(connect_host(bad, 443, None).await.is_err(), "{bad}");
+        }
+        assert!(connect_host("example.com", 0, None).await.is_err());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy: Proxy = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).await.unwrap();
+            assert_eq!(request_line, "CONNECT [2001:db8::1]:443 HTTP/1.1\r\n");
+            let mut saw_host = false;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line.eq_ignore_ascii_case("host: [2001:db8::1]:443\r\n") {
+                    saw_host = true;
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            assert!(saw_host);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\n\r\nPING")
+                .await
+                .unwrap();
+        });
+        let mut tunnel = connect_host("2001:db8::1", 443, Some(&proxy)).await.unwrap();
+        let mut buf = [0u8; 4];
+        tunnel.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"PING");
+        proxy_task.await.unwrap();
     }
 }

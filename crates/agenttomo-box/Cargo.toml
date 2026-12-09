@@ -4,7 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
-agenttomo-core = { workspace = true, features = ["proxy"] }
+agenttomo-core = { workspace = true, features = ["proxy", "storage"] }
 axum.workspace = true
 clap.workspace = true
 futures-util.workspace = true

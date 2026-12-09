@@ -6,9 +6,12 @@
 //! clean foundation.
 pub mod content_encoding;
 pub mod fact;
+pub mod observer;
 pub mod protocol;
 #[cfg(feature = "proxy")]
 pub mod proxy;
 pub mod session;
+#[cfg(feature = "storage")]
+pub mod storage;
 pub mod trajectory;
 pub mod workspace;

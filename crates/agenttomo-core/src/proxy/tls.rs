@@ -49,21 +49,28 @@ fn certificate_name(hostname: &str) -> io::Result<String> {
     Ok(format!("*.{base}"))
 }
 
+/// Build a rustls client configuration backed by the host's native root CA
+/// certificates with `http/1.1` ALPN.
+pub fn native_client_config() -> io::Result<Arc<ClientConfig>> {
+    let mut roots = RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    roots.add_parsable_certificates(native.certs);
+    if roots.is_empty() {
+        return Err(io::Error::other(format!(
+            "no trusted upstream CA certificates: {:?}",
+            native.errors
+        )));
+    }
+    let mut client = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(client))
+}
+
 impl Authority {
     pub fn new() -> io::Result<Self> {
-        let mut roots = RootCertStore::empty();
-        let native = rustls_native_certs::load_native_certs();
-        roots.add_parsable_certificates(native.certs);
-        if roots.is_empty() {
-            return Err(io::Error::other(format!(
-                "no trusted upstream CA certificates: {:?}",
-                native.errors
-            )));
-        }
-        let mut client = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        client.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let client = native_client_config()?;
         let mut params = CertificateParams::default();
         let now = OffsetDateTime::now_utc();
         validity(
@@ -86,7 +93,7 @@ impl Authority {
             pem: certificate.pem(),
             certificate: certificate.der().clone(),
             issuer: Issuer::new(params, key),
-            client: Arc::new(client),
+            client,
             servers: Cache::builder()
                 .max_capacity(1024)
                 .time_to_live(Duration::from_secs(3600))

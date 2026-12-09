@@ -316,6 +316,20 @@ impl Hub {
     }
 }
 
+impl agenttomo_core::observer::ToolTracker for Hub {
+    fn first_result(&self, scope: &Scope, external_call_id: &str) -> bool {
+        Hub::first_result(self, scope, external_call_id)
+    }
+
+    fn call(&self, scope: &Scope, external_call_id: &str, local_tool: bool) -> (String, Scope) {
+        Hub::call(self, scope, external_call_id, local_tool)
+    }
+
+    fn returned(&self, scope: &Scope, tool_call_id: &str) {
+        Hub::returned(self, scope, tool_call_id);
+    }
+}
+
 fn kill(fd: &OwnedFd) -> std::io::Result<()> {
     let result = unsafe {
         nix::libc::syscall(

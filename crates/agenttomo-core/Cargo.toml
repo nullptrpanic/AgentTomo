@@ -5,6 +5,7 @@ version.workspace = true
 
 [features]
 default = []
+storage = ["dep:tokio"]
 proxy = [
     "dep:bytes",
     "dep:http-body-util",

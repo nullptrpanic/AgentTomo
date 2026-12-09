@@ -1,6 +1,9 @@
-use super::{Prefix, Recorder, inflate};
+use super::{Prefix, Recorder};
 use crate::proxy::http::MessageContext;
-use agenttomo_core::{content_encoding::ContentEncoding, protocol::StreamEvent};
+use agenttomo_core::{
+    content_encoding::{ContentEncoding, SseDecoder},
+    protocol::StreamEvent,
+};
 use serde_json::json;
 use sse_parse::SseParser;
 use std::sync::{Arc, Mutex};
@@ -8,7 +11,7 @@ use std::sync::{Arc, Mutex};
 pub(in crate::proxy::http) struct Observer {
     parser: SseParser,
     recorder: Recorder,
-    decoder: Option<inflate::SseDecoder>,
+    decoder: Option<SseDecoder>,
     stream_end: bool,
     failed: bool,
     start: Option<u128>,
@@ -23,7 +26,7 @@ impl Observer {
         let model = message.shared_model_observer();
         let (decoder, failed) = match ContentEncoding::parse(encoding)
             .ok_or_else(|| std::io::Error::other("unsupported SSE Content-Encoding"))
-            .and_then(inflate::SseDecoder::new)
+            .and_then(SseDecoder::new)
         {
             Ok(decoder) => (decoder, false),
             Err(error) => {

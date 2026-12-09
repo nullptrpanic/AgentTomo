@@ -191,35 +191,14 @@ impl MessageContext {
         let message = self.clone();
         self.session.writes.spawn(async move {
             let _ordered = message.session.inspection.semantic_serial.lock().await;
-            for mut event in events {
-                let kind = event.kind();
-                let payload_meta = if let Some(content) = event.take_payload() {
-                    let (preview, text_bytes) = if let Some(text) = content.as_str() {
-                        let bytes = matches!(
-                            kind,
-                            agenttomo_core::trajectory::kind::MESSAGE
-                                | agenttomo_core::trajectory::kind::REASONING
-                        )
-                        .then_some(text.len());
-                        (text.chars().take(4096).collect::<String>(), bytes)
-                    } else {
-                        ("Structured content".to_owned(), None)
-                    };
-                    let reference = match message.session.inspection.semantic.save(&content).await {
-                        Ok(reference) => reference,
-                        Err(error) => {
-                            agenttomo_core::trajectory::PayloadRef::unavailable(error.to_string())
-                        }
-                    };
-                    Some(agenttomo_core::trajectory::SerializedPayload {
-                        reference,
-                        preview,
-                        text_bytes,
-                    })
-                } else {
-                    None
-                };
-                let data = event.into_data(message.request_id, message.unix_ns, payload_meta);
+            for event in events {
+                let (kind, data) = agenttomo_core::storage::persist_bound_model_event(
+                    &message.session.inspection.semantic,
+                    event,
+                    message.request_id,
+                    message.unix_ns,
+                )
+                .await;
                 let _ = message
                     .session
                     .events
