@@ -1,7 +1,8 @@
 //! Cross-platform HTTP access engine for remote Agent and LLM endpoints.
 //!
-//! Emits canonical `schema_version = 2` trajectories (`SourceMode::Http`)
-//! identical in layout to `agenttomo-box`.
+//! Collects canonical `schema_version = 2` trajectories (9 core `agent.*` events)
+//! into any [`EventStore`] backend (default [`MemoryEventStore`] in-memory store,
+//! with opt-in [`FsEventStore`] local directory persistence).
 pub mod config;
 pub mod drivers;
 pub mod recorder;
@@ -14,15 +15,22 @@ pub mod transport;
 pub use config::{
     AgentKitParams, ChatCompletionsParams, EvalConfig, GenericHttpParams, GenericMode,
     MaInfraParams, PROVIDER_AGENTKIT, PROVIDER_CHAT_COMPLETIONS, PROVIDER_GENERIC_HTTP,
-    PROVIDER_MA_INFRA, PROVIDER_RESPONSES, ParsedProviderParams, ResponsesParams, TargetConfig,
+    PROVIDER_MA_INFRA, PROVIDER_RESPONSES, ParsedProviderParams, ResponsesParams, StorageConfig,
+    TargetConfig,
 };
 pub use drivers::{BuiltInProvider, BuiltInSession, build_provider};
-pub use recorder::{HTTP_SOURCE, RunRecorder, default_output_dir};
+pub use recorder::{
+    COLLECTION_STATUS_FILE, CollectionStatus, DEFAULT_MEMORY_RUN_BUDGET_BYTES, EVENTS_FILE,
+    EventStore, FsEventStore, FsRunRecorder, HTTP_SOURCE, LoadedRun, MaterializedMessage,
+    MaterializedToolCall, MaterializedTurn, MemoryEventStore, MemoryRunRecorder, MemoryStoredRun,
+    PAYLOAD_FILE, RUN_META_FILE, RunFinishStatus, RunMeta, RunRecorder, default_output_dir,
+    load_run, materialize_turns,
+};
 pub use redact::SecretScrubber;
 pub use runner::{CancelSignal, SampleRunOutcome, SampleRunStatus, SampleRunner, TurnRecord};
 pub use session::{
-    HttpSession, SessionInfo, TargetProvider, TaskOutcome, TurnEvents, emit_task_finished,
-    emit_task_started, record_task_events,
+    HttpSession, SessionInfo, TargetProvider, TaskOutcome, TurnEvents, build_core_turn_events,
+    build_task_finished_event, build_task_started_event,
 };
 pub use transport::{
     BufferedResponse, HttpRequest, HttpTransport, MAX_SSE_STREAM_BYTES, OwnedStreamEvent,

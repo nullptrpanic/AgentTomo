@@ -92,10 +92,7 @@ impl TargetProvider for MaInfraProvider {
             }
             if let Err(err) = session.record_baseline_events(sid, deadline).await {
                 self.fixed_session_used.store(false, Ordering::Release);
-                return Err(io::Error::new(
-                    err.kind(),
-                    self.scrubber.scrub_str(&err.to_string()),
-                ));
+                return Err(err);
             }
             session.remote_session_id = sid.to_owned();
             session.info.remote_session_id = Some(sid.to_owned());
@@ -145,9 +142,7 @@ impl TargetProvider for MaInfraProvider {
             .await
             .map_err(|e| io::Error::new(e.kind(), self.scrubber.scrub_str(&e.to_string())))?;
         if !resp.status.is_success() {
-            let snippet = self
-                .scrubber
-                .scrub_str(&String::from_utf8_lossy(&resp.body));
+            let snippet = String::from_utf8_lossy(&resp.body);
             return Err(io::Error::other(format!(
                 "MA session creation failed (HTTP {}): {}",
                 resp.status.as_u16(),
@@ -208,11 +203,13 @@ impl MaInfraSession {
             let req = HttpRequest::new(Method::GET, uri)
                 .with_headers(self.config.static_headers())
                 .with_header("anthropic-beta", self.params.beta_header.clone());
-            let resp = self.transport.send_buffered(req, Some(deadline)).await?;
+            let resp = self
+                .transport
+                .send_buffered(req, Some(deadline))
+                .await
+                .map_err(|e| io::Error::new(e.kind(), self.scrubber.scrub_str(&e.to_string())))?;
             if !resp.status.is_success() {
-                let snippet = self
-                    .scrubber
-                    .scrub_str(&String::from_utf8_lossy(&resp.body));
+                let snippet = String::from_utf8_lossy(&resp.body);
                 return Err(io::Error::other(format!(
                     "MA session baseline event fetch failed (HTTP {}): {}",
                     resp.status.as_u16(),
@@ -282,14 +279,12 @@ impl HttpSession for MaInfraSession {
                 "content": [{"type": "text", "text": prompt}]
             }]
         });
-        let mut scrubbed_req_body = submit_body.clone();
-        self.scrubber.scrub_value(&mut scrubbed_req_body);
         events.push(ModelEvent::Request {
             model: None,
             stream: Some(false),
             parallel_tool_calls: None,
             generate: None,
-            body: scrubbed_req_body,
+            body: submit_body.clone(),
         });
 
         let deadline = Instant::now() + self.config.turn_timeout();
@@ -310,9 +305,7 @@ impl HttpSession for MaInfraSession {
         {
             Ok(resp) if resp.status.is_success() => {}
             Ok(resp) => {
-                let snippet = self
-                    .scrubber
-                    .scrub_str(&String::from_utf8_lossy(&resp.body));
+                let snippet = String::from_utf8_lossy(&resp.body);
                 let msg = format!(
                     "MA event submission failed (HTTP {}): {}",
                     resp.status.as_u16(),
@@ -385,9 +378,7 @@ impl HttpSession for MaInfraSession {
                 };
 
                 if resp.status.is_client_error() {
-                    let snippet = self
-                        .scrubber
-                        .scrub_str(&String::from_utf8_lossy(&resp.body));
+                    let snippet = String::from_utf8_lossy(&resp.body);
                     let msg = format!(
                         "MA event poll failed (HTTP {}): {}",
                         resp.status.as_u16(),
@@ -695,9 +686,6 @@ impl HttpSession for MaInfraSession {
             });
         }
 
-        for ev in &mut events {
-            self.scrubber.scrub_event(ev);
-        }
         Ok(TaskOutcome::from_model_events(events, None))
     }
 

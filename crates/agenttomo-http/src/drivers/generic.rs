@@ -95,9 +95,7 @@ impl TargetProvider for GenericHttpProvider {
                 .await
                 .map_err(|e| io::Error::new(e.kind(), self.scrubber.scrub_str(&e.to_string())))?;
             if !resp.status.is_success() {
-                let snippet = self
-                    .scrubber
-                    .scrub_str(&String::from_utf8_lossy(&resp.body));
+                let snippet = String::from_utf8_lossy(&resp.body);
                 return Err(io::Error::other(format!(
                     "generic_http session.create failed (HTTP {}): {}",
                     resp.status.as_u16(),
@@ -271,7 +269,6 @@ impl HttpSession for GenericHttpSession {
                             &resp,
                             &self.params.response,
                             &turn_tag,
-                            &self.scrubber,
                         ));
                     }
                     Err(error) => {
@@ -303,9 +300,8 @@ impl HttpSession for GenericHttpSession {
                         match stream.next_batch(&mut raw_batch).await {
                             SseReadStep::Events => {
                                 for ev in &raw_batch {
-                                    let clean_data = self.scrubber.scrub_json_or_str(&ev.data);
                                     sse_state.on_frame(
-                                        &clean_data,
+                                        &ev.data,
                                         &self.params.response,
                                         &mut events,
                                     );
@@ -320,9 +316,8 @@ impl HttpSession for GenericHttpSession {
                             }
                             SseReadStep::Interrupted(error) => {
                                 for ev in &raw_batch {
-                                    let clean_data = self.scrubber.scrub_json_or_str(&ev.data);
                                     sse_state.on_frame(
-                                        &clean_data,
+                                        &ev.data,
                                         &self.params.response,
                                         &mut events,
                                     );
@@ -342,7 +337,6 @@ impl HttpSession for GenericHttpSession {
                         &resp,
                         &self.params.response,
                         &turn_tag,
-                        &self.scrubber,
                     ));
                 }
                 Err(error) => {
@@ -365,9 +359,6 @@ impl HttpSession for GenericHttpSession {
             },
         }
 
-        for ev in &mut events {
-            self.scrubber.scrub_event(ev);
-        }
         Ok(TaskOutcome::from_model_events(events, transport_err))
     }
 
@@ -621,6 +612,17 @@ impl GenericSseState {
             return;
         }
         self.finalized = true;
+        if !self.saw_final_message && !self.accumulated_delta.is_empty() {
+            out.push(ModelEvent::Message {
+                response_id: None,
+                item_id: self.msg_item_id.clone(),
+                role: Some("assistant".to_owned()),
+                message_kind: MessageKind::Unknown,
+                phase: None,
+                finish_reason: None,
+                text: std::mem::take(&mut self.accumulated_delta),
+            });
+        }
         out.push(ModelEvent::CaptureError {
             response_id: None,
             error: error.clone(),
@@ -641,11 +643,9 @@ fn decode_json_response(
     resp: &BufferedResponse,
     mapping: &GenericResponseMapping,
     step_id: &str,
-    scrubber: &SecretScrubber,
 ) -> Vec<ModelEvent> {
     let status_code = resp.status.as_u16();
-    let scrubbed_bytes = scrubber.scrub_bytes(&resp.body);
-    let parsed: Option<Value> = serde_json::from_slice(&scrubbed_bytes).ok();
+    let parsed: Option<Value> = serde_json::from_slice(&resp.body).ok();
 
     if !resp.status.is_success() {
         let err_msg = parsed
@@ -657,7 +657,7 @@ fn decode_json_response(
                     .and_then(|sel| select_error_string(v, sel))
             })
             .unwrap_or_else(|| {
-                let raw = String::from_utf8_lossy(&scrubbed_bytes);
+                let raw = String::from_utf8_lossy(&resp.body);
                 format!(
                     "HTTP {status_code}: {}",
                     raw.chars().take(512).collect::<String>()
@@ -1048,13 +1048,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn generic_http_sse_scrubs_401_error_and_fails_malformed_frames() {
+    async fn generic_http_sse_retains_inbound_401_verbatim_isolates_outbound_auth_and_fails_malformed_frames()
+     {
         let secret = "sk-generic-boundary-secret-777";
         let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sse_addr = sse_listener.local_addr().unwrap();
         let sse_srv = tokio::spawn(async move {
             let (mut s1, _) = sse_listener.accept().await.unwrap();
-            let _ = read_http(&mut s1).await;
+            let (_l1, h1, _b1) = read_http(&mut s1).await;
+            assert!(
+                h1.to_ascii_lowercase()
+                    .contains("authorization: bearer sk-generic-boundary-secret-777")
+            );
             let bad_sse = "data: not-json\n\n";
             let r1 = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
@@ -1065,8 +1070,12 @@ mod tests {
             let _ = s1.shutdown().await;
 
             let (mut s2, _) = sse_listener.accept().await.unwrap();
-            let _ = read_http(&mut s2).await;
-            let err_body = format!("{} {secret}", "a".repeat(505));
+            let (_l2, h2, _b2) = read_http(&mut s2).await;
+            assert!(
+                h2.to_ascii_lowercase()
+                    .contains("authorization: bearer sk-generic-boundary-secret-777")
+            );
+            let err_body = "upstream auth diagnostic: token-rejected-verbatim";
             let r2 = format!(
                 "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
                 err_body.len(),
@@ -1092,10 +1101,20 @@ mod tests {
 
         let t1 = sess.send_turn("malformed").await.unwrap();
         assert_eq!(t1.status, TaskStatus::Failed);
+        for ev in &t1.events {
+            if let ModelEvent::Request { body, .. } = ev {
+                assert!(!body.to_string().contains(secret));
+            }
+        }
 
         let t2 = sess.send_turn("authfail").await.unwrap();
         assert_eq!(t2.status, TaskStatus::Failed);
-        assert!(!t2.error.as_deref().unwrap().contains("sk-generic"));
+        assert!(
+            t2.error
+                .as_deref()
+                .unwrap()
+                .contains("token-rejected-verbatim")
+        );
 
         sess.close().await.unwrap();
         sse_srv.await.unwrap();

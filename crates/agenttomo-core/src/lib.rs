@@ -14,5 +14,6 @@ pub mod sample;
 pub mod session;
 #[cfg(feature = "storage")]
 pub mod storage;
+pub mod store;
 pub mod trajectory;
 pub mod workspace;

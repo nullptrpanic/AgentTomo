@@ -575,6 +575,7 @@ pub async fn drive(
                             scope,
                             source_mode: SourceMode::Box,
                             prompt,
+                            turn_index: None,
                             conversation_id,
                             context_reset,
                             captured_unix_ns: super::now(),

@@ -187,6 +187,8 @@ pub struct TaskStarted {
     pub scope: Scope,
     pub source_mode: SourceMode,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_index: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -476,10 +478,7 @@ impl BoundModelEvent {
                 }
                 map.insert("name".into(), name.into());
                 map.insert("tool_type".into(), tool_type.into());
-                map.insert(
-                    "execution".into(),
-                    serde_json::to_value(execution).unwrap(),
-                );
+                map.insert("execution".into(), serde_json::to_value(execution).unwrap());
                 map.insert(
                     "visibility".into(),
                     serde_json::to_value(visibility).unwrap(),
@@ -513,10 +512,7 @@ impl BoundModelEvent {
                     map.insert("tool_type".into(), tool_type.into());
                 }
                 if let Some(execution) = execution {
-                    map.insert(
-                        "execution".into(),
-                        serde_json::to_value(execution).unwrap(),
-                    );
+                    map.insert("execution".into(), serde_json::to_value(execution).unwrap());
                 }
                 map.insert(
                     "visibility".into(),
@@ -607,7 +603,10 @@ impl BoundModelEvent {
                 obj.insert("text_bytes".into(), text_bytes.into());
             }
             obj.insert("preview".into(), meta.preview.into());
-            obj.insert("payload".into(), serde_json::to_value(meta.reference).unwrap());
+            obj.insert(
+                "payload".into(),
+                serde_json::to_value(meta.reference).unwrap(),
+            );
         }
         data
     }

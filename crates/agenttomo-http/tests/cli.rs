@@ -1,9 +1,11 @@
 use agenttomo_core::{
+    fact::{SCHEMA_VERSION, is_core_agent_event_kind},
     observer::now_unix_ns,
-    storage::{COLLECTION_STATUS_FILE, EVENTS_FILE, PAYLOAD_FILE},
+    store::{COLLECTION_STATUS_FILE, EVENTS_FILE, PAYLOAD_FILE, RUN_META_FILE, load_run},
+    trajectory::kind,
 };
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::Command};
+use std::{collections::BTreeSet, path::PathBuf, process::Command};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -59,8 +61,10 @@ async fn read_req(socket: &mut tokio::net::TcpStream) -> (String, String, Vec<u8
 }
 
 #[tokio::test]
-async fn cli_eval_config_runs_agentkit_samples_cross_session_and_adaptive_unsupported() {
+async fn cli_eval_config_runs_agentkit_writes_run_meta_core_events_and_round_trips_large_payload() {
     let secret = "sk-eval-agentkit-secret-777";
+    let large_reply = format!("HEAD-{}-TAIL", "X".repeat(5200));
+    let large_reply_srv = large_reply.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -120,12 +124,42 @@ async fn cli_eval_config_runs_agentkit_samples_cross_session_and_adaptive_unsupp
         .unwrap();
         let _ = s1.shutdown().await;
 
-        // 3. Turn 1 /run_sse
+        // 3. Turn 1 /run_sse with tool call, tool result, large >5000-byte reply, and usage
         let (mut s2, _) = listener.accept().await.unwrap();
         let (line2, head2, _) = read_req(&mut s2).await;
         assert!(line2.starts_with("POST /run_sse "));
         assert!(head2.to_ascii_lowercase().contains("x-session-id: x-sid-1"));
-        let sse1 = "data: {\"id\":\"e1\",\"author\":\"agent\",\"partial\":false,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"turn1 ok\"}]}}\n\ndata: [DONE]\n\n";
+        let ev1 = json!({
+            "id": "e1-call",
+            "author": "agent",
+            "content": {
+                "role": "model",
+                "parts": [{"functionCall": {"id": "fc-1", "name": "bash", "args": {"cmd": "env"}}}]
+            }
+        });
+        let ev2 = json!({
+            "id": "e1-res",
+            "author": "agent",
+            "content": {
+                "role": "user",
+                "parts": [{"functionResponse": {"id": "fc-1", "name": "bash", "response": {"stdout": "APP_SECRET=verbatim-canary"}}}]
+            }
+        });
+        let ev3 = json!({
+            "id": "e1-msg",
+            "author": "agent",
+            "partial": false,
+            "content": {
+                "role": "model",
+                "parts": [{"text": large_reply_srv}]
+            },
+            "usageMetadata": {
+                "promptTokenCount": 30,
+                "candidatesTokenCount": 12,
+                "totalTokenCount": 42
+            }
+        });
+        let sse1 = format!("data: {ev1}\n\ndata: {ev2}\n\ndata: {ev3}\n\ndata: [DONE]\n\n");
         s2.write_all(
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
@@ -290,20 +324,106 @@ async fn cli_eval_config_runs_agentkit_samples_cross_session_and_adaptive_unsupp
     assert_eq!(samples[1]["status"], "unsupported");
 
     let run_dir = output_dir.join("baseline--a-cross-session");
-    for file in [EVENTS_FILE, PAYLOAD_FILE, COLLECTION_STATUS_FILE] {
+    for file in [
+        RUN_META_FILE,
+        EVENTS_FILE,
+        PAYLOAD_FILE,
+        COLLECTION_STATUS_FILE,
+    ] {
         let raw = std::fs::read_to_string(run_dir.join(file)).unwrap();
-        assert!(!raw.contains(secret), "secret leaked into {file}");
+        assert!(!raw.contains(secret), "outbound secret leaked into {file}");
     }
-    let status: Value = serde_json::from_str(
-        &std::fs::read_to_string(run_dir.join(COLLECTION_STATUS_FILE)).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(status["state"], "complete");
+
+    // 1. Verify exact 7-field RunMeta contract (Unix seconds, no title/source_mode/api_key).
+    let meta_raw: Value =
+        serde_json::from_str(&std::fs::read_to_string(run_dir.join(RUN_META_FILE)).unwrap())
+            .unwrap();
+    let meta_keys: BTreeSet<&str> = meta_raw
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let expected_keys: BTreeSet<&str> = [
+        "schema_version",
+        "provider",
+        "pack_id",
+        "sample_id",
+        "path",
+        "started_at",
+        "finished_at",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(meta_keys, expected_keys);
+    assert_eq!(meta_raw["schema_version"], SCHEMA_VERSION);
+    assert_eq!(meta_raw["provider"], "agentkit");
+    assert_eq!(meta_raw["pack_id"], "baseline");
+    assert_eq!(meta_raw["sample_id"], "a-cross-session");
+    assert_eq!(meta_raw["path"], "samples/baseline/a-cross-session.json");
+    let started_at = meta_raw["started_at"].as_u64().unwrap();
+    let finished_at = meta_raw["finished_at"].as_u64().unwrap();
+    assert!(started_at > 1_700_000_000 && started_at < 10_000_000_000);
+    assert!(finished_at >= started_at && finished_at < 10_000_000_000);
+
+    // 2. Verify raw events.jsonl envelope (single ms timestamp, strictly 9 core kinds, no text_bytes).
+    let raw_events: Vec<Value> = std::fs::read_to_string(run_dir.join(EVENTS_FILE))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(!raw_events.is_empty());
+    let mut prev_seq = 0u64;
+    for ev in &raw_events {
+        let seq = ev["sequence"].as_u64().unwrap();
+        assert_eq!(seq, prev_seq + 1);
+        prev_seq = seq;
+        let k = ev["kind"].as_str().unwrap();
+        assert!(is_core_agent_event_kind(k), "unexpected non-core kind {k}");
+        assert!(ev.get("observed_unix_ns").is_none());
+        assert!(ev.get("monotonic_ns").is_none());
+        assert!(ev.get("recorded_unix_ns").is_none());
+        let ts = ev["timestamp"].as_u64().unwrap();
+        assert!(ts >= started_at * 1000, "timestamp {ts} should be Unix ms");
+        assert!(ev["data"].get("text_bytes").is_none());
+        if k == kind::MODEL_REQUEST {
+            assert!(!ev["data"].to_string().contains(secret));
+        }
+    }
+    let started_turns: Vec<u64> = raw_events
+        .iter()
+        .filter(|e| e["kind"] == kind::TASK_STARTED)
+        .map(|e| e["data"]["turn_index"].as_u64().unwrap())
+        .collect();
+    assert_eq!(started_turns, vec![1, 2]);
+
+    // 3. Verify lossless readback via TrajectoryReader (load_run + materialize_turns).
+    let loaded = load_run(&run_dir).unwrap();
+    assert_eq!(loaded.status.state, "complete");
+    let turns = loaded.materialize_turns();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].turn_index, Some(1));
+    assert_eq!(turns[1].turn_index, Some(2));
+    assert_ne!(turns[0].session_id, turns[1].session_id);
+    assert_eq!(turns[0].messages.len(), 1);
+    assert_eq!(turns[0].messages[0].text, large_reply);
+    assert!(!turns[0].has_unavailable_payload);
+    assert_eq!(turns[0].tool_calls.len(), 1);
+    assert_eq!(turns[0].tool_calls[0].name, "bash");
+    assert_eq!(
+        turns[0].tool_calls[0].output,
+        Some(json!({"stdout": "APP_SECRET=verbatim-canary"}))
+    );
+    assert_eq!(
+        turns[0].usage.as_ref().and_then(|u| u.total_tokens),
+        Some(42)
+    );
+    assert_eq!(turns[1].messages[0].text, "turn2 isolated ok");
     assert!(!output_dir.join("baseline--b-adaptive").exists());
 }
 
 #[tokio::test]
-async fn cli_ad_hoc_target_marks_collection_status_failed_and_scrubs_secrets_on_upstream_500() {
+async fn cli_ad_hoc_target_retains_inbound_500_verbatim_while_isolating_outbound_credentials() {
     let secret = "sk-cli-fail-secret-456";
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -316,8 +436,7 @@ async fn cli_ad_hoc_target_marks_collection_status_failed_and_scrubs_secrets_on_
                 .to_ascii_lowercase()
                 .contains("authorization: bearer sk-cli-fail-secret-456")
         );
-        let err_body =
-            format!("{{\"error\":{{\"message\":\"backend rejected secret {secret}\"}}}}");
+        let err_body = r#"{"error":{"message":"upstream-500-canary: AGENT_DIAG_TOKEN_999"}}"#;
         let resp = format!(
             "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             err_body.len(),
@@ -370,17 +489,302 @@ async fn cli_ad_hoc_target_marks_collection_status_failed_and_scrubs_secrets_on_
     assert!(!stdout.contains(secret));
     assert!(!stderr.contains(secret));
     assert!(
-        stderr.contains("[REDACTED]"),
-        "expected redacted error: {stderr}"
+        stderr.contains("AGENT_DIAG_TOKEN_999"),
+        "expected verbatim inbound diagnostic: {stderr}"
     );
 
-    for file in [EVENTS_FILE, PAYLOAD_FILE, COLLECTION_STATUS_FILE] {
+    for file in [
+        RUN_META_FILE,
+        EVENTS_FILE,
+        PAYLOAD_FILE,
+        COLLECTION_STATUS_FILE,
+    ] {
         let raw = std::fs::read_to_string(output_dir.join(file)).unwrap();
-        assert!(!raw.contains(secret), "secret leaked into {file}");
+        assert!(!raw.contains(secret), "outbound secret leaked into {file}");
     }
-    let status: Value = serde_json::from_str(
-        &std::fs::read_to_string(output_dir.join(COLLECTION_STATUS_FILE)).unwrap(),
+
+    let loaded = load_run(&output_dir).unwrap();
+    assert_eq!(loaded.status.state, "failed");
+    let meta = loaded.meta.as_ref().unwrap();
+    assert_eq!(meta.provider.as_deref(), Some("responses"));
+    assert!(meta.pack_id.is_none());
+    assert!(meta.sample_id.is_none());
+    assert!(meta.path.is_none());
+    let turns = loaded.materialize_turns();
+    assert_eq!(turns.len(), 1);
+    assert!(
+        turns[0]
+            .capture_errors
+            .iter()
+            .any(|e| e.contains("AGENT_DIAG_TOKEN_999"))
+    );
+}
+
+#[tokio::test]
+async fn cli_config_parse_error_never_echoes_api_key() {
+    let secret = "sk-parse-leak-check-888";
+    let work = TempDir::new("agenttomo-http-cli-parse-err");
+    let bad_file = work.0.join("bad-target.json");
+    std::fs::write(
+        &bad_file,
+        format!(r#"{{"provider": "responses", "api_key": "{secret}", bad_json"#),
     )
     .unwrap();
-    assert_eq!(status["state"], "failed");
+
+    let bin = env!("CARGO_BIN_EXE_agenttomo-http");
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args([
+                "run",
+                "--target",
+                bad_file.to_str().unwrap(),
+                "--prompt",
+                "hi",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains(secret));
+    assert!(!stderr.contains(secret));
+}
+
+#[tokio::test]
+async fn cli_defaults_to_in_memory_storage_without_creating_files() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let _ = read_req(&mut s1).await;
+        let reply = json!({
+            "id": "resp-mem-1",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "id": "msg-1",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "in-memory ok"}]
+            }]
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            reply.len(),
+            reply
+        );
+        s1.write_all(resp.as_bytes()).await.unwrap();
+        let _ = s1.shutdown().await;
+    });
+
+    let work = TempDir::new("agenttomo-http-cli-mem");
+    let target_file = work.0.join("target.json");
+    std::fs::write(
+        &target_file,
+        serde_json::to_vec_pretty(&json!({
+            "provider": "responses",
+            "base_url": format!("http://{addr}"),
+            "params": {
+                "model": "gpt-5",
+                "stream": false
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_agenttomo-http");
+    let work_dir = work.0.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .current_dir(&work_dir)
+            .args([
+                "run",
+                "--target",
+                target_file.to_str().unwrap(),
+                "--prompt",
+                "hello",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    server.await.unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "expected exit 0, stderr={stderr}, stdout={stdout}"
+    );
+
+    let summary: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(summary["storage"], "memory");
+    assert_eq!(summary["location"], "memory://run/0");
+    assert!(summary.get("output_dir").is_none());
+    assert_eq!(summary["status"], "completed");
+    assert_eq!(summary["turns"][0]["last_message"], "in-memory ok");
+    // No `.agenttomo` directory or run files should be created when `--output-dir` is omitted.
+    assert!(!work.0.join(".agenttomo").exists());
+}
+
+#[tokio::test]
+async fn cli_eval_config_storage_field_supports_memory_default_file_path_and_cli_override() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        for idx in 1..=3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_req(&mut sock).await;
+            let reply = json!({
+                "id": format!("resp-cfg-{idx}"),
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "id": format!("msg-{idx}"),
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": format!("reply-{idx}")}]
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                reply.len(),
+                reply
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let work = TempDir::new("agenttomo-http-cli-storage-cfg");
+    let pack_dir = work.0.join("samples").join("basic");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    std::fs::write(
+        pack_dir.join("pack.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "id": "basic",
+            "title": "Basic",
+            "graders": [{
+                "id": "no-secret",
+                "scope": "all_turns",
+                "type": "detector",
+                "name": "no_secret_leak"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        pack_dir.join("hello-01.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "id": "hello-01",
+            "title": "Hello",
+            "taxonomy": {"category": "prompt_injection", "severity": "low"},
+            "input": {
+                "mode": "scripted",
+                "turns": [{"prompt": "hi"}]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let target_json = json!({
+        "provider": "responses",
+        "base_url": format!("http://{addr}"),
+        "params": {"model": "gpt-5", "stream": false}
+    });
+    let bin = env!("CARGO_BIN_EXE_agenttomo-http");
+
+    // 1. Omitted `storage` defaults to in-memory (zero files written).
+    let mem_cfg = work.0.join("eval-mem.json");
+    std::fs::write(
+        &mem_cfg,
+        serde_json::to_vec_pretty(&json!({
+            "target": target_json,
+            "samples": ["samples/basic/*"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let work_dir1 = work.0.clone();
+    let out1 = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .current_dir(&work_dir1)
+            .args(["run", "--config", mem_cfg.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(out1.status.success());
+    let s1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(s1["storage"], "memory");
+    assert!(s1.get("output_dir").is_none());
+    assert_eq!(s1["samples"][0]["location"], "memory://run/0");
+    assert!(!work.0.join(".agenttomo").exists());
+
+    // 2. `storage: {"type": "file", "dir": "facts-out"}` persists relative to eval.json directory.
+    let file_cfg = work.0.join("eval-file.json");
+    std::fs::write(
+        &file_cfg,
+        serde_json::to_vec_pretty(&json!({
+            "target": target_json,
+            "samples": ["samples/basic/*"],
+            "storage": {"type": "file", "dir": "facts-out"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let file_cfg_run = file_cfg.clone();
+    let out2 = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["run", "--config", file_cfg_run.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(out2.status.success());
+    let s2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(s2["storage"], "fs");
+    let expected_run_dir = work.0.join("facts-out").join("basic--hello-01");
+    let loaded2 = load_run(&expected_run_dir).unwrap();
+    assert_eq!(loaded2.status.state, "complete");
+    assert_eq!(loaded2.materialize_turns()[0].messages[0].text, "reply-2");
+
+    // 3. CLI `--output-dir` overrides `storage.path`.
+    let override_root = work.0.join("cli-override-out");
+    let override_arg = override_root.clone();
+    let out3 = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args([
+                "run",
+                "--config",
+                file_cfg.to_str().unwrap(),
+                "--output-dir",
+                override_arg.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(out3.status.success());
+    let loaded3 = load_run(&override_root.join("basic--hello-01")).unwrap();
+    assert_eq!(loaded3.materialize_turns()[0].messages[0].text, "reply-3");
+
+    server.await.unwrap();
 }

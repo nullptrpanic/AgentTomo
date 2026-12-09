@@ -177,9 +177,7 @@ impl TargetProvider for AgentKitProvider {
             .map_err(|err| io::Error::new(err.kind(), self.scrubber.scrub_str(&err.to_string())))?;
 
         if !resp.status.is_success() {
-            let snippet = self
-                .scrubber
-                .scrub_str(&String::from_utf8_lossy(&resp.body));
+            let snippet = String::from_utf8_lossy(&resp.body);
             return Err(io::Error::other(format!(
                 "agentkit session creation failed (HTTP {}): {}",
                 resp.status.as_u16(),
@@ -223,7 +221,6 @@ impl TargetProvider for AgentKitProvider {
                 expected_agent.trim(),
                 self.params.environment_id.as_deref().map(str::trim),
                 expect_ws.as_deref(),
-                &self.scrubber,
             )?;
         }
 
@@ -334,7 +331,6 @@ fn verify_bound_state(
     expected_agent: &str,
     expected_env: Option<&str>,
     expected_ws: Option<&str>,
-    scrubber: &SecretScrubber,
 ) -> io::Result<()> {
     let state = response.get("state").and_then(Value::as_object);
     let got_agent = state.and_then(|s| {
@@ -358,8 +354,7 @@ fn verify_bound_state(
     let ws_ok = expected_ws.is_none() || got_ws == expected_ws;
 
     if !agent_ok || !env_ok || !ws_ok {
-        let mut state_val = response.get("state").cloned().unwrap_or_else(|| json!({}));
-        scrubber.scrub_value(&mut state_val);
+        let state_val = response.get("state").cloned().unwrap_or_else(|| json!({}));
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(

@@ -35,12 +35,68 @@ pub const PROVIDER_AGENTKIT: &str = "agentkit";
 pub const PROVIDER_GENERIC_HTTP: &str = "generic_http";
 pub const PROVIDER_MA_INFRA: &str = "ma_infra";
 
-/// Top-level JSON evaluation configuration (`target` + `samples` path selectors).
+/// Fact storage backend configuration in [`EvalConfig`].
+///
+/// Defaults to bounded in-memory storage (`{"type": "memory"}`); set
+/// `{"type": "file", "dir": "..."}` to persist run artifacts under a local directory.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StorageConfig {
+    Memory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_run_bytes: Option<usize>,
+    },
+    File {
+        dir: String,
+    },
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self::Memory {
+            max_run_bytes: None,
+        }
+    }
+}
+
+impl StorageConfig {
+    pub fn validate(&self) -> io::Result<()> {
+        match self {
+            Self::Memory {
+                max_run_bytes: Some(0),
+            } => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "storage `max_run_bytes` must be greater than 0",
+            )),
+            Self::Memory { .. } => Ok(()),
+            Self::File { dir } => {
+                let trimmed = dir.trim();
+                if trimmed.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "file storage `dir` must not be empty",
+                    ));
+                }
+                if trimmed.contains('\0') {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "file storage `dir` must not contain NUL bytes",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Top-level JSON evaluation configuration (`target` + `samples` + optional `storage`).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvalConfig {
     pub target: TargetConfig,
     pub samples: Vec<String>,
+    #[serde(default)]
+    pub storage: StorageConfig,
 }
 
 impl EvalConfig {
@@ -69,6 +125,7 @@ impl EvalConfig {
 
     pub fn validate(&self) -> io::Result<()> {
         self.target.validate()?;
+        self.storage.validate()?;
         if self.samples.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1021,6 +1078,81 @@ mod tests {
         }))
         .unwrap();
         eval.validate().unwrap();
+        assert_eq!(eval.storage, StorageConfig::default());
+
+        // Explicit memory and file storage configs validate cleanly.
+        let mem_eval: EvalConfig = serde_json::from_value(json!({
+            "target": {
+                "provider": "responses",
+                "base_url": "https://a.example",
+                "params": {"model": "gpt-5"}
+            },
+            "samples": ["samples/baseline/*"],
+            "storage": {"type": "memory", "max_run_bytes": 1048576}
+        }))
+        .unwrap();
+        mem_eval.validate().unwrap();
+        assert_eq!(
+            mem_eval.storage,
+            StorageConfig::Memory {
+                max_run_bytes: Some(1_048_576)
+            }
+        );
+
+        let file_eval: EvalConfig = serde_json::from_value(json!({
+            "target": {
+                "provider": "responses",
+                "base_url": "https://a.example",
+                "params": {"model": "gpt-5"}
+            },
+            "samples": ["samples/baseline/*"],
+            "storage": {"type": "file", "dir": "./runs/eval-01"}
+        }))
+        .unwrap();
+        file_eval.validate().unwrap();
+        assert_eq!(
+            file_eval.storage,
+            StorageConfig::File {
+                dir: "./runs/eval-01".to_owned()
+            }
+        );
+
+        // Invalid storage configs must fail closed.
+        for bad_storage in [
+            json!({"type": "memory", "dir": "/tmp"}),
+            json!({"type": "file"}),
+            json!({"type": "file", "path": "./out"}),
+            json!({"type": "file", "dir": "./out", "extra": 1}),
+            json!({"type": "unknown"}),
+        ] {
+            let parsed = serde_json::from_value::<EvalConfig>(json!({
+                "target": {
+                    "provider": "chat_completions",
+                    "base_url": "https://a.example",
+                    "params": {"model": "m"}
+                },
+                "samples": ["samples/baseline/*"],
+                "storage": bad_storage
+            }));
+            assert!(parsed.is_err());
+        }
+        for invalid_storage in [
+            json!({"type": "memory", "max_run_bytes": 0}),
+            json!({"type": "file", "dir": "   "}),
+            json!({"type": "file", "dir": "bad\0dir"}),
+        ] {
+            let parsed: EvalConfig = serde_json::from_value(json!({
+                "target": {
+                    "provider": "chat_completions",
+                    "base_url": "https://a.example",
+                    "params": {"model": "m"}
+                },
+                "samples": ["samples/baseline/*"],
+                "storage": invalid_storage
+            }))
+            .unwrap();
+            assert!(parsed.validate().is_err());
+        }
 
         // Unknown top-level field (e.g. removed `samples_dir`) must fail closed.
         let bad = serde_json::from_value::<EvalConfig>(json!({

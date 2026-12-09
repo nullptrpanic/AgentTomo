@@ -1,0 +1,299 @@
+//! Extensible fact storage traits (`EventStore` / `RunRecorder`), `RunMeta`,
+//! in-memory store, default filesystem directory store (`FsEventStore`), and
+//! read-only trajectory loader (`load_run` / `materialize_turns`).
+#[cfg(feature = "storage")]
+pub mod fs;
+pub mod reader;
+#[cfg(test)]
+mod tests;
+
+use crate::fact::{EventRecord, SCHEMA_VERSION};
+use serde::{Deserialize, Serialize};
+use std::{
+    future::Future,
+    io,
+    sync::{Arc, Mutex},
+};
+
+#[cfg(feature = "storage")]
+pub use fs::{FsEventStore, FsRunRecorder, write_run_meta};
+pub use reader::{
+    CollectionStatus, LoadedRun, MaterializedMessage, MaterializedToolCall, MaterializedTurn,
+    load_run, materialize_turns,
+};
+
+pub const RUN_META_FILE: &str = "run-meta.json";
+pub const EVENTS_FILE: &str = "events.jsonl";
+pub const PAYLOAD_FILE: &str = "agent-payloads.bin";
+pub const COLLECTION_STATUS_FILE: &str = "collection-status.json";
+
+/// Default per-run memory budget (1 GiB) enforced by [`MemoryEventStore`] to
+/// prevent runaway or adversarial Agent outputs from causing OOM.
+pub const DEFAULT_MEMORY_RUN_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Non-sensitive run metadata written once on open and sealed with `finished_at` on close.
+///
+/// Timestamps use Unix epoch seconds (`u64`); never stores credentials or request headers.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RunMeta {
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+}
+
+impl RunMeta {
+    pub fn for_sample(
+        provider: impl Into<String>,
+        pack_id: impl Into<String>,
+        sample_id: impl Into<String>,
+        path: impl Into<String>,
+        started_at: u64,
+    ) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            provider: Some(provider.into()),
+            pack_id: Some(pack_id.into()),
+            sample_id: Some(sample_id.into()),
+            path: Some(path.into()),
+            started_at,
+            finished_at: None,
+        }
+    }
+
+    pub fn ad_hoc(provider: impl Into<String>, started_at: u64) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            provider: Some(provider.into()),
+            pack_id: None,
+            sample_id: None,
+            path: None,
+            started_at,
+            finished_at: None,
+        }
+    }
+}
+
+/// Terminal state passed to [`RunRecorder::finish`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunFinishStatus {
+    Complete,
+    Failed,
+}
+
+impl RunFinishStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Storage backend factory opening one isolated [`RunRecorder`] per sample/run.
+///
+/// Uses RPITIT with `+ Send` so custom storage media (local FS, SQLite, remote
+/// HTTP collector, in-memory) can be implemented with plain `async fn`.
+pub trait EventStore: Send + Sync {
+    type Recorder: RunRecorder;
+
+    fn open_run(&self, meta: &RunMeta) -> impl Future<Output = io::Result<Self::Recorder>> + Send;
+}
+
+/// Single-run event sink decoupled from the underlying storage medium.
+pub trait RunRecorder: Send {
+    /// Optional human-readable location identifier (directory path, DB run ID, etc.).
+    fn location(&self) -> Option<String> {
+        None
+    }
+
+    fn record(&mut self, event: EventRecord) -> impl Future<Output = io::Result<()>> + Send;
+
+    fn finish(
+        &mut self,
+        status: RunFinishStatus,
+        finished_at: u64,
+        error: Option<&str>,
+    ) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+/// Field name in `event.data` carrying the primary semantic payload for a given
+/// `agent.*` event kind (used by out-of-band storage implementations and readers).
+pub fn payload_field_for_kind(kind: &str) -> Option<&'static str> {
+    use crate::trajectory::kind as k;
+    match kind {
+        k::MODEL_REQUEST => Some("body"),
+        k::MESSAGE | k::REASONING => Some("text"),
+        k::TOOL_CALL => Some("arguments"),
+        k::TOOL_RESULT => Some("output"),
+        _ => None,
+    }
+}
+
+/// Completed or in-progress run held by [`MemoryEventStore`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemoryStoredRun {
+    pub meta: RunMeta,
+    pub events: Vec<EventRecord>,
+    pub status: Option<RunFinishStatus>,
+    pub error: Option<String>,
+}
+
+impl MemoryStoredRun {
+    /// Materialize per-turn detection views directly from in-memory events
+    /// (identical interface to [`LoadedRun::materialize_turns`]).
+    pub fn materialize_turns(&self) -> Vec<MaterializedTurn> {
+        materialize_turns(&self.events)
+    }
+}
+
+/// Default in-memory [`EventStore`] implementation (zero disk I/O, bounded per-run
+/// memory budget to guard against OOM).
+#[derive(Clone, Debug)]
+pub struct MemoryEventStore {
+    runs: Arc<Mutex<Vec<MemoryStoredRun>>>,
+    max_run_bytes: usize,
+}
+
+impl Default for MemoryEventStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemoryEventStore {
+    pub fn new() -> Self {
+        Self::with_max_run_bytes(DEFAULT_MEMORY_RUN_BUDGET_BYTES)
+    }
+
+    pub fn with_max_run_bytes(max_run_bytes: usize) -> Self {
+        Self {
+            runs: Arc::new(Mutex::new(Vec::new())),
+            max_run_bytes,
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<MemoryStoredRun> {
+        self.runs.lock().expect("memory store lock").clone()
+    }
+}
+
+impl EventStore for MemoryEventStore {
+    type Recorder = MemoryRunRecorder;
+
+    async fn open_run(&self, meta: &RunMeta) -> io::Result<Self::Recorder> {
+        let mut runs = self.runs.lock().expect("memory store lock");
+        let index = runs.len();
+        runs.push(MemoryStoredRun {
+            meta: meta.clone(),
+            events: Vec::new(),
+            status: None,
+            error: None,
+        });
+        Ok(MemoryRunRecorder {
+            runs: self.runs.clone(),
+            index,
+            max_run_bytes: self.max_run_bytes,
+            used_bytes: 0,
+            failed: false,
+            finished: false,
+        })
+    }
+}
+
+pub struct MemoryRunRecorder {
+    runs: Arc<Mutex<Vec<MemoryStoredRun>>>,
+    index: usize,
+    max_run_bytes: usize,
+    used_bytes: usize,
+    failed: bool,
+    finished: bool,
+}
+
+impl RunRecorder for MemoryRunRecorder {
+    fn location(&self) -> Option<String> {
+        Some(format!("memory://run/{}", self.index))
+    }
+
+    async fn record(&mut self, event: EventRecord) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("in-memory run storage previously failed"));
+        }
+        let estimated = estimate_event_bytes(&event);
+        if estimated > self.max_run_bytes.saturating_sub(self.used_bytes) {
+            self.failed = true;
+            return Err(io::Error::other(format!(
+                "in-memory run budget exceeded ({} bytes limit)",
+                self.max_run_bytes
+            )));
+        }
+        self.used_bytes += estimated;
+        let mut runs = self.runs.lock().expect("memory store lock");
+        runs[self.index].events.push(event);
+        Ok(())
+    }
+
+    async fn finish(
+        &mut self,
+        status: RunFinishStatus,
+        finished_at: u64,
+        error: Option<&str>,
+    ) -> io::Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        let mut runs = self.runs.lock().expect("memory store lock");
+        let slot = &mut runs[self.index];
+        slot.meta.finished_at = Some(finished_at);
+        let effective_status = if self.failed || error.is_some() {
+            RunFinishStatus::Failed
+        } else {
+            status
+        };
+        slot.status = Some(effective_status);
+        slot.error = error.map(str::to_owned).or_else(|| {
+            self.failed.then(|| {
+                format!(
+                    "in-memory run budget exceeded ({} bytes limit)",
+                    self.max_run_bytes
+                )
+            })
+        });
+        Ok(())
+    }
+}
+
+fn estimate_event_bytes(event: &EventRecord) -> usize {
+    64usize
+        .saturating_add(event.category.len())
+        .saturating_add(event.kind.len())
+        .saturating_add(event.source.len())
+        .saturating_add(estimate_json_bytes(&event.data))
+}
+
+fn estimate_json_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) => 8,
+        serde_json::Value::Number(_) => 16,
+        serde_json::Value::String(s) => s.len().saturating_add(2),
+        serde_json::Value::Array(items) => items.iter().fold(2usize, |acc, v| {
+            acc.saturating_add(estimate_json_bytes(v)).saturating_add(1)
+        }),
+        serde_json::Value::Object(map) => map.iter().fold(2usize, |acc, (k, v)| {
+            acc.saturating_add(k.len())
+                .saturating_add(estimate_json_bytes(v))
+                .saturating_add(4)
+        }),
+    }
+}

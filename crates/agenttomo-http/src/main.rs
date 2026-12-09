@@ -1,13 +1,14 @@
 //! CLI for `agenttomo-http`: execute JSON sample evaluations (`--config`) or
 //! ad-hoc prompt probes (`--target --prompt`) against remote HTTP Agent & LLM
-//! targets and write canonical `SourceMode::Http` trajectories.
+//! targets. Defaults to in-memory event storage (`MemoryEventStore`); pass
+//! `--output-dir <dir>` to opt into local directory persistence (`FsEventStore`).
 use agenttomo_core::{proxy::outbound::Proxy, sample::resolve_selectors};
 use agenttomo_http::{
-    CancelSignal, EvalConfig, SampleRunStatus, SampleRunner, TargetConfig, build_provider,
-    default_output_dir,
+    CancelSignal, EvalConfig, FsEventStore, MemoryEventStore, SampleRunStatus, SampleRunner,
+    StorageConfig, TargetConfig, build_provider,
 };
 use clap::{Args, Parser, Subcommand};
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
@@ -43,7 +44,7 @@ struct RunArgs {
     #[arg(long, requires = "target")]
     prompt: Vec<String>,
 
-    /// Run artifact output directory (defaults to `.agenttomo/runs/{unix_ns}-{pid}`).
+    /// Optional directory to persist run artifacts on disk via `FsEventStore` (overrides config `storage`; omit to use config `storage` or in-memory default).
     #[arg(long)]
     output_dir: Option<PathBuf>,
 
@@ -76,6 +77,15 @@ fn spawn_ctrl_c_watcher() -> CancelSignal {
         }
     });
     signal
+}
+
+fn resolve_storage_dir(base_dir: &Path, raw: &str) -> PathBuf {
+    let dir = Path::new(raw.trim());
+    if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        base_dir.join(dir)
+    }
 }
 
 fn apply_proxy_override(target: &mut TargetConfig, proxy: Option<Proxy>, no_proxy: bool) {
@@ -157,31 +167,49 @@ async fn run_eval_config(
         }
     };
 
-    let output_root = output_dir.unwrap_or_else(default_output_dir);
-    let runner = SampleRunner::new(scrubber.clone());
-    let outcomes = match runner
-        .run_samples(&provider, &samples, &output_root, cancel)
-        .await
-    {
-        Ok(list) => list,
-        Err(error) => {
-            eprintln!("error: {}", scrubber.scrub_str(&error.to_string()));
-            return ExitCode::FAILURE;
+    let runner = SampleRunner::new(scrubber);
+    // Precedence: CLI `--output-dir` > `eval.json` `storage` > default in-memory store.
+    let (storage_kind, effective_output_dir, outcomes) = if let Some(root) = output_dir {
+        let store = FsEventStore::batch(&root);
+        let list = runner
+            .run_samples(&provider, &store, &samples, Some(base_dir), cancel)
+            .await;
+        ("fs", Some(root), list)
+    } else {
+        match &eval_cfg.storage {
+            StorageConfig::Memory { max_run_bytes } => {
+                let store = max_run_bytes
+                    .map_or_else(MemoryEventStore::new, MemoryEventStore::with_max_run_bytes);
+                let list = runner
+                    .run_samples(&provider, &store, &samples, Some(base_dir), cancel)
+                    .await;
+                ("memory", None, list)
+            }
+            StorageConfig::File { dir } => {
+                let root = resolve_storage_dir(base_dir, dir);
+                let store = FsEventStore::batch(&root);
+                let list = runner
+                    .run_samples(&provider, &store, &samples, Some(base_dir), cancel)
+                    .await;
+                ("fs", Some(root), list)
+            }
         }
     };
 
     let any_failed = outcomes.iter().any(|o| o.status == SampleRunStatus::Failed);
 
     if json_out {
-        let mut payload = json!({
-            "output_dir": output_root.display().to_string(),
-            "provider": eval_cfg.target.provider,
-            "samples": outcomes,
-        });
-        scrubber.scrub_value(&mut payload);
+        let mut payload = Map::new();
+        payload.insert("storage".into(), json!(storage_kind));
+        if let Some(root) = &effective_output_dir {
+            payload.insert("output_dir".into(), json!(root.display().to_string()));
+        }
+        payload.insert("provider".into(), json!(eval_cfg.target.provider));
+        payload.insert("samples".into(), json!(outcomes));
         println!(
             "{}",
-            serde_json::to_string_pretty(&payload).expect("JSON summary serialization")
+            serde_json::to_string_pretty(&Value::Object(payload))
+                .expect("JSON summary serialization")
         );
     } else {
         for item in &outcomes {
@@ -190,12 +218,7 @@ async fn run_eval_config(
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .unwrap_or_else(|| "unknown".to_owned());
             match &item.error {
-                Some(err) => println!(
-                    "{} [{}]: {}",
-                    item.sample_id,
-                    status,
-                    scrubber.scrub_str(err)
-                ),
+                Some(err) => println!("{} [{}]: {}", item.sample_id, status, err),
                 None => println!("{} [{}]", item.sample_id, status),
             }
         }
@@ -234,34 +257,45 @@ async fn run_ad_hoc_target(
         }
     };
 
-    let run_dir = output_dir.unwrap_or_else(default_output_dir);
-    let runner = SampleRunner::new(scrubber.clone());
-    let outcome = runner
-        .run_prompts(&provider, prompts, &run_dir, cancel)
-        .await;
+    let runner = SampleRunner::new(scrubber);
+    let (storage_kind, outcome) = match &output_dir {
+        Some(dir) => {
+            let store = FsEventStore::single(dir);
+            let out = runner.run_prompts(&provider, &store, prompts, cancel).await;
+            ("fs", out)
+        }
+        None => {
+            let store = MemoryEventStore::new();
+            let out = runner.run_prompts(&provider, &store, prompts, cancel).await;
+            ("memory", out)
+        }
+    };
 
     if json_out {
-        let mut payload = json!({
-            "output_dir": run_dir.display().to_string(),
-            "session": outcome.sessions.first(),
-            "sessions": outcome.sessions,
-            "turns": outcome.turns,
-            "status": outcome.status,
-            "error": outcome.error,
-        });
-        scrubber.scrub_value(&mut payload);
+        let mut payload = Map::new();
+        payload.insert("storage".into(), json!(storage_kind));
+        if let Some(dir) = &output_dir {
+            payload.insert("output_dir".into(), json!(dir.display().to_string()));
+        }
+        payload.insert("location".into(), json!(outcome.location));
+        payload.insert("session".into(), json!(outcome.sessions.first()));
+        payload.insert("sessions".into(), json!(outcome.sessions));
+        payload.insert("turns".into(), json!(outcome.turns));
+        payload.insert("status".into(), json!(outcome.status));
+        payload.insert("error".into(), json!(outcome.error));
         println!(
             "{}",
-            serde_json::to_string_pretty(&payload).expect("JSON summary serialization")
+            serde_json::to_string_pretty(&Value::Object(payload))
+                .expect("JSON summary serialization")
         );
     } else {
         for turn in &outcome.turns {
             if let Some(text) = &turn.last_message {
-                println!("{}", scrubber.scrub_str(text));
+                println!("{text}");
             }
         }
         if let Some(err) = &outcome.error {
-            eprintln!("error: {}", scrubber.scrub_str(err));
+            eprintln!("error: {err}");
         }
     }
 
