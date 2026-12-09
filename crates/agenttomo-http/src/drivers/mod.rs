@@ -1,61 +1,152 @@
-//! Built-in and declarative HTTP protocol drivers.
+//! Built-in and thin-adapted HTTP protocol providers.
 pub mod agentkit;
 pub mod generic;
 pub mod ma_infra;
 pub mod openai;
 
 use crate::{
-    config::{ProtocolConfig, ResolvedAuth, TargetConfig},
-    recorder::RunRecorder,
-    session::HttpSession,
+    config::{ParsedProviderParams, TargetConfig},
+    redact::SecretScrubber,
+    session::{HttpSession, SessionInfo, TargetProvider, TaskOutcome},
     transport::HttpTransport,
 };
+use agenttomo_core::protocol::StepKind;
 use rustls::ClientConfig;
 use std::{io, sync::Arc};
 
-/// Construct the concrete [`HttpSession`] implementation for a validated [`TargetConfig`].
-pub fn create_session(
-    config: TargetConfig,
-    auth: ResolvedAuth,
-    recorder: Arc<RunRecorder>,
+/// Static-dispatch enum covering built-in providers (`chat_completions`,
+/// `responses`, `agentkit`) and thin legacy adapters (`generic_http`, `ma_infra`).
+pub enum BuiltInProvider {
+    ChatCompletions(openai::ChatCompletionsProvider),
+    Responses(openai::ResponsesProvider),
+    AgentKit(agentkit::AgentKitProvider),
+    GenericHttp(Box<generic::GenericHttpProvider>),
+    MaInfra(ma_infra::MaInfraProvider),
+}
+
+pub enum BuiltInSession {
+    ChatCompletions(openai::OpenAiChatSession),
+    Responses(openai::OpenAiResponsesSession),
+    AgentKit(agentkit::AgentKitSession),
+    GenericHttp(Box<generic::GenericHttpSession>),
+    MaInfra(ma_infra::MaInfraSession),
+}
+
+impl TargetProvider for BuiltInProvider {
+    type Session = BuiltInSession;
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::ChatCompletions(p) => p.kind(),
+            Self::Responses(p) => p.kind(),
+            Self::AgentKit(p) => p.kind(),
+            Self::GenericHttp(p) => p.kind(),
+            Self::MaInfra(p) => p.kind(),
+        }
+    }
+
+    async fn open_session(&self) -> io::Result<Self::Session> {
+        match self {
+            Self::ChatCompletions(p) => {
+                Ok(BuiltInSession::ChatCompletions(p.open_session().await?))
+            }
+            Self::Responses(p) => Ok(BuiltInSession::Responses(p.open_session().await?)),
+            Self::AgentKit(p) => Ok(BuiltInSession::AgentKit(p.open_session().await?)),
+            Self::GenericHttp(p) => Ok(BuiltInSession::GenericHttp(Box::new(
+                p.open_session().await?,
+            ))),
+            Self::MaInfra(p) => Ok(BuiltInSession::MaInfra(p.open_session().await?)),
+        }
+    }
+}
+
+impl HttpSession for BuiltInSession {
+    fn info(&self) -> &SessionInfo {
+        match self {
+            Self::ChatCompletions(s) => s.info(),
+            Self::Responses(s) => s.info(),
+            Self::AgentKit(s) => s.info(),
+            Self::GenericHttp(s) => s.info(),
+            Self::MaInfra(s) => s.info(),
+        }
+    }
+
+    fn step_kind(&self) -> StepKind {
+        match self {
+            Self::ChatCompletions(s) => s.step_kind(),
+            Self::Responses(s) => s.step_kind(),
+            Self::AgentKit(s) => s.step_kind(),
+            Self::GenericHttp(s) => s.step_kind(),
+            Self::MaInfra(s) => s.step_kind(),
+        }
+    }
+
+    async fn send_turn(&mut self, prompt: &str) -> io::Result<TaskOutcome> {
+        match self {
+            Self::ChatCompletions(s) => s.send_turn(prompt).await,
+            Self::Responses(s) => s.send_turn(prompt).await,
+            Self::AgentKit(s) => s.send_turn(prompt).await,
+            Self::GenericHttp(s) => s.send_turn(prompt).await,
+            Self::MaInfra(s) => s.send_turn(prompt).await,
+        }
+    }
+
+    async fn close(&mut self) -> io::Result<()> {
+        match self {
+            Self::ChatCompletions(s) => s.close().await,
+            Self::Responses(s) => s.close().await,
+            Self::AgentKit(s) => s.close().await,
+            Self::GenericHttp(s) => s.close().await,
+            Self::MaInfra(s) => s.close().await,
+        }
+    }
+}
+
+/// Validate [`TargetConfig`], automatically register all sensitive credentials into
+/// [`SecretScrubber`], and construct the matching [`BuiltInProvider`].
+pub fn build_provider(
+    config: &TargetConfig,
     tls_override: Option<Arc<ClientConfig>>,
-) -> io::Result<Box<dyn HttpSession>> {
+) -> io::Result<(BuiltInProvider, SecretScrubber)> {
     config.validate()?;
+    let parsed = config.parse_params()?;
+    let scrubber = config.build_scrubber();
+    let auth_headers = config.auth_headers()?;
+
     let mut transport = HttpTransport::new(
         config.proxy.clone(),
         config.connect_timeout(),
         config.request_timeout(),
     )?
-    .with_auth_headers(auth.headers);
+    .with_auth_headers(auth_headers);
     if let Some(tls) = tls_override {
         transport = transport.with_tls_config(tls);
     }
 
-    match &config.protocol {
-        ProtocolConfig::OpenAiChatCompletions { .. } => Ok(Box::new(
-            openai::OpenAiChatSession::new(config, transport, recorder),
+    let provider = match parsed {
+        ParsedProviderParams::ChatCompletions(params) => {
+            BuiltInProvider::ChatCompletions(openai::ChatCompletionsProvider::new(
+                config.clone(),
+                params,
+                transport,
+                scrubber.clone(),
+            ))
+        }
+        ParsedProviderParams::Responses(params) => BuiltInProvider::Responses(
+            openai::ResponsesProvider::new(config.clone(), params, transport, scrubber.clone()),
+        ),
+        ParsedProviderParams::AgentKit(params) => BuiltInProvider::AgentKit(
+            agentkit::AgentKitProvider::new(config.clone(), params, transport, scrubber.clone()),
+        ),
+        ParsedProviderParams::GenericHttp(params) => BuiltInProvider::GenericHttp(Box::new(
+            generic::GenericHttpProvider::new(config.clone(), *params, transport, scrubber.clone()),
         )),
-        ProtocolConfig::OpenAiResponses { .. } => Ok(Box::new(
-            openai::OpenAiResponsesSession::new(config, transport, recorder),
-        )),
-        ProtocolConfig::AgentKitRunSse { .. } => Ok(Box::new(
-            agentkit::AgentKitRunSseSession::new(config, transport, recorder),
-        )),
-        ProtocolConfig::VolcengineMaInfra { .. } => Ok(Box::new(
-            ma_infra::MaInfraSession::new(config, transport, recorder),
-        )),
-        ProtocolConfig::GenericHttp(_) => Ok(Box::new(
-            generic::GenericHttpSession::new(config, transport, recorder),
-        )),
-    }
-}
+        ParsedProviderParams::MaInfra(params) => BuiltInProvider::MaInfra(
+            ma_infra::MaInfraProvider::new(config.clone(), params, transport, scrubber.clone()),
+        ),
+    };
 
-pub(crate) fn static_headers_vec(config: &TargetConfig) -> Vec<(String, String)> {
-    config
-        .headers
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect()
+    Ok((provider, scrubber))
 }
 
 pub(crate) fn validate_captured_header_value(name: &str, raw: &str) -> io::Result<String> {

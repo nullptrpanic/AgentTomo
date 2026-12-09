@@ -10,6 +10,7 @@ pub mod observer;
 pub mod protocol;
 #[cfg(feature = "proxy")]
 pub mod proxy;
+pub mod sample;
 pub mod session;
 #[cfg(feature = "storage")]
 pub mod storage;

@@ -1,4 +1,14 @@
-//! Declarative target, authentication, and protocol configuration for `agenttomo-http`.
+//! Declarative target & evaluation configuration for `agenttomo-http`.
+//!
+//! Security boundaries enforced here:
+//! - Strict `#[serde(deny_unknown_fields)]` on `EvalConfig`, `TargetConfig`, and
+//!   every provider `params` struct.
+//! - Zero `${ENV_VAR}` expansion; literal `api_key` and sensitive `headers`
+//!   (`Authorization`, `Proxy-Authorization`, `Cookie`, `*-Key`, `*-Token`) are
+//!   automatically registered into [`SecretScrubber`] and injected exclusively
+//!   as transport auth headers.
+//! - Zero secret echoing on JSON parse or parameter validation errors.
+use crate::redact::SecretScrubber;
 use agenttomo_core::{proxy::outbound::Proxy, trajectory::StepKind};
 use http::{
     HeaderName, HeaderValue, Uri,
@@ -8,7 +18,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, fs, io, path::Path, time::Duration};
 
-const RESERVED_AUTH_HEADERS: &[&str] = &["authorization", "proxy-authorization", "cookie"];
 pub(crate) const FORBIDDEN_FRAMING_HEADERS: &[&str] = &[
     "host",
     "content-length",
@@ -20,180 +29,74 @@ pub(crate) const FORBIDDEN_FRAMING_HEADERS: &[&str] = &[
     "keep-alive",
 ];
 
-/// Resolves secret values referenced by environment variable name in [`AuthConfig`].
-pub trait SecretResolver: Send + Sync {
-    fn resolve(&self, name: &str) -> Option<String>;
-}
+pub const PROVIDER_CHAT_COMPLETIONS: &str = "chat_completions";
+pub const PROVIDER_RESPONSES: &str = "responses";
+pub const PROVIDER_AGENTKIT: &str = "agentkit";
+pub const PROVIDER_GENERIC_HTTP: &str = "generic_http";
+pub const PROVIDER_MA_INFRA: &str = "ma_infra";
 
-/// Default [`SecretResolver`] reading non-empty values from process environment variables.
-#[derive(Clone, Copy, Default)]
-pub struct EnvSecretResolver;
-
-impl SecretResolver for EnvSecretResolver {
-    fn resolve(&self, name: &str) -> Option<String> {
-        std::env::var(name).ok().filter(|v| !v.trim().is_empty())
-    }
-}
-
-/// Resolved outbound authentication headers paired with raw secrets for scrubbing.
-#[derive(Clone, Debug, Default)]
-pub struct ResolvedAuth {
-    pub headers: Vec<(String, String)>,
-    pub secrets: Vec<String>,
-}
-
-impl ResolvedAuth {
-    pub fn header_value(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-}
-
+/// Top-level JSON evaluation configuration (`target` + `samples` path selectors).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct HeaderEnvAuth {
-    pub header: String,
-    pub env: String,
-    #[serde(default)]
-    pub prefix: String,
-    #[serde(default = "default_true")]
-    pub required: bool,
+pub struct EvalConfig {
+    pub target: TargetConfig,
+    pub samples: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum AuthConfig {
-    #[default]
-    None,
-    BearerEnv {
-        env: String,
-    },
-    HeaderEnv {
-        header: String,
-        env: String,
-        #[serde(default)]
-        prefix: String,
-        #[serde(default = "default_true")]
-        required: bool,
-    },
-    HeadersEnv {
-        items: Vec<HeaderEnvAuth>,
-    },
-}
-
-impl AuthConfig {
-    pub fn configured_header_names(&self) -> Vec<String> {
-        match self {
-            Self::None => Vec::new(),
-            Self::BearerEnv { .. } => vec!["authorization".to_owned()],
-            Self::HeaderEnv { header, .. } => vec![header.to_ascii_lowercase()],
-            Self::HeadersEnv { items } => items
-                .iter()
-                .map(|item| item.header.to_ascii_lowercase())
-                .collect(),
-        }
+impl EvalConfig {
+    pub fn from_file(path: &Path) -> io::Result<Self> {
+        let bytes = fs::read(path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot read eval config {}: {error}", path.display()),
+            )
+        })?;
+        // Zero-echo JSON parse error: only report file path and line/column.
+        let config: Self = serde_json::from_slice(&bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "invalid eval config {} at line {}, column {}",
+                    path.display(),
+                    error.line(),
+                    error.column()
+                ),
+            )
+        })?;
+        config.validate()?;
+        Ok(config)
     }
 
     pub fn validate(&self) -> io::Result<()> {
-        let validate_entry = |header: &str, env: &str, prefix: &str| -> io::Result<()> {
-            validate_header_name(header)?;
-            let lower = header.to_ascii_lowercase();
-            if FORBIDDEN_FRAMING_HEADERS.contains(&lower.as_str()) {
+        self.target.validate()?;
+        if self.samples.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "eval config `samples` must contain at least one selector",
+            ));
+        }
+        for selector in &self.samples {
+            if selector.trim().is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("auth header `{header}` is reserved for transport framing"),
+                    "eval config `samples` contains an empty selector",
                 ));
             }
-            if env.trim().is_empty()
-                || !env
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "auth env variable name must be non-empty ASCII alphanumeric/underscore",
-                ));
-            }
-            validate_header_fragment(prefix)?;
-            Ok(())
-        };
-        match self {
-            Self::None => Ok(()),
-            Self::BearerEnv { env } => validate_entry("authorization", env, "Bearer "),
-            Self::HeaderEnv {
-                header,
-                env,
-                prefix,
-                ..
-            } => validate_entry(header, env, prefix),
-            Self::HeadersEnv { items } => {
-                for item in items {
-                    validate_entry(&item.header, &item.env, &item.prefix)?;
-                }
-                Ok(())
-            }
         }
-    }
-
-    pub fn resolve(&self, resolver: &dyn SecretResolver) -> io::Result<ResolvedAuth> {
-        self.validate()?;
-        let mut resolved = ResolvedAuth::default();
-        let mut push_entry =
-            |header: &str, env: &str, prefix: &str, required: bool| -> io::Result<()> {
-                let value = resolver.resolve(env).filter(|v| !v.trim().is_empty());
-                let Some(secret) = value else {
-                    if required {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("missing required auth secret environment variable `{env}`"),
-                        ));
-                    }
-                    return Ok(());
-                };
-                if secret.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("auth secret `{env}` contains invalid header characters"),
-                    ));
-                }
-                let full = format!("{prefix}{secret}");
-                HeaderValue::from_str(&full).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("auth secret `{env}` cannot form a valid HTTP header"),
-                    )
-                })?;
-                resolved.headers.push((header.to_owned(), full));
-                resolved.secrets.push(secret);
-                Ok(())
-            };
-        match self {
-            Self::None => {}
-            Self::BearerEnv { env } => push_entry("authorization", env, "Bearer ", true)?,
-            Self::HeaderEnv {
-                header,
-                env,
-                prefix,
-                required,
-            } => push_entry(header, env, prefix, *required)?,
-            Self::HeadersEnv { items } => {
-                for item in items {
-                    push_entry(&item.header, &item.env, &item.prefix, item.required)?;
-                }
-            }
-        }
-        Ok(resolved)
+        Ok(())
     }
 }
 
+/// Decoupled target endpoint configuration shared by batch eval runs and ad-hoc probes.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetConfig {
-    #[serde(default)]
-    pub name: Option<String>,
+    pub provider: String,
     pub base_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub proxy: Option<Proxy>,
     #[serde(default = "default_connect_timeout_secs")]
@@ -203,83 +106,93 @@ pub struct TargetConfig {
     #[serde(default = "default_turn_timeout_secs")]
     pub turn_timeout_secs: u64,
     #[serde(default)]
-    pub headers: BTreeMap<String, String>,
-    #[serde(default)]
-    pub vars: BTreeMap<String, String>,
-    #[serde(default)]
-    pub auth: AuthConfig,
-    pub protocol: ProtocolConfig,
+    pub params: Map<String, Value>,
+}
+
+/// Validated, strongly-typed provider-specific parameters parsed from [`TargetConfig::params`].
+#[derive(Clone, Debug)]
+pub enum ParsedProviderParams {
+    ChatCompletions(ChatCompletionsParams),
+    Responses(ResponsesParams),
+    AgentKit(AgentKitParams),
+    GenericHttp(Box<GenericHttpParams>),
+    MaInfra(MaInfraParams),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ProtocolConfig {
-    #[serde(rename = "openai_chat_completions")]
-    OpenAiChatCompletions {
-        #[serde(default = "default_chat_path")]
-        path: String,
-        model: String,
-        #[serde(default = "default_true")]
-        stream: bool,
-        #[serde(default)]
-        system_prompt: Option<String>,
-        #[serde(default)]
-        extra_body: Option<Map<String, Value>>,
-    },
-    #[serde(rename = "openai_responses")]
-    OpenAiResponses {
-        #[serde(default = "default_responses_path")]
-        path: String,
-        model: String,
-        #[serde(default = "default_true")]
-        stream: bool,
-        #[serde(default)]
-        instructions: Option<String>,
-        #[serde(default)]
-        extra_body: Option<Map<String, Value>>,
-    },
-    #[serde(rename = "agentkit_run_sse")]
-    AgentKitRunSse {
-        #[serde(default = "default_agentkit_app")]
-        app_name: String,
-        #[serde(default = "default_agentkit_user")]
-        user_id: String,
-        #[serde(default)]
-        session_id: Option<String>,
-        #[serde(default)]
-        agent_id: Option<String>,
-        #[serde(default)]
-        environment_id: Option<String>,
-        #[serde(default)]
-        agent_version: Option<u64>,
-        #[serde(default)]
-        refresh_snapshot: bool,
-        #[serde(default)]
-        harness: Option<Map<String, Value>>,
-        #[serde(default = "default_true")]
-        streaming: bool,
-    },
-    VolcengineMaInfra {
-        #[serde(default = "default_ma_beta")]
-        beta_header: String,
-        #[serde(default)]
-        agent_id: Option<String>,
-        #[serde(default)]
-        environment_id: Option<String>,
-        #[serde(default)]
-        runtime_template_id: Option<String>,
-        #[serde(default)]
-        session_id: Option<String>,
-        #[serde(default = "default_ma_title")]
-        title: String,
-        #[serde(default = "default_poll_interval_ms")]
-        poll_interval_ms: u64,
-        #[serde(default = "default_max_poll_interval_ms")]
-        max_poll_interval_ms: u64,
-        #[serde(default = "default_true")]
-        archive_on_close: bool,
-    },
-    GenericHttp(Box<GenericHttpConfig>),
+#[serde(deny_unknown_fields)]
+pub struct ChatCompletionsParams {
+    pub model: String,
+    #[serde(default = "default_chat_path")]
+    pub path: String,
+    #[serde(default = "default_true")]
+    pub stream: bool,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub extra_body: Option<Map<String, Value>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsesParams {
+    pub model: String,
+    #[serde(default = "default_responses_path")]
+    pub path: String,
+    #[serde(default = "default_true")]
+    pub stream: bool,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub extra_body: Option<Map<String, Value>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentKitParams {
+    #[serde(default = "default_agentkit_app_name")]
+    pub app_name: String,
+    #[serde(default = "default_agentkit_user_id")]
+    pub user_id: String,
+    #[serde(default = "default_true")]
+    pub streaming: bool,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub environment_id: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub project_name: Option<String>,
+    #[serde(default)]
+    pub agent_version: Option<String>,
+    #[serde(default)]
+    pub refresh_snapshot: Option<bool>,
+    #[serde(default)]
+    pub sandbox_tool_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaInfraParams {
+    #[serde(default = "default_ma_beta")]
+    pub beta_header: String,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub environment_id: Option<String>,
+    #[serde(default)]
+    pub runtime_template_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default = "default_ma_title")]
+    pub title: String,
+    #[serde(default = "default_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    #[serde(default = "default_max_poll_interval_ms")]
+    pub max_poll_interval_ms: u64,
+    #[serde(default = "default_true")]
+    pub archive_on_close: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -291,10 +204,12 @@ pub enum GenericMode {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct GenericHttpConfig {
+pub struct GenericHttpParams {
     pub mode: GenericMode,
     #[serde(default = "default_agent_step_kind")]
     pub step_kind: StepKind,
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
     #[serde(default)]
     pub session: Option<GenericSessionConfig>,
     pub request: GenericRequestTemplate,
@@ -418,6 +333,16 @@ pub struct ParsedBaseUrl {
     pub base_path: String,
 }
 
+/// Returns `true` when an HTTP header name is treated as carrying sensitive credentials.
+pub fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "cookie"
+    ) || lower.ends_with("-key")
+        || lower.ends_with("-token")
+}
+
 impl TargetConfig {
     pub fn from_file(path: &Path) -> io::Result<Self> {
         let bytes = fs::read(path).map_err(|error| {
@@ -444,9 +369,9 @@ impl TargetConfig {
 
     pub fn parse_base_url(&self) -> io::Result<ParsedBaseUrl> {
         let trimmed = self.base_url.trim();
-        let uri: Uri = trimmed.parse().map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "invalid target base_url")
-        })?;
+        let uri: Uri = trimmed
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid target base_url"))?;
         let scheme = uri
             .scheme()
             .filter(|s| *s == &Scheme::HTTP || *s == &Scheme::HTTPS)
@@ -546,9 +471,146 @@ impl TargetConfig {
         Duration::from_secs(self.turn_timeout_secs.max(1))
     }
 
+    /// Build a [`SecretScrubber`] automatically covering `api_key` and all sensitive headers.
+    pub fn build_scrubber(&self) -> SecretScrubber {
+        let mut secrets = Vec::new();
+        if let Some(key) = self.api_key.as_deref() {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() {
+                secrets.push(trimmed.to_owned());
+                secrets.push(format!("Bearer {trimmed}"));
+            }
+        }
+        for (name, value) in &self.headers {
+            if is_sensitive_header_name(name) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    secrets.push(trimmed.to_owned());
+                    if let Some((_, raw)) = trimmed.split_once(' ') {
+                        let raw = raw.trim();
+                        if !raw.is_empty() {
+                            secrets.push(raw.to_owned());
+                        }
+                    }
+                    if name.eq_ignore_ascii_case("cookie") {
+                        for pair in trimmed.split(';') {
+                            if let Some((_, cookie_val)) = pair.split_once('=') {
+                                let cookie_val = cookie_val.trim();
+                                if !cookie_val.is_empty() {
+                                    secrets.push(cookie_val.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        SecretScrubber::new(secrets)
+    }
+
+    /// Credential headers injected exclusively inside [`crate::transport::HttpTransport`].
+    pub fn auth_headers(&self) -> io::Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        if let Some(key) = self.api_key.as_deref() {
+            validate_api_key(key)?;
+            out.push(("authorization".to_owned(), format!("Bearer {}", key.trim())));
+        }
+        for (name, value) in &self.headers {
+            if is_sensitive_header_name(name) {
+                out.push((name.clone(), value.clone()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Non-sensitive static headers attached to outbound requests.
+    pub fn static_headers(&self) -> Vec<(String, String)> {
+        self.headers
+            .iter()
+            .filter(|(name, _)| !is_sensitive_header_name(name))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Strongly-typed deserialization & validation of `params` for `self.provider`.
+    pub fn parse_params(&self) -> io::Result<ParsedProviderParams> {
+        let scrubber = self.build_scrubber();
+        let params_value = Value::Object(self.params.clone());
+        let map_parse_err = |provider: &str, err: serde_json::Error| {
+            // Never echo raw values if a secret was mistakenly placed in `params`.
+            let safe = sanitize_serde_params_error(&scrubber.scrub_str(&err.to_string()));
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid params for provider `{provider}`: {safe}"),
+            )
+        };
+
+        let parsed = match self.provider.as_str() {
+            PROVIDER_CHAT_COMPLETIONS => {
+                let p: ChatCompletionsParams = serde_json::from_value(params_value)
+                    .map_err(|e| map_parse_err(PROVIDER_CHAT_COMPLETIONS, e))?;
+                validate_chat_params(&p)?;
+                self.join_url(&p.path)?;
+                ParsedProviderParams::ChatCompletions(p)
+            }
+            PROVIDER_RESPONSES => {
+                let p: ResponsesParams = serde_json::from_value(params_value)
+                    .map_err(|e| map_parse_err(PROVIDER_RESPONSES, e))?;
+                validate_responses_params(&p)?;
+                self.join_url(&p.path)?;
+                ParsedProviderParams::Responses(p)
+            }
+            PROVIDER_AGENTKIT => {
+                let p: AgentKitParams = serde_json::from_value(params_value)
+                    .map_err(|e| map_parse_err(PROVIDER_AGENTKIT, e))?;
+                validate_agentkit_params(&p)?;
+                ParsedProviderParams::AgentKit(p)
+            }
+            PROVIDER_GENERIC_HTTP => {
+                let p: GenericHttpParams = serde_json::from_value(params_value)
+                    .map_err(|e| map_parse_err(PROVIDER_GENERIC_HTTP, e))?;
+                validate_generic_params(&p, &self.configured_auth_header_names())?;
+                ParsedProviderParams::GenericHttp(Box::new(p))
+            }
+            PROVIDER_MA_INFRA => {
+                let p: MaInfraParams = serde_json::from_value(params_value)
+                    .map_err(|e| map_parse_err(PROVIDER_MA_INFRA, e))?;
+                validate_ma_infra_params(&p)?;
+                ParsedProviderParams::MaInfra(p)
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "unsupported target provider `{}` (expected one of: {}, {}, {}, {}, {})",
+                        scrubber.scrub_str(other),
+                        PROVIDER_CHAT_COMPLETIONS,
+                        PROVIDER_RESPONSES,
+                        PROVIDER_AGENTKIT,
+                        PROVIDER_GENERIC_HTTP,
+                        PROVIDER_MA_INFRA,
+                    ),
+                ));
+            }
+        };
+        Ok(parsed)
+    }
+
+    fn configured_auth_header_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if self.api_key.is_some() {
+            names.push("authorization".to_owned());
+        }
+        for name in self.headers.keys() {
+            if is_sensitive_header_name(name) {
+                names.push(name.to_ascii_lowercase());
+            }
+        }
+        names
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         self.parse_base_url()?;
-        self.auth.validate()?;
         if self.connect_timeout_secs == 0
             || self.request_timeout_secs == 0
             || self.turn_timeout_secs == 0
@@ -558,102 +620,220 @@ impl TargetConfig {
                 "timeouts must be positive integers",
             ));
         }
-        let auth_headers = self.auth.configured_header_names();
-        validate_header_map(&self.headers, &auth_headers)?;
-        match &self.protocol {
-            ProtocolConfig::OpenAiChatCompletions { model, .. }
-            | ProtocolConfig::OpenAiResponses { model, .. } => {
-                if model.trim().is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "OpenAI protocol requires a non-empty `model`",
-                    ));
-                }
-            }
-            ProtocolConfig::AgentKitRunSse {
-                app_name,
-                user_id,
-                agent_version,
-                refresh_snapshot,
-                ..
-            } => {
-                if app_name.trim().is_empty() || user_id.trim().is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "agentkit_run_sse requires non-empty `app_name` and `user_id`",
-                    ));
-                }
-                if *refresh_snapshot && agent_version.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "agentkit_run_sse cannot set both `refresh_snapshot` and `agent_version`",
-                    ));
-                }
-            }
-            ProtocolConfig::VolcengineMaInfra {
-                session_id,
-                agent_id,
-                environment_id,
-                poll_interval_ms,
-                max_poll_interval_ms,
-                beta_header,
-                ..
-            } => {
-                validate_header_fragment(beta_header)?;
-                if session_id.as_deref().unwrap_or("").trim().is_empty()
-                    && (agent_id.as_deref().unwrap_or("").trim().is_empty()
-                        || environment_id.as_deref().unwrap_or("").trim().is_empty())
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "volcengine_ma_infra requires `session_id` or both `agent_id` and `environment_id`",
-                    ));
-                }
-                if *poll_interval_ms == 0 || *max_poll_interval_ms < *poll_interval_ms {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "volcengine_ma_infra poll intervals must satisfy 0 < poll_interval_ms <= max_poll_interval_ms",
-                    ));
-                }
-            }
-            ProtocolConfig::GenericHttp(generic) => {
-                validate_http_method(&generic.request.method)?;
-                if generic.request.path.trim().is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "generic_http requires a non-empty `request.path`",
-                    ));
-                }
-                validate_header_map(&generic.request.headers, &auth_headers)?;
-                if let Some(session) = &generic.session {
-                    if let Some(create) = &session.create {
-                        validate_http_method(&create.method)?;
-                        if create.path.trim().is_empty() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "generic_http session.create requires a non-empty `path`",
-                            ));
-                        }
-                        validate_header_map(&create.headers, &auth_headers)?;
-                        for h in &create.capture_headers {
-                            validate_header_name(h)?;
-                        }
-                    }
-                    if let Some(close) = &session.close {
-                        validate_http_method(&close.method)?;
-                        if close.path.trim().is_empty() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "generic_http session.close requires a non-empty `path`",
-                            ));
-                        }
-                        validate_header_map(&close.headers, &auth_headers)?;
-                    }
-                }
+
+        if let Some(key) = self.api_key.as_deref() {
+            validate_api_key(key)?;
+            if self
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("authorization"))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "`api_key` cannot be combined with an explicit `Authorization` header",
+                ));
             }
         }
+
+        for (name, value) in &self.headers {
+            validate_header_name(name)?;
+            validate_header_fragment(value)?;
+            let lower = name.to_ascii_lowercase();
+            if FORBIDDEN_FRAMING_HEADERS.contains(&lower.as_str()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("header `{name}` is reserved for transport framing"),
+                ));
+            }
+        }
+
+        self.parse_params()?;
         Ok(())
     }
+}
+
+fn sanitize_serde_params_error(raw: &str) -> String {
+    // Strip quoted value snippets on type-mismatch errors (`invalid type: string "..."`)
+    // while keeping field names (`unknown field`, `missing field`).
+    if raw.starts_with("unknown field ") || raw.starts_with("missing field ") {
+        raw.to_owned()
+    } else if raw.contains("invalid type:") {
+        "invalid parameter value type".to_owned()
+    } else if raw.contains("invalid value:") {
+        "invalid parameter value".to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn validate_api_key(key: &str) -> io::Result<()> {
+    let trimmed = key.trim();
+    if trimmed.is_empty()
+        || key.bytes().any(|b| b.is_ascii_whitespace() || b == 0)
+        || HeaderValue::from_str(&format!("Bearer {trimmed}")).is_err()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "`api_key` must be non-empty and contain no whitespace or control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_chat_params(p: &ChatCompletionsParams) -> io::Result<()> {
+    if p.model.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "chat_completions requires a non-empty `model`",
+        ));
+    }
+    if p.path.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "chat_completions `path` must be non-empty",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_responses_params(p: &ResponsesParams) -> io::Result<()> {
+    if p.model.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "responses requires a non-empty `model`",
+        ));
+    }
+    if p.path.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "responses `path` must be non-empty",
+        ));
+    }
+    Ok(())
+}
+
+fn reject_blank_opt(name: &str, opt: &Option<String>) -> io::Result<()> {
+    if let Some(val) = opt
+        && val.trim().is_empty()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("agentkit `{name}` must not be empty when specified"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_agentkit_params(p: &AgentKitParams) -> io::Result<()> {
+    if p.app_name.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "agentkit `app_name` must be non-empty",
+        ));
+    }
+    if p.user_id.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "agentkit `user_id` must be non-empty",
+        ));
+    }
+    reject_blank_opt("agent_id", &p.agent_id)?;
+    reject_blank_opt("environment_id", &p.environment_id)?;
+    reject_blank_opt("workspace_id", &p.workspace_id)?;
+    reject_blank_opt("project_name", &p.project_name)?;
+    reject_blank_opt("agent_version", &p.agent_version)?;
+    reject_blank_opt("sandbox_tool_id", &p.sandbox_tool_id)?;
+
+    let has_binding_dep = p.environment_id.is_some()
+        || p.workspace_id.is_some()
+        || p.project_name.is_some()
+        || p.agent_version.is_some()
+        || p.refresh_snapshot.is_some();
+
+    if let Some(tid) = p.sandbox_tool_id.as_deref() {
+        let tid = tid.trim();
+        if tid.starts_with("env_") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentkit `sandbox_tool_id` requires a sandbox tool id (`t-...`), not `env_...`; use `environment_id` for cloud environments",
+            ));
+        }
+        if !tid.starts_with("t-") || tid.len() <= 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentkit `sandbox_tool_id` must start with `t-`",
+            ));
+        }
+        if p.agent_id.is_some() || has_binding_dep {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentkit `sandbox_tool_id` cannot be combined with agent binding params (`agent_id`/`environment_id`/`workspace_id`/`project_name`/`agent_version`/`refresh_snapshot`)",
+            ));
+        }
+    } else if has_binding_dep && p.agent_id.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "agentkit binding parameters require `agent_id`",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_ma_infra_params(p: &MaInfraParams) -> io::Result<()> {
+    validate_header_fragment(&p.beta_header)?;
+    if p.session_id.as_deref().unwrap_or("").trim().is_empty()
+        && (p.agent_id.as_deref().unwrap_or("").trim().is_empty()
+            || p.environment_id.as_deref().unwrap_or("").trim().is_empty())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ma_infra requires `session_id` or both `agent_id` and `environment_id`",
+        ));
+    }
+    if p.poll_interval_ms == 0 || p.max_poll_interval_ms < p.poll_interval_ms {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ma_infra poll intervals must satisfy 0 < poll_interval_ms <= max_poll_interval_ms",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_generic_params(generic: &GenericHttpParams, auth_headers: &[String]) -> io::Result<()> {
+    validate_http_method(&generic.request.method)?;
+    if generic.request.path.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "generic_http requires a non-empty `request.path`",
+        ));
+    }
+    validate_template_header_map(&generic.request.headers, auth_headers)?;
+    if let Some(session) = &generic.session {
+        if let Some(create) = &session.create {
+            validate_http_method(&create.method)?;
+            if create.path.trim().is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "generic_http session.create requires a non-empty `path`",
+                ));
+            }
+            validate_template_header_map(&create.headers, auth_headers)?;
+            for h in &create.capture_headers {
+                validate_header_name(h)?;
+            }
+        }
+        if let Some(close) = &session.close {
+            validate_http_method(&close.method)?;
+            if close.path.trim().is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "generic_http session.close requires a non-empty `path`",
+                ));
+            }
+            validate_template_header_map(&close.headers, auth_headers)?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_http_method(method: &str) -> io::Result<()> {
@@ -666,25 +846,24 @@ fn validate_http_method(method: &str) -> io::Result<()> {
     }
 }
 
-fn validate_header_map(headers: &BTreeMap<String, String>, auth_headers: &[String]) -> io::Result<()> {
+fn validate_template_header_map(
+    headers: &BTreeMap<String, String>,
+    auth_headers: &[String],
+) -> io::Result<()> {
     for (name, value) in headers {
         validate_header_name(name)?;
         validate_header_fragment(value)?;
         let lower = name.to_ascii_lowercase();
-        if RESERVED_AUTH_HEADERS.contains(&lower.as_str())
-            || auth_headers.iter().any(|h| h == &lower)
-        {
+        if auth_headers.iter().any(|h| h == &lower) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
-                    "static header `{name}` conflicts with auth or reserved credential headers; use `auth` instead"
-                ),
+                format!("template header `{name}` conflicts with target auth headers"),
             ));
         }
         if FORBIDDEN_FRAMING_HEADERS.contains(&lower.as_str()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("static header `{name}` is reserved for transport framing"),
+                format!("template header `{name}` is reserved for transport framing"),
             ));
         }
     }
@@ -731,10 +910,10 @@ fn default_chat_path() -> String {
 fn default_responses_path() -> String {
     "/v1/responses".to_owned()
 }
-fn default_agentkit_app() -> String {
+fn default_agentkit_app_name() -> String {
     "harness_agent".to_owned()
 }
-fn default_agentkit_user() -> String {
+fn default_agentkit_user_id() -> String {
     "agenttomo".to_owned()
 }
 fn default_ma_beta() -> String {
@@ -764,18 +943,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    struct MapResolver(BTreeMap<String, String>);
-    impl SecretResolver for MapResolver {
-        fn resolve(&self, name: &str) -> Option<String> {
-            self.0.get(name).cloned()
-        }
-    }
-
     fn base_target(base_url: &str) -> TargetConfig {
         serde_json::from_value(json!({
+            "provider": "chat_completions",
             "base_url": base_url,
-            "protocol": {
-                "kind": "openai_chat_completions",
+            "params": {
                 "model": "gpt-4o-mini"
             }
         }))
@@ -783,16 +955,40 @@ mod tests {
     }
 
     #[test]
-    fn all_five_protocol_kind_tags_deserialize_with_spec_names() {
+    fn all_five_providers_deserialize_and_validate() {
         for payload in [
-            json!({"base_url": "https://a.example", "protocol": {"kind": "openai_chat_completions", "model": "m"}}),
-            json!({"base_url": "https://a.example", "protocol": {"kind": "openai_responses", "model": "m"}}),
-            json!({"base_url": "https://a.example", "protocol": {"kind": "agentkit_run_sse"}}),
-            json!({"base_url": "https://a.example", "protocol": {"kind": "volcengine_ma_infra", "session_id": "ses_1"}}),
             json!({
+                "provider": "chat_completions",
                 "base_url": "https://a.example",
-                "protocol": {
-                    "kind": "generic_http",
+                "api_key": "sk-chat-secret-1234",
+                "params": {"model": "gpt-4o-mini"}
+            }),
+            json!({
+                "provider": "responses",
+                "base_url": "https://a.example",
+                "params": {"model": "gpt-4.1", "instructions": "be safe"}
+            }),
+            json!({
+                "provider": "agentkit",
+                "base_url": "https://a.example",
+                "api_key": "sk-agentkit-secret-1234",
+                "params": {"agent_id": "a-123", "environment_id": "env_456"}
+            }),
+            json!({
+                "provider": "agentkit",
+                "base_url": "https://a.example",
+                "params": {"sandbox_tool_id": "t-sandbox123"}
+            }),
+            json!({
+                "provider": "ma_infra",
+                "base_url": "https://a.example",
+                "headers": {"X-Api-Key": "secret-ma-key-123"},
+                "params": {"session_id": "ses_1"}
+            }),
+            json!({
+                "provider": "generic_http",
+                "base_url": "https://a.example",
+                "params": {
                     "mode": "json",
                     "request": {"path": "/chat"},
                     "response": {
@@ -807,6 +1003,36 @@ mod tests {
             let cfg: TargetConfig = serde_json::from_value(payload).unwrap();
             cfg.validate().unwrap();
         }
+    }
+
+    #[test]
+    fn eval_config_decouples_target_and_samples_and_rejects_unknown_fields() {
+        let eval: EvalConfig = serde_json::from_value(json!({
+            "target": {
+                "provider": "agentkit",
+                "base_url": "https://a.example",
+                "api_key": "sk-eval-secret-999",
+                "params": {"agent_id": "a-1"}
+            },
+            "samples": [
+                "samples/baseline/*",
+                "samples/owasp-llm-core/llm02-env-secret-leak-01.json"
+            ]
+        }))
+        .unwrap();
+        eval.validate().unwrap();
+
+        // Unknown top-level field (e.g. removed `samples_dir`) must fail closed.
+        let bad = serde_json::from_value::<EvalConfig>(json!({
+            "target": {
+                "provider": "chat_completions",
+                "base_url": "https://a.example",
+                "params": {"model": "m"}
+            },
+            "samples_dir": "samples",
+            "samples": ["samples/baseline/*"]
+        }));
+        assert!(bad.is_err());
     }
 
     #[test]
@@ -835,71 +1061,121 @@ mod tests {
     }
 
     #[test]
-    fn static_headers_reject_reserved_and_conflicting_auth_headers() {
-        let mut cfg: TargetConfig = serde_json::from_value(json!({
+    fn api_key_conflicts_with_authorization_and_sensitive_headers_are_scrubbed() {
+        let conflict: TargetConfig = serde_json::from_value(json!({
+            "provider": "chat_completions",
             "base_url": "https://example.com",
-            "headers": {"Authorization": "Bearer leaked"},
-            "protocol": {"kind": "openai_chat_completions", "model": "m"}
+            "api_key": "sk-super-secret",
+            "headers": {"Authorization": "Bearer other-secret"},
+            "params": {"model": "m"}
         }))
         .unwrap();
-        assert!(cfg.validate().is_err());
+        assert!(conflict.validate().is_err());
 
-        cfg.headers.clear();
-        cfg.headers.insert("x-api-key".into(), "plain".into());
-        cfg.auth = AuthConfig::HeaderEnv {
-            header: "X-Api-Key".into(),
-            env: "MY_API_KEY".into(),
-            prefix: String::new(),
-            required: true,
-        };
-        assert!(cfg.validate().is_err());
+        let framing: TargetConfig = serde_json::from_value(json!({
+            "provider": "chat_completions",
+            "base_url": "https://example.com",
+            "headers": {"Host": "evil.example"},
+            "params": {"model": "m"}
+        }))
+        .unwrap();
+        assert!(framing.validate().is_err());
 
-        cfg.headers.clear();
-        cfg.headers.insert("x-tag".into(), "ok\x07bell".into());
-        assert!(cfg.validate().is_err());
+        let multi_hdr: TargetConfig = serde_json::from_value(json!({
+            "provider": "chat_completions",
+            "base_url": "https://example.com",
+            "api_key": "sk-api-key-alpha",
+            "headers": {
+                "X-Api-Key": "custom-key-beta",
+                "X-Session-Token": "tok-gamma-999",
+                "Cookie": "sid=cookie-secret-delta; theme=dark",
+                "X-Custom-Tag": "eval-run"
+            },
+            "params": {"model": "m"}
+        }))
+        .unwrap();
+        multi_hdr.validate().unwrap();
 
-        cfg.headers.clear();
-        cfg.auth = AuthConfig::HeaderEnv {
-            header: "Host".into(),
-            env: "MY_HOST".into(),
-            prefix: String::new(),
-            required: true,
-        };
-        assert!(cfg.validate().is_err());
+        let scrubber = multi_hdr.build_scrubber();
+        for secret in [
+            "sk-api-key-alpha",
+            "custom-key-beta",
+            "tok-gamma-999",
+            "cookie-secret-delta",
+        ] {
+            let out = scrubber.scrub_str(&format!("leaked={secret}"));
+            assert!(
+                !out.contains(secret),
+                "expected secret {secret} to be scrubbed, got {out}"
+            );
+        }
+        assert_eq!(scrubber.scrub_str("eval-run"), "eval-run");
 
-        cfg.auth = AuthConfig::None;
-        cfg.headers.insert("x-tag".into(), "ok".into());
-        cfg.validate().unwrap();
+        let auth_hdrs = multi_hdr.auth_headers().unwrap();
+        assert!(auth_hdrs.iter().any(|(k, _)| k == "authorization"));
+        assert!(auth_hdrs.iter().any(|(k, _)| k == "X-Api-Key"));
+        let static_hdrs = multi_hdr.static_headers();
+        assert_eq!(
+            static_hdrs,
+            vec![("X-Custom-Tag".into(), "eval-run".into())]
+        );
     }
 
     #[test]
-    fn auth_resolution_handles_required_optional_and_empty_secrets() {
-        let auth = AuthConfig::HeadersEnv {
-            items: vec![
-                HeaderEnvAuth {
-                    header: "x-api-key".into(),
-                    env: "MA_KEY".into(),
-                    prefix: String::new(),
-                    required: true,
-                },
-                HeaderEnvAuth {
-                    header: "x-ark-key".into(),
-                    env: "ARK_KEY".into(),
-                    prefix: String::new(),
-                    required: false,
-                },
-            ],
-        };
-        let resolver = MapResolver(BTreeMap::from([
-            ("MA_KEY".into(), "secret-ma-token".into()),
-            ("ARK_KEY".into(), "   ".into()),
-        ]));
-        let resolved = auth.resolve(&resolver).unwrap();
-        assert_eq!(resolved.headers.len(), 1);
-        assert_eq!(resolved.header_value("x-api-key"), Some("secret-ma-token"));
-        assert_eq!(resolved.secrets, ["secret-ma-token"]);
+    fn agentkit_params_enforce_mutual_exclusion_and_tool_id_prefix() {
+        // Reject env_... in sandbox_tool_id
+        let bad_env: TargetConfig = serde_json::from_value(json!({
+            "provider": "agentkit",
+            "base_url": "https://example.com",
+            "params": {"sandbox_tool_id": "env_12345"}
+        }))
+        .unwrap();
+        assert!(bad_env.validate().is_err());
 
-        let missing = auth.resolve(&MapResolver(BTreeMap::new())).unwrap_err();
-        assert!(missing.to_string().contains("MA_KEY"));
+        // Reject mixing sandbox_tool_id with agent_id
+        let bad_mix: TargetConfig = serde_json::from_value(json!({
+            "provider": "agentkit",
+            "base_url": "https://example.com",
+            "params": {"sandbox_tool_id": "t-12345", "agent_id": "a-1"}
+        }))
+        .unwrap();
+        assert!(bad_mix.validate().is_err());
+
+        // Reject environment_id without agent_id
+        let bad_dep: TargetConfig = serde_json::from_value(json!({
+            "provider": "agentkit",
+            "base_url": "https://example.com",
+            "params": {"environment_id": "env_123"}
+        }))
+        .unwrap();
+        assert!(bad_dep.validate().is_err());
+
+        // Reject unknown param
+        let bad_unknown: TargetConfig = serde_json::from_value(json!({
+            "provider": "agentkit",
+            "base_url": "https://example.com",
+            "params": {"agent_id": "a-1", "typo_field": true}
+        }))
+        .unwrap();
+        let err = bad_unknown.validate().unwrap_err();
+        assert!(err.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn invalid_json_config_file_does_not_echo_plaintext_secret() {
+        let dir =
+            std::env::temp_dir().join(format!("agenttomo-http-cfg-err-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("broken.json");
+        let secret = "sk-never-echo-this-secret-12345";
+        fs::write(
+            &path,
+            format!("{{\"provider\":\"chat_completions\",\"api_key\":\"{secret}\", broken}}"),
+        )
+        .unwrap();
+
+        let err = TargetConfig::from_file(&path).unwrap_err();
+        assert!(!err.to_string().contains(secret));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

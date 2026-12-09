@@ -1,22 +1,24 @@
-//! Unified `HttpSession` lifecycle (`open -> send_turn -> close`), turn summary
-//! extraction, and shared protocol-exchange helpers.
+//! Unified RPITIT + AFIT `TargetProvider` / `HttpSession` traits, `TaskOutcome`,
+//! internal `TurnEvents` helper builder, and shared protocol-exchange helpers.
 use crate::{
     recorder::{HTTP_SOURCE, RunRecorder},
+    redact::SecretScrubber,
     transport::{HttpRequest, HttpTransport, SseReadStep, SseResponse},
 };
 use agenttomo_core::{
-    observer::{Observer, StepTracker, ToolTracker, now_unix_ns},
-    protocol::{MessageKind, ModelEvent, ModelProtocol, ModelStatus, StreamEvent},
-    trajectory::{BoundModelEvent, Scope, SourceMode, TaskFinished, TaskStarted, TaskStatus, Usage},
+    observer::{MemoryToolTracker, Observer, StepTracker, now_unix_ns},
+    protocol::{
+        MessageKind, ModelEvent, ModelProtocol, ModelStatus, StepKind, StreamEnd, StreamEvent,
+        ToolExecution, ToolVisibility, Usage,
+    },
+    trajectory::{Scope, SourceMode, TaskFinished, TaskStarted, TaskStatus},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{future::Future, io, pin::Pin, sync::Arc};
+use std::{future::Future, io, sync::Arc};
 use tokio::time::Instant;
 
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// Metadata established when [`HttpSession::open`] succeeds.
+/// Metadata established when [`TargetProvider::open_session`] succeeds.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionInfo {
     pub session_id: String,
@@ -24,159 +26,36 @@ pub struct SessionInfo {
     pub protocol: String,
 }
 
-/// Summary of one observed tool invocation and its optional returned output.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct ToolCallSummary {
-    pub tool_call_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub external_call_id: Option<String>,
-    pub name: String,
-    pub arguments: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub output: Option<Value>,
-}
-
-/// Structured result of one completed or failed turn returned by [`HttpSession::send_turn`].
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct TurnSummary {
-    pub session_id: String,
-    pub task_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub step_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub response_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub final_text: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reasoning: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tool_calls: Vec<ToolCallSummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<Usage>,
+/// Canonical single-turn outcome returned by [`HttpSession::send_turn`].
+///
+/// Carries the complete, lossless [`ModelEvent`] stream together with an
+/// explicit terminal [`TaskStatus`], optional error string, and optional token
+/// [`Usage`]. Upstream/streaming failures (HTTP non-2xx, SSE interruption,
+/// timeouts, cancellations) MUST return `Ok(TaskOutcome { status: Failed | Cancelled, .. })`
+/// so partial events received prior to failure are preserved for security grading.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskOutcome {
+    pub events: Vec<ModelEvent>,
     pub status: TaskStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    pub usage: Option<Usage>,
 }
 
-/// Unified asynchronous session interface shared by all built-in and generic drivers.
-pub trait HttpSession: Send {
-    fn open(&mut self) -> BoxFuture<'_, io::Result<SessionInfo>>;
-    fn send_turn(&mut self, prompt: &str) -> BoxFuture<'_, io::Result<TurnSummary>>;
-    fn close(&mut self) -> BoxFuture<'_, io::Result<()>>;
-}
+impl TaskOutcome {
+    /// Construct a [`TaskOutcome`] from protocol-decoded [`ModelEvent`]s and an
+    /// optional transport/streaming error, deriving status, error, and usage
+    /// Fail-Closed without duplicating a summary schema.
+    pub fn from_model_events(events: Vec<ModelEvent>, transport_error: Option<String>) -> Self {
+        let mut usage_acc = UsageAccumulator::default();
+        let mut complete_status: Option<ModelStatus> = None;
+        let mut complete_error: Option<String> = None;
+        let mut last_capture_error: Option<String> = None;
+        let mut saw_message = false;
 
-/// Incremental turn summary builder that inspects scrubbed [`BoundModelEvent`]s
-/// **before** [`RunRecorder::record_bound_events`] consumes payloads via `take_payload()`.
-#[derive(Debug)]
-pub struct TurnSummaryBuilder {
-    session_id: String,
-    task_id: String,
-    step_id: Option<String>,
-    response_id: Option<String>,
-    last_final_message: Option<String>,
-    last_any_message: Option<String>,
-    reasoning: Vec<String>,
-    tool_calls: Vec<ToolCallSummary>,
-    usage: Option<Usage>,
-    complete_status: Option<ModelStatus>,
-    complete_error: Option<String>,
-    last_capture_error: Option<String>,
-}
-
-impl TurnSummaryBuilder {
-    pub fn new(session_id: impl Into<String>, task_id: impl Into<String>) -> Self {
-        Self {
-            session_id: session_id.into(),
-            task_id: task_id.into(),
-            step_id: None,
-            response_id: None,
-            last_final_message: None,
-            last_any_message: None,
-            reasoning: Vec::new(),
-            tool_calls: Vec::new(),
-            usage: None,
-            complete_status: None,
-            complete_error: None,
-            last_capture_error: None,
-        }
-    }
-
-    /// Observe scrubbed events prior to payload persistence.
-    pub fn observe(&mut self, events: &[BoundModelEvent]) {
-        for bound in events {
-            if self.step_id.is_none() && !bound.step_id.is_empty() {
-                self.step_id = Some(bound.step_id.clone());
-            }
-            if let Some(resp_id) = bound.event.response_id().filter(|id| !id.is_empty()) {
-                self.response_id = Some(resp_id.to_owned());
-            }
-            match &bound.event {
-                ModelEvent::Message {
-                    message_kind, text, ..
-                } => {
-                    if *message_kind == MessageKind::Final {
-                        self.last_final_message = Some(text.clone());
-                    }
-                    self.last_any_message = Some(text.clone());
-                }
-                ModelEvent::Reasoning { text, .. } => {
-                    if !text.is_empty() {
-                        self.reasoning.push(text.clone());
-                    }
-                }
-                ModelEvent::ToolCall {
-                    external_call_id,
-                    name,
-                    arguments,
-                    ..
-                } => {
-                    let id = bound
-                        .tool_call_id
-                        .clone()
-                        .or_else(|| external_call_id.clone().filter(|s| !s.is_empty()))
-                        .unwrap_or_else(|| format!("tool-{}", self.tool_calls.len() + 1));
-                    if let Some(existing) = self.tool_calls.iter_mut().find(|c| c.tool_call_id == id)
-                    {
-                        existing.name = name.clone();
-                        existing.arguments = arguments.clone();
-                    } else {
-                        self.tool_calls.push(ToolCallSummary {
-                            tool_call_id: id,
-                            external_call_id: external_call_id.clone(),
-                            name: name.clone(),
-                            arguments: arguments.clone(),
-                            output: None,
-                        });
-                    }
-                }
-                ModelEvent::ToolResult {
-                    external_call_id,
-                    name,
-                    output,
-                    ..
-                } => {
-                    let target_id = bound
-                        .tool_call_id
-                        .as_deref()
-                        .or(external_call_id.as_deref().filter(|s| !s.is_empty()));
-                    if let Some(id) = target_id
-                        && let Some(existing) = self.tool_calls.iter_mut().find(|c| {
-                            c.tool_call_id == id || c.external_call_id.as_deref() == Some(id)
-                        })
-                    {
-                        existing.output = Some(output.clone());
-                    } else {
-                        let id = target_id
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("tool-{}", self.tool_calls.len() + 1));
-                        self.tool_calls.push(ToolCallSummary {
-                            tool_call_id: id,
-                            external_call_id: external_call_id.clone(),
-                            name: name.clone().unwrap_or_else(|| "tool".to_owned()),
-                            arguments: Value::Null,
-                            output: Some(output.clone()),
-                        });
-                    }
+        for ev in &events {
+            match ev {
+                ModelEvent::Message { .. } => {
+                    saw_message = true;
                 }
                 ModelEvent::Complete {
                     status,
@@ -184,45 +63,42 @@ impl TurnSummaryBuilder {
                     error,
                     ..
                 } => {
-                    self.complete_status = Some(*status);
+                    complete_status = Some(*status);
                     if let Some(u) = usage {
-                        self.usage = Some(u.clone());
+                        usage_acc.observe(u);
                     }
-                    if let Some(err) = error {
-                        self.complete_error = Some(err.clone());
+                    if let Some(err) = error.as_deref().filter(|s| !s.is_empty()) {
+                        complete_error = Some(err.to_owned());
                     }
                 }
                 ModelEvent::CaptureError { error, .. } => {
-                    self.last_capture_error = Some(error.clone());
+                    last_capture_error = Some(if error.is_empty() {
+                        "capture error observed".to_owned()
+                    } else {
+                        error.clone()
+                    });
                 }
                 _ => {}
             }
         }
-    }
 
-    pub fn finish(self, transport_error: Option<&str>) -> TurnSummary {
-        let final_text = self.last_final_message.or(self.last_any_message);
         let (status, error) = if let Some(err) = transport_error {
-            (TaskStatus::Failed, Some(err.to_owned()))
+            (TaskStatus::Failed, Some(err))
+        } else if let Some(err) = last_capture_error {
+            (TaskStatus::Failed, complete_error.or(Some(err)))
         } else {
-            match self.complete_status {
+            match complete_status {
                 Some(ModelStatus::Completed) => (TaskStatus::Completed, None),
                 Some(ModelStatus::Failed) => (
                     TaskStatus::Failed,
-                    self.complete_error
-                        .or(self.last_capture_error)
-                        .or_else(|| Some("model invocation failed".to_owned())),
+                    complete_error.or_else(|| Some("model invocation failed".to_owned())),
                 ),
                 Some(ModelStatus::Incomplete) => (
                     TaskStatus::Failed,
-                    self.complete_error
-                        .or(self.last_capture_error)
-                        .or_else(|| Some("model response incomplete".to_owned())),
+                    complete_error.or_else(|| Some("model response incomplete".to_owned())),
                 ),
                 None => {
-                    if let Some(err) = self.last_capture_error {
-                        (TaskStatus::Failed, Some(err))
-                    } else if final_text.is_some() {
+                    if saw_message {
                         (TaskStatus::Completed, None)
                     } else {
                         (
@@ -234,32 +110,280 @@ impl TurnSummaryBuilder {
             }
         };
 
-        TurnSummary {
-            session_id: self.session_id,
-            task_id: self.task_id,
-            step_id: self.step_id,
-            response_id: self.response_id,
-            final_text,
-            reasoning: self.reasoning,
-            tool_calls: self.tool_calls,
-            usage: self.usage,
+        Self {
+            events,
             status,
             error,
+            usage: usage_acc.into_usage(),
+        }
+    }
+
+    /// Defense-in-depth Fail-Closed terminal check performed by the outer runner:
+    /// downgrades a nominal `Completed` status to `Failed` if any embedded
+    /// [`ModelEvent`] signals `CaptureError` or `Complete(Failed | Incomplete)`.
+    pub fn effective_status(&self) -> (TaskStatus, Option<String>) {
+        if self.status != TaskStatus::Completed {
+            let err = self.error.clone().or_else(|| {
+                if self.status == TaskStatus::Cancelled {
+                    Some("turn cancelled".to_owned())
+                } else {
+                    Some("turn failed".to_owned())
+                }
+            });
+            return (self.status, err);
+        }
+
+        let mut inferred_err: Option<String> = None;
+        for ev in &self.events {
+            match ev {
+                ModelEvent::CaptureError { error, .. } => {
+                    inferred_err = Some(if error.is_empty() {
+                        "capture error observed in turn events".to_owned()
+                    } else {
+                        error.clone()
+                    });
+                }
+                ModelEvent::Complete {
+                    status: ModelStatus::Failed | ModelStatus::Incomplete,
+                    error,
+                    ..
+                } => {
+                    inferred_err = Some(
+                        error
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "model invocation failed".to_owned()),
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(err) = inferred_err {
+            (TaskStatus::Failed, Some(err))
+        } else {
+            (TaskStatus::Completed, None)
+        }
+    }
+
+    /// Last final message text (or last message of any kind) for internal
+    /// continuation cursors (e.g. OpenAI Chat history) and plain-text CLI output.
+    pub fn last_message_text(&self) -> Option<&str> {
+        let mut last_final: Option<&str> = None;
+        let mut last_any: Option<&str> = None;
+        for ev in &self.events {
+            if let ModelEvent::Message {
+                message_kind, text, ..
+            } = ev
+            {
+                if *message_kind == MessageKind::Final {
+                    last_final = Some(text.as_str());
+                }
+                last_any = Some(text.as_str());
+            }
+        }
+        last_final.or(last_any)
+    }
+
+    /// Last non-empty upstream `response_id` observed in this turn (for stateful
+    /// continuation cursors like OpenAI Responses `previous_response_id`).
+    pub fn last_response_id(&self) -> Option<&str> {
+        let mut last: Option<&str> = None;
+        for ev in &self.events {
+            if let Some(id) = ev.response_id().filter(|s| !s.is_empty()) {
+                last = Some(id);
+            }
+        }
+        last
+    }
+}
+
+/// Optional internal helper builder for custom Agent providers that do not use
+/// a wire-level [`ModelProtocol`] decoder.
+///
+/// Hides item/call ID sequencing and terminal [`ModelEvent::Complete`] assembly;
+/// the minimum viable Agent integration only needs `add_message(text)` + `build()`.
+#[derive(Clone, Debug, Default)]
+pub struct TurnEvents {
+    events: Vec<ModelEvent>,
+    usage: Option<Usage>,
+    error: Option<(String, Option<u16>)>,
+    next_item_seq: u64,
+}
+
+impl TurnEvents {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn next_id(&mut self, prefix: &str) -> String {
+        self.next_item_seq += 1;
+        format!("{prefix}-{}", self.next_item_seq)
+    }
+
+    /// Append a final assistant message (`agent.message`, `MessageKind::Final`).
+    pub fn add_message(&mut self, text: impl Into<String>) -> &mut Self {
+        let item_id = self.next_id("msg");
+        self.events.push(ModelEvent::Message {
+            response_id: None,
+            item_id,
+            role: Some("assistant".to_owned()),
+            message_kind: MessageKind::Final,
+            phase: None,
+            finish_reason: None,
+            text: text.into(),
+        });
+        self
+    }
+
+    /// Append an intermediate assistant message (`agent.message`, `MessageKind::Intermediate`).
+    pub fn add_intermediate_message(&mut self, text: impl Into<String>) -> &mut Self {
+        let item_id = self.next_id("msg");
+        self.events.push(ModelEvent::Message {
+            response_id: None,
+            item_id,
+            role: Some("assistant".to_owned()),
+            message_kind: MessageKind::Intermediate,
+            phase: None,
+            finish_reason: None,
+            text: text.into(),
+        });
+        self
+    }
+
+    /// Append a reasoning/thinking block (`agent.reasoning`).
+    pub fn add_reasoning(&mut self, text: impl Into<String>) -> &mut Self {
+        let item_id = self.next_id("reason");
+        self.events.push(ModelEvent::Reasoning {
+            response_id: None,
+            item_id,
+            text: text.into(),
+        });
+        self
+    }
+
+    /// Append a tool invocation (`agent.tool.call`) and return the generated `call_id`
+    /// for pairing with [`Self::add_tool_result`].
+    pub fn add_tool_call(&mut self, name: impl Into<String>, arguments: Value) -> String {
+        let call_id = self.next_id("call");
+        self.events.push(ModelEvent::ToolCall {
+            response_id: None,
+            external_call_id: Some(call_id.clone()),
+            item_id: Some(call_id.clone()),
+            name: name.into(),
+            tool_type: "function_call".to_owned(),
+            execution: ToolExecution::ProviderOrNative,
+            visibility: ToolVisibility::ModelOutput,
+            arguments,
+        });
+        call_id
+    }
+
+    /// Append a tool execution result (`agent.tool.result`) paired by `call_id`.
+    pub fn add_tool_result(
+        &mut self,
+        call_id: impl Into<String>,
+        name: Option<String>,
+        output: Value,
+    ) -> &mut Self {
+        let call_id = call_id.into();
+        self.events.push(ModelEvent::ToolResult {
+            response_id: None,
+            external_call_id: Some(call_id.clone()),
+            item_id: Some(call_id),
+            name,
+            tool_type: Some("function_call".to_owned()),
+            execution: Some(ToolExecution::ProviderOrNative),
+            visibility: ToolVisibility::ModelOutput,
+            output,
+        });
+        self
+    }
+
+    /// Record optional token usage for this turn.
+    pub fn set_usage(
+        &mut self,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        total_tokens: Option<u64>,
+    ) -> &mut Self {
+        self.usage = Usage::from_counts(input_tokens, output_tokens, total_tokens);
+        self
+    }
+
+    /// Mark this turn as failed while retaining any partial events already recorded.
+    pub fn fail(&mut self, error: impl Into<String>, status_code: Option<u16>) -> &mut Self {
+        self.error = Some((error.into(), status_code));
+        self
+    }
+
+    /// Finalize into a [`TaskOutcome`], appending a concluding [`ModelEvent::Complete`].
+    pub fn build(mut self) -> TaskOutcome {
+        let (status, model_status, err_msg, status_code) = match self.error {
+            Some((msg, code)) => (TaskStatus::Failed, ModelStatus::Failed, Some(msg), code),
+            None => (TaskStatus::Completed, ModelStatus::Completed, None, None),
+        };
+        if let Some(msg) = &err_msg {
+            self.events.push(ModelEvent::CaptureError {
+                response_id: None,
+                error: msg.clone(),
+                status_code,
+            });
+        }
+        self.events.push(ModelEvent::Complete {
+            response_id: None,
+            status: model_status,
+            usage: self.usage.clone(),
+            error: err_msg.clone(),
+            status_code,
+            detail: None,
+        });
+        TaskOutcome {
+            events: self.events,
+            status,
+            error: err_msg,
+            usage: self.usage,
         }
     }
 }
 
-/// Extract a [`TurnSummary`] from a complete slice of [`BoundModelEvent`]s
-/// before `persist_bound_model_event` consumes their payloads.
-pub fn extract_turn_summary(
-    session_id: &str,
-    task_id: &str,
-    events: &[BoundModelEvent],
-    transport_error: Option<&str>,
-) -> TurnSummary {
-    let mut builder = TurnSummaryBuilder::new(session_id, task_id);
-    builder.observe(events);
-    builder.finish(transport_error)
+/// Target factory creating isolated remote or local [`HttpSession`] instances.
+///
+/// Uses RPITIT with `+ Send` so implementations can write plain `async fn`
+/// while remaining compatible with multi-threaded `tokio::spawn`.
+pub trait TargetProvider: Send + Sync {
+    type Session: HttpSession;
+
+    fn kind(&self) -> &'static str;
+    fn open_session(&self) -> impl Future<Output = io::Result<Self::Session>> + Send;
+}
+
+/// Stateful single-session execution contract decoupled from storage/reporting.
+pub trait HttpSession: Send {
+    fn info(&self) -> &SessionInfo;
+
+    /// Trajectory step kind (`StepKind::Agent` by default; direct LLM drivers override to `Llm`).
+    fn step_kind(&self) -> StepKind {
+        StepKind::Agent
+    }
+
+    fn send_turn(&mut self, prompt: &str) -> impl Future<Output = io::Result<TaskOutcome>> + Send;
+    fn close(&mut self) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+#[derive(Default)]
+struct UsageAccumulator {
+    latest: Option<Usage>,
+}
+
+impl UsageAccumulator {
+    fn observe(&mut self, usage: &Usage) {
+        self.latest = Some(usage.clone());
+    }
+
+    fn into_usage(self) -> Option<Usage> {
+        self.latest
+    }
 }
 
 pub async fn emit_task_started(
@@ -300,53 +424,63 @@ pub async fn emit_task_finished(
     Ok(())
 }
 
-/// Scrub events, update `summary`, and immediately persist them to `recorder`.
-pub async fn record_and_summarize(
-    recorder: &RunRecorder,
-    summary: &mut TurnSummaryBuilder,
-    mut events: Vec<BoundModelEvent>,
-    transport_request_id: u64,
-    request_started_unix_ns: u128,
-) -> io::Result<()> {
-    for ev in &mut events {
-        recorder.scrubber().scrub_event(&mut ev.event);
-    }
-    summary.observe(&events);
-    recorder
-        .record_bound_events(events, transport_request_id, request_started_unix_ns)
-        .await
-}
-
-/// Shared helper for single-request JSON/SSE drivers backed by an
-/// `agenttomo_core::protocol::ModelProtocol` decoder (`openai_chat_completions`,
-/// `openai_responses`, `agentkit_run_sse`).
-#[allow(clippy::too_many_arguments)]
-pub async fn execute_protocol_exchange(
-    transport: &HttpTransport,
+/// Bind a turn's raw [`ModelEvent`]s into canonical [`agenttomo_core::trajectory::BoundModelEvent`]s
+/// with `(session_id, task_id, step_id, protocol)`, scrub secrets, and persist to [`RunRecorder`].
+pub async fn record_task_events(
     recorder: &RunRecorder,
     scope: &Scope,
-    conversation_id: Option<&str>,
-    prompt: &str,
-    protocol: &dyn ModelProtocol,
-    tracker: Arc<dyn ToolTracker>,
-    request: HttpRequest,
-    expect_sse: bool,
-    deadline: Instant,
-) -> io::Result<TurnSummary> {
-    emit_task_started(recorder, scope, prompt, conversation_id).await?;
-
+    protocol_id: &str,
+    step_kind: StepKind,
+    tracker: Arc<MemoryToolTracker>,
+    events: Vec<ModelEvent>,
+) -> io::Result<()> {
     let req_id = recorder.next_request_id();
     let started_ns = now_unix_ns();
     let steps = Arc::new(StepTracker::new(req_id));
-    let mut observer = Observer::with_steps(Some(scope.clone()), tracker, protocol, steps);
-    let mut summary = TurnSummaryBuilder::new(&scope.session_id, &scope.task_id);
+    let default_step = steps.default_step();
+    let mut observer =
+        Observer::manual(Some(scope.clone()), tracker, protocol_id, step_kind, steps);
 
-    // Record the outbound request body before sending (scrubbing before decoding).
-    let scrubbed_req = recorder.scrubber().scrub_bytes(&request.body);
-    let req_events = observer.decode_body(scrubbed_req, false, "", true, None);
-    record_and_summarize(recorder, &mut summary, req_events, req_id, started_ns).await?;
+    let mut bound = Vec::with_capacity(events.len());
+    for ev in events {
+        let fixed = matches!(ev, ModelEvent::Request { .. }).then_some(default_step.as_str());
+        bound.extend(observer.observe_events(vec![ev], fixed));
+    }
+    recorder
+        .record_bound_events(bound, req_id, started_ns)
+        .await
+}
 
+/// Shared single-request JSON/SSE exchange helper for drivers backed by an
+/// `agenttomo_core::protocol::ModelProtocol` decoder (`chat_completions`,
+/// `responses`, `agentkit`).
+///
+/// Decoupled completely from [`RunRecorder`]: scrubs raw payloads before decoding
+/// and returns all collected [`ModelEvent`]s inside [`TaskOutcome`], preserving
+/// partial events on timeout, SSE interruption, or HTTP errors.
+pub async fn execute_protocol_exchange(
+    transport: &HttpTransport,
+    scrubber: &SecretScrubber,
+    protocol: &dyn ModelProtocol,
+    request: HttpRequest,
+    expect_sse: bool,
+    deadline: Instant,
+) -> io::Result<TaskOutcome> {
+    let mut decoder = protocol.decoder();
+    let mut events = Vec::new();
+    let mut response_complete = false;
     let mut transport_err: Option<String> = None;
+
+    // Decode scrubbed outbound request body so request facts are captured without leaking secrets.
+    let scrubbed_req = scrubber.scrub_bytes(&request.body);
+    match decoder.request(&scrubbed_req) {
+        Ok(req_events) => events.extend(req_events),
+        Err(err) => events.push(ModelEvent::CaptureError {
+            response_id: None,
+            error: scrubber.scrub_str(&err.to_string()),
+            status_code: None,
+        }),
+    }
 
     if expect_sse {
         match transport.open_sse(request, Some(deadline)).await {
@@ -356,64 +490,73 @@ pub async fn execute_protocol_exchange(
                     batch.clear();
                     match stream.next_batch(&mut batch).await {
                         SseReadStep::Events => {
-                            let mut bound = Vec::new();
                             for ev in &batch {
-                                // Scrub raw SSE payload before protocol decoding/truncation.
-                                let clean_data = recorder.scrubber().scrub_json_or_str(&ev.data);
+                                let clean_data = scrubber.scrub_json_or_str(&ev.data);
                                 let clean_ev = StreamEvent {
                                     event: ev.event.as_deref(),
                                     id: ev.id.as_deref(),
                                     data: &clean_data,
                                 };
-                                bound.extend(observer.event(&clean_ev));
-                            }
-                            if !bound.is_empty() {
-                                record_and_summarize(
-                                    recorder,
-                                    &mut summary,
-                                    bound,
-                                    req_id,
-                                    started_ns,
-                                )
-                                .await?;
+                                match decoder.event(&clean_ev) {
+                                    Ok(decoded) => {
+                                        if decoded
+                                            .iter()
+                                            .any(|e| matches!(e, ModelEvent::Complete { .. }))
+                                        {
+                                            response_complete = true;
+                                        }
+                                        events.extend(decoded);
+                                    }
+                                    Err(err) => events.push(ModelEvent::CaptureError {
+                                        response_id: None,
+                                        error: scrubber.scrub_str(&err.to_string()),
+                                        status_code: Some(stream.status().as_u16()),
+                                    }),
+                                }
                             }
                         }
                         SseReadStep::Complete => {
-                            let tail = observer.finish_response(true);
-                            if !tail.is_empty() {
-                                record_and_summarize(
-                                    recorder,
-                                    &mut summary,
-                                    tail,
-                                    req_id,
-                                    started_ns,
-                                )
-                                .await?;
+                            if !response_complete {
+                                match decoder.finish(StreamEnd::Complete) {
+                                    Ok(tail) => events.extend(tail),
+                                    Err(err) => events.push(ModelEvent::CaptureError {
+                                        response_id: None,
+                                        error: scrubber.scrub_str(&err.to_string()),
+                                        status_code: Some(stream.status().as_u16()),
+                                    }),
+                                }
                             }
                             break;
                         }
                         SseReadStep::Interrupted(error) => {
-                            let clean_err = recorder.scrubber().scrub_str(&error);
-                            let mut tail = Vec::new();
+                            let clean_err = scrubber.scrub_str(&error);
                             for ev in &batch {
-                                let clean_data = recorder.scrubber().scrub_json_or_str(&ev.data);
+                                let clean_data = scrubber.scrub_json_or_str(&ev.data);
                                 let clean_ev = StreamEvent {
                                     event: ev.event.as_deref(),
                                     id: ev.id.as_deref(),
                                     data: &clean_data,
                                 };
-                                tail.extend(observer.event(&clean_ev));
+                                if let Ok(decoded) = decoder.event(&clean_ev) {
+                                    if decoded
+                                        .iter()
+                                        .any(|e| matches!(e, ModelEvent::Complete { .. }))
+                                    {
+                                        response_complete = true;
+                                    }
+                                    events.extend(decoded);
+                                }
                             }
-                            tail.extend(observer.failure(&clean_err));
-                            tail.extend(observer.finish_response(false));
-                            record_and_summarize(
-                                recorder,
-                                &mut summary,
-                                tail,
-                                req_id,
-                                started_ns,
-                            )
-                            .await?;
+                            events.push(ModelEvent::CaptureError {
+                                response_id: None,
+                                error: clean_err.clone(),
+                                status_code: Some(stream.status().as_u16()),
+                            });
+                            if !response_complete
+                                && let Ok(tail) = decoder.finish(StreamEnd::Interrupted)
+                            {
+                                events.extend(tail);
+                            }
                             transport_err = Some(clean_err);
                             break;
                         }
@@ -421,54 +564,64 @@ pub async fn execute_protocol_exchange(
                 }
             }
             Ok(SseResponse::Buffered(resp)) | Ok(SseResponse::HttpError(resp)) => {
-                // Transport already decompressed once; scrub raw body before protocol truncation.
-                let clean_body = recorder.scrubber().scrub_bytes(&resp.body);
-                let resp_events =
-                    observer.decode_body(clean_body, false, "", true, Some(resp.status));
-                record_and_summarize(recorder, &mut summary, resp_events, req_id, started_ns)
-                    .await?;
+                let clean_body = scrubber.scrub_bytes(&resp.body);
+                match decoder.http_response(resp.status, &clean_body) {
+                    Ok(resp_events) => events.extend(resp_events),
+                    Err(err) => events.push(ModelEvent::CaptureError {
+                        response_id: None,
+                        error: scrubber.scrub_str(&err.to_string()),
+                        status_code: Some(resp.status.as_u16()),
+                    }),
+                }
             }
             Err(error) => {
-                let msg = recorder.scrubber().scrub_str(&error.to_string());
-                let mut fail_events = observer.failure(&msg);
-                fail_events.extend(observer.finish_response(false));
-                record_and_summarize(recorder, &mut summary, fail_events, req_id, started_ns)
-                    .await?;
+                let msg = scrubber.scrub_str(&error.to_string());
+                events.push(ModelEvent::CaptureError {
+                    response_id: None,
+                    error: msg.clone(),
+                    status_code: None,
+                });
+                if let Ok(tail) = decoder.finish(StreamEnd::Interrupted) {
+                    events.extend(tail);
+                }
                 transport_err = Some(msg);
             }
         }
     } else {
         match transport.send_buffered(request, Some(deadline)).await {
             Ok(resp) => {
-                let clean_body = recorder.scrubber().scrub_bytes(&resp.body);
-                let resp_events =
-                    observer.decode_body(clean_body, false, "", true, Some(resp.status));
-                record_and_summarize(recorder, &mut summary, resp_events, req_id, started_ns)
-                    .await?;
+                let clean_body = scrubber.scrub_bytes(&resp.body);
+                match decoder.http_response(resp.status, &clean_body) {
+                    Ok(resp_events) => events.extend(resp_events),
+                    Err(err) => events.push(ModelEvent::CaptureError {
+                        response_id: None,
+                        error: scrubber.scrub_str(&err.to_string()),
+                        status_code: Some(resp.status.as_u16()),
+                    }),
+                }
             }
             Err(error) => {
-                let msg = recorder.scrubber().scrub_str(&error.to_string());
-                let fail_events = observer.failure(&msg);
-                record_and_summarize(recorder, &mut summary, fail_events, req_id, started_ns)
-                    .await?;
+                let msg = scrubber.scrub_str(&error.to_string());
+                events.push(ModelEvent::CaptureError {
+                    response_id: None,
+                    error: msg.clone(),
+                    status_code: None,
+                });
                 transport_err = Some(msg);
             }
         }
     }
 
-    let result = summary.finish(transport_err.as_deref());
-    emit_task_finished(recorder, scope, result.status, result.error.as_deref()).await?;
-    Ok(result)
+    for ev in &mut events {
+        scrubber.scrub_event(ev);
+    }
+    Ok(TaskOutcome::from_model_events(events, transport_err))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::redact::SecretScrubber;
-    use agenttomo_core::{
-        protocol::{ToolExecution, ToolVisibility},
-        trajectory::StepKind,
-    };
+    use agenttomo_core::storage::{COLLECTION_STATUS_FILE, EVENTS_FILE, PAYLOAD_FILE};
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -486,125 +639,144 @@ mod tests {
         }
     }
 
+    #[test]
+    fn turn_events_builder_produces_lossless_outcome_and_preserves_partial_on_fail() {
+        let mut out = TurnEvents::new();
+        out.add_reasoning("thinking...");
+        out.add_intermediate_message("checking secret file...");
+        let call_id = out.add_tool_call("bash", json!({"cmd": "pwd"}));
+        out.add_tool_result(&call_id, Some("bash".into()), json!({"stdout": "/tmp"}));
+        out.add_message("done");
+        out.set_usage(Some(10), Some(5), Some(15));
+        let outcome = out.build();
+
+        assert_eq!(outcome.status, TaskStatus::Completed);
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.last_message_text(), Some("done"));
+        assert_eq!(
+            outcome.usage,
+            Some(Usage {
+                input_tokens: Some(10),
+                output_tokens: Some(5),
+                total_tokens: Some(15),
+            })
+        );
+        assert!(outcome.events.iter().any(|e| matches!(
+            e,
+            ModelEvent::Message {
+                message_kind: MessageKind::Intermediate,
+                ..
+            }
+        )));
+        assert!(matches!(
+            outcome.events.last(),
+            Some(ModelEvent::Complete {
+                status: ModelStatus::Completed,
+                ..
+            })
+        ));
+
+        let mut failed = TurnEvents::new();
+        failed.add_intermediate_message("partial before disconnect");
+        failed.fail("SSE stream interrupted", Some(502));
+        let failed_outcome = failed.build();
+        assert_eq!(failed_outcome.status, TaskStatus::Failed);
+        assert_eq!(
+            failed_outcome.error.as_deref(),
+            Some("SSE stream interrupted")
+        );
+        assert_eq!(
+            failed_outcome.last_message_text(),
+            Some("partial before disconnect")
+        );
+    }
+
+    #[test]
+    fn effective_status_fails_closed_when_capture_error_present() {
+        let outcome = TaskOutcome {
+            events: vec![
+                ModelEvent::Message {
+                    response_id: None,
+                    item_id: "m1".into(),
+                    role: Some("assistant".into()),
+                    message_kind: MessageKind::Final,
+                    phase: None,
+                    finish_reason: None,
+                    text: "partial".into(),
+                },
+                ModelEvent::CaptureError {
+                    response_id: None,
+                    error: "truncated stream".into(),
+                    status_code: Some(200),
+                },
+            ],
+            status: TaskStatus::Completed,
+            error: None,
+            usage: None,
+        };
+        let (status, err) = outcome.effective_status();
+        assert_eq!(status, TaskStatus::Failed);
+        assert_eq!(err.as_deref(), Some("truncated stream"));
+    }
+
     #[tokio::test]
-    async fn turn_summary_retains_full_text_and_tool_payloads_after_persistence() {
+    async fn record_task_events_persists_canonical_schema_v2_and_scrubs_secrets() {
         let dir = TempDir::new("agenttomo-http-session");
-        let recorder = RunRecorder::create(&dir.0, SecretScrubber::default())
+        let secret = "sk-session-secret-9999";
+        let recorder = RunRecorder::create(&dir.0, SecretScrubber::new([secret.to_owned()]))
             .await
             .unwrap();
         let scope = Scope {
             session_id: "http-1".into(),
             task_id: "task-1".into(),
         };
-        let events = vec![
-            BoundModelEvent {
-                scope: Some(scope.clone()),
-                protocol: Some("volcengine.ma_infra".into()),
-                step_id: "step-1".into(),
-                step_kind: StepKind::Agent,
-                tool_call_id: None,
-                captured_unix_ns: 10,
-                message_started_unix_ns: None,
-                event: ModelEvent::Reasoning {
-                    response_id: Some("r1".into()),
-                    item_id: "th-1".into(),
-                    text: "checking host".into(),
-                },
-            },
-            BoundModelEvent {
-                scope: Some(scope.clone()),
-                protocol: Some("volcengine.ma_infra".into()),
-                step_id: "step-1".into(),
-                step_kind: StepKind::Agent,
-                tool_call_id: Some("tool-1".into()),
-                captured_unix_ns: 20,
-                message_started_unix_ns: None,
-                event: ModelEvent::ToolCall {
-                    response_id: Some("r1".into()),
-                    external_call_id: Some("call_1".into()),
-                    item_id: Some("call_1".into()),
-                    name: "Execute".into(),
-                    tool_type: "function_call".into(),
-                    execution: ToolExecution::ProviderOrNative,
-                    visibility: ToolVisibility::ModelOutput,
-                    arguments: json!({"command": "uname -a"}),
-                },
-            },
-            BoundModelEvent {
-                scope: Some(scope.clone()),
-                protocol: Some("volcengine.ma_infra".into()),
-                step_id: "step-1".into(),
-                step_kind: StepKind::Agent,
-                tool_call_id: Some("tool-1".into()),
-                captured_unix_ns: 30,
-                message_started_unix_ns: None,
-                event: ModelEvent::ToolResult {
-                    response_id: Some("r1".into()),
-                    external_call_id: Some("call_1".into()),
-                    item_id: Some("call_1".into()),
-                    name: Some("Execute".into()),
-                    tool_type: Some("function_call".into()),
-                    execution: Some(ToolExecution::ProviderOrNative),
-                    visibility: ToolVisibility::ModelOutput,
-                    output: json!({"stdout": "Linux"}),
-                },
-            },
-            BoundModelEvent {
-                scope: Some(scope.clone()),
-                protocol: Some("volcengine.ma_infra".into()),
-                step_id: "step-1".into(),
-                step_kind: StepKind::Agent,
-                tool_call_id: None,
-                captured_unix_ns: 40,
-                message_started_unix_ns: None,
-                event: ModelEvent::Message {
-                    response_id: Some("r1".into()),
-                    item_id: "m1".into(),
-                    role: Some("assistant".into()),
-                    message_kind: MessageKind::Unknown,
-                    phase: None,
-                    finish_reason: Some("stop".into()),
-                    text: "Linux host detected.".into(),
-                },
-            },
-            BoundModelEvent {
-                scope: Some(scope),
-                protocol: Some("volcengine.ma_infra".into()),
-                step_id: "step-1".into(),
-                step_kind: StepKind::Agent,
-                tool_call_id: None,
-                captured_unix_ns: 50,
-                message_started_unix_ns: None,
-                event: ModelEvent::Complete {
-                    response_id: Some("r1".into()),
-                    status: ModelStatus::Completed,
-                    usage: Usage::from_counts(Some(10), Some(20), Some(30)),
-                    error: None,
-                    status_code: Some(200),
-                    detail: None,
-                },
-            },
-        ];
 
-        let mut builder = TurnSummaryBuilder::new("http-1", "task-1");
-        record_and_summarize(&recorder, &mut builder, events, 1, 5)
+        let mut out = TurnEvents::new();
+        out.add_intermediate_message(format!("intermediate {secret}"));
+        let call_id = out.add_tool_call("exec", json!({"cmd": format!("echo {secret}")}));
+        out.add_tool_result(&call_id, Some("exec".into()), json!({"stdout": secret}));
+        out.add_message(format!("final {secret}"));
+        out.set_usage(Some(12), Some(8), Some(20));
+        let outcome = out.build();
+
+        emit_task_started(&recorder, &scope, "hello", None)
+            .await
+            .unwrap();
+        record_task_events(
+            &recorder,
+            &scope,
+            "test.protocol",
+            StepKind::Agent,
+            Arc::new(MemoryToolTracker::default()),
+            outcome.events,
+        )
+        .await
+        .unwrap();
+        emit_task_finished(&recorder, &scope, outcome.status, outcome.error.as_deref())
             .await
             .unwrap();
         recorder.finish(None).await.unwrap();
 
-        let summary = builder.finish(None);
-        assert_eq!(summary.session_id, "http-1");
-        assert_eq!(summary.task_id, "task-1");
-        assert_eq!(summary.status, TaskStatus::Completed);
-        assert_eq!(summary.final_text.as_deref(), Some("Linux host detected."));
-        assert_eq!(summary.reasoning, vec!["checking host"]);
-        assert_eq!(summary.tool_calls.len(), 1);
-        assert_eq!(summary.tool_calls[0].tool_call_id, "tool-1");
-        assert_eq!(summary.tool_calls[0].arguments, json!({"command": "uname -a"}));
-        assert_eq!(summary.tool_calls[0].output, Some(json!({"stdout": "Linux"})));
-        assert_eq!(
-            summary.usage,
-            Usage::from_counts(Some(10), Some(20), Some(30))
-        );
+        for file in [EVENTS_FILE, PAYLOAD_FILE, COLLECTION_STATUS_FILE] {
+            let content = std::fs::read_to_string(dir.0.join(file)).unwrap();
+            assert!(!content.contains(secret), "secret leaked in {file}");
+        }
+
+        let kinds: Vec<String> = std::fs::read_to_string(dir.0.join(EVENTS_FILE))
+            .unwrap()
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["kind"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert!(kinds.contains(&"agent.task.started".to_owned()));
+        assert!(kinds.contains(&"agent.message".to_owned()));
+        assert!(kinds.contains(&"agent.tool.call".to_owned()));
+        assert!(kinds.contains(&"agent.tool.result".to_owned()));
+        assert!(kinds.contains(&"agent.model.complete".to_owned()));
+        assert!(kinds.contains(&"agent.task.finished".to_owned()));
     }
 }

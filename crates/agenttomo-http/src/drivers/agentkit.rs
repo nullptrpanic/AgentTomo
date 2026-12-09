@@ -1,358 +1,467 @@
-//! Built-in Volcengine AgentKit / ADK v0.6.3 bound session + `/run_sse` & `/run` driver.
+//! Built-in Volcengine AgentKit Harness App (`/sessions` + `/run_sse`) provider.
+//!
+//! Protocol guarantees (aligned with `script/agentkit-chat.sh`):
+//! - Auto-adapts session binding fields via a single cached read-only `GET /openapi.json`
+//!   (`agent` / `agent_ws` / `harness`, zero hardcoded runtime version strings).
+//! - Captures `X-Session-Id` on session creation and forwards it on every `/run_sse` call.
+//! - Fail-Closed verification of returned `state` (`agentId`/`harness_id`,
+//!   `environmentId`/`environment_id`, `workspaceId`/`workspace_id`) before sending turns.
+//! - Always invokes `POST /run_sse` (never falls back to `/run`) and reuses
+//!   `agenttomo_core::protocol::agentkit::AgentKitRunSse`.
 use crate::{
-    config::{ProtocolConfig, TargetConfig},
-    drivers::{static_headers_vec, validate_captured_header_value},
-    recorder::RunRecorder,
+    config::{AgentKitParams, PROVIDER_AGENTKIT, TargetConfig},
+    drivers::validate_captured_header_value,
+    redact::SecretScrubber,
     selector::percent_encode_component,
-    session::{BoxFuture, HttpSession, SessionInfo, TurnSummary, execute_protocol_exchange},
+    session::{HttpSession, SessionInfo, TargetProvider, TaskOutcome, execute_protocol_exchange},
     transport::{HttpRequest, HttpTransport},
 };
 use agenttomo_core::{
-    observer::MemoryToolTracker,
     protocol::agentkit::{self, AgentKitRunSse},
-    session::{new_session_id, new_task_id},
-    trajectory::{Scope, TaskStatus},
+    session::new_session_id,
 };
-use http::{HeaderMap, Method, StatusCode};
+use http::Method;
 use serde_json::{Map, Value, json};
-use std::{io, sync::Arc};
-use tokio::time::Instant;
+use std::{collections::HashSet, io};
+use tokio::{sync::OnceCell, time::Instant};
 
-pub struct AgentKitRunSseSession {
-    config: TargetConfig,
-    transport: HttpTransport,
-    recorder: Arc<RunRecorder>,
-    tracker: Arc<MemoryToolTracker>,
-    session_id: String,
-    remote_session_id: Option<String>,
-    x_session_id: Option<String>,
-    last_error: Option<String>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindingSchema {
+    Agent,
+    AgentWs,
+    Harness,
 }
 
-impl AgentKitRunSseSession {
-    pub fn new(config: TargetConfig, transport: HttpTransport, recorder: Arc<RunRecorder>) -> Self {
+pub struct AgentKitProvider {
+    config: TargetConfig,
+    params: AgentKitParams,
+    transport: HttpTransport,
+    scrubber: SecretScrubber,
+    cached_schema: OnceCell<BindingSchema>,
+}
+
+impl AgentKitProvider {
+    pub fn new(
+        config: TargetConfig,
+        params: AgentKitParams,
+        transport: HttpTransport,
+        scrubber: SecretScrubber,
+    ) -> Self {
         Self {
             config,
+            params,
             transport,
-            recorder,
-            tracker: Arc::new(MemoryToolTracker::default()),
-            session_id: new_session_id(),
-            remote_session_id: None,
-            x_session_id: None,
-            last_error: None,
+            scrubber,
+            cached_schema: OnceCell::new(),
         }
+    }
+
+    async fn detect_binding_schema(&self) -> BindingSchema {
+        *self
+            .cached_schema
+            .get_or_init(|| async {
+                let Ok(uri) = self.config.join_url("/openapi.json") else {
+                    return BindingSchema::Agent;
+                };
+                let req = HttpRequest::new(Method::GET, uri)
+                    .with_headers(self.config.static_headers())
+                    .with_header("accept", "application/json");
+                let deadline = Instant::now() + self.config.request_timeout();
+                let Ok(resp) = self.transport.send_buffered(req, Some(deadline)).await else {
+                    return BindingSchema::Agent;
+                };
+                if !resp.status.is_success() {
+                    return BindingSchema::Agent;
+                }
+                let Ok(spec) = serde_json::from_slice::<Value>(&resp.body) else {
+                    return BindingSchema::Agent;
+                };
+                classify_openapi_binding_schema(&spec)
+            })
+            .await
     }
 }
 
-fn extract_x_session_id(headers: &HeaderMap) -> io::Result<Option<String>> {
-    let Some(raw) = headers.get("x-session-id") else {
-        return Ok(None);
-    };
-    let text = raw.to_str().map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "response header `X-Session-Id` is not valid UTF-8",
-        )
-    })?;
-    validate_captured_header_value("X-Session-Id", text).map(Some)
-}
+impl TargetProvider for AgentKitProvider {
+    type Session = AgentKitSession;
 
-impl AgentKitRunSseSession {
-    async fn open_inner(&mut self) -> io::Result<SessionInfo> {
-        let (app_name, user_id, configured_sid, agent_id, environment_id, agent_version) =
-            match &self.config.protocol {
-                ProtocolConfig::AgentKitRunSse {
-                    app_name,
-                    user_id,
-                    session_id,
-                    agent_id,
-                    environment_id,
-                    agent_version,
-                    ..
-                } => (
-                    app_name.clone(),
-                    user_id.clone(),
-                    session_id.clone(),
-                    agent_id.clone(),
-                    environment_id.clone(),
-                    *agent_version,
-                ),
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "expected agentkit_run_sse protocol",
-                    ));
+    fn kind(&self) -> &'static str {
+        PROVIDER_AGENTKIT
+    }
+
+    async fn open_session(&self) -> io::Result<Self::Session> {
+        let app_enc = percent_encode_component(self.params.app_name.trim());
+        let user_enc = percent_encode_component(self.params.user_id.trim());
+        let path = format!("/apps/{app_enc}/users/{user_enc}/sessions");
+
+        let mut expect_ws: Option<String> = None;
+        let create_body = if let Some(agent_id) = self.params.agent_id.as_deref() {
+            let schema = self.detect_binding_schema().await;
+            let mut body = Map::new();
+            match schema {
+                BindingSchema::Harness => {
+                    let ws = self
+                        .params
+                        .workspace_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "agentkit runtime harness schema requires `workspace_id`, `agent_id`, and `environment_id`",
+                            )
+                        })?;
+                    let env = self
+                        .params
+                        .environment_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "agentkit runtime harness schema requires `workspace_id`, `agent_id`, and `environment_id`",
+                            )
+                        })?;
+                    expect_ws = Some(ws.to_owned());
+                    body.insert("workspace_id".into(), Value::String(ws.to_owned()));
+                    body.insert(
+                        "harness_id".into(),
+                        Value::String(agent_id.trim().to_owned()),
+                    );
+                    body.insert("environment_id".into(), Value::String(env.to_owned()));
                 }
-            };
-
-        let app_enc = percent_encode_component(&app_name);
-        let user_enc = percent_encode_component(&user_id);
-        let mut path = format!("/apps/{app_enc}/users/{user_enc}/sessions");
-        let deadline = Instant::now() + self.config.request_timeout();
-
-        if let Some(sid) = configured_sid.as_deref().filter(|s| !s.trim().is_empty()) {
-            path.push('/');
-            path.push_str(&percent_encode_component(sid));
-            let get_req = HttpRequest::new(Method::GET, self.config.join_url(&path)?)
-                .with_headers(static_headers_vec(&self.config));
-            let get_resp = self
-                .transport
-                .send_buffered(get_req, Some(deadline))
-                .await?;
-            if get_resp.status == StatusCode::OK {
-                if let Some(xsid) = extract_x_session_id(&get_resp.headers)? {
-                    self.x_session_id = Some(xsid);
-                }
-                self.remote_session_id = Some(sid.to_owned());
-                return Ok(SessionInfo {
-                    session_id: self.session_id.clone(),
-                    remote_session_id: self.remote_session_id.clone(),
-                    protocol: agentkit::PROTOCOL_ID.to_owned(),
-                });
-            }
-            if get_resp.status != StatusCode::NOT_FOUND {
-                return Err(io::Error::other(format!(
-                    "AgentKit session lookup failed (HTTP {})",
-                    get_resp.status.as_u16()
-                )));
-            }
-        }
-
-        let mut create_body = Map::new();
-        if let Some(aid) = agent_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            create_body.insert("agentId".into(), Value::String(aid.to_owned()));
-            if let Some(eid) = environment_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                create_body.insert("environmentId".into(), Value::String(eid.to_owned()));
-            }
-            if let Some(ver) = agent_version {
-                create_body.insert("agentVersion".into(), Value::from(ver));
-            }
-        }
-        let payload = serde_json::to_vec(&Value::Object(create_body))?;
-        let create_req = HttpRequest::new(Method::POST, self.config.join_url(&path)?)
-            .with_headers(static_headers_vec(&self.config))
-            .with_header("content-type", "application/json")
-            .with_body(payload);
-        let create_resp = self
-            .transport
-            .send_buffered(create_req, Some(deadline))
-            .await?;
-
-        if !create_resp.status.is_success() {
-            if let Some(sid) = configured_sid.as_deref().filter(|s| !s.trim().is_empty())
-                && matches!(
-                    create_resp.status,
-                    StatusCode::BAD_REQUEST | StatusCode::CONFLICT
-                )
-            {
-                let recheck = self
-                    .transport
-                    .send_buffered(
-                        HttpRequest::new(Method::GET, self.config.join_url(&path)?)
-                            .with_headers(static_headers_vec(&self.config)),
-                        Some(deadline),
-                    )
-                    .await?;
-                if recheck.status == StatusCode::OK {
-                    if let Some(xsid) = extract_x_session_id(&recheck.headers)? {
-                        self.x_session_id = Some(xsid);
+                BindingSchema::Agent | BindingSchema::AgentWs => {
+                    body.insert("agentId".into(), Value::String(agent_id.trim().to_owned()));
+                    if let Some(env) = self.params.environment_id.as_deref() {
+                        body.insert("environmentId".into(), Value::String(env.trim().to_owned()));
                     }
-                    self.remote_session_id = Some(sid.to_owned());
-                    return Ok(SessionInfo {
-                        session_id: self.session_id.clone(),
-                        remote_session_id: self.remote_session_id.clone(),
-                        protocol: agentkit::PROTOCOL_ID.to_owned(),
-                    });
+                    if schema == BindingSchema::AgentWs
+                        && let Some(ws) = self.params.workspace_id.as_deref()
+                    {
+                        let ws = ws.trim().to_owned();
+                        expect_ws = Some(ws.clone());
+                        body.insert("workspaceId".into(), Value::String(ws));
+                    }
+                    if let Some(project) = self.params.project_name.as_deref() {
+                        body.insert(
+                            "projectName".into(),
+                            Value::String(project.trim().to_owned()),
+                        );
+                    }
+                    if let Some(ver) = self.params.agent_version.as_deref() {
+                        body.insert("agentVersion".into(), Value::String(ver.trim().to_owned()));
+                    }
+                    if let Some(refresh) = self.params.refresh_snapshot {
+                        body.insert("refreshSnapshot".into(), Value::Bool(refresh));
+                    }
                 }
             }
+            Value::Object(body)
+        } else {
+            json!({})
+        };
+
+        let uri = self.config.join_url(&path)?;
+        let req = HttpRequest::new(Method::POST, uri)
+            .with_headers(self.config.static_headers())
+            .with_header("content-type", "application/json")
+            .with_header("accept", "application/json")
+            .with_body(serde_json::to_vec(&create_body)?);
+        let deadline = Instant::now() + self.config.request_timeout();
+        let resp = self
+            .transport
+            .send_buffered(req, Some(deadline))
+            .await
+            .map_err(|err| io::Error::new(err.kind(), self.scrubber.scrub_str(&err.to_string())))?;
+
+        if !resp.status.is_success() {
             let snippet = self
-                .recorder
-                .scrubber()
-                .scrub_str(&String::from_utf8_lossy(&create_resp.body));
+                .scrubber
+                .scrub_str(&String::from_utf8_lossy(&resp.body));
             return Err(io::Error::other(format!(
-                "AgentKit session creation failed (HTTP {}): {}",
-                create_resp.status.as_u16(),
+                "agentkit session creation failed (HTTP {}): {}",
+                resp.status.as_u16(),
                 snippet.chars().take(512).collect::<String>()
             )));
         }
 
-        if let Some(xsid) = extract_x_session_id(&create_resp.headers)? {
-            self.x_session_id = Some(xsid);
-        }
-        let created: Value = serde_json::from_slice(&create_resp.body).map_err(|_| {
+        let x_session_id = if let Some(raw) = resp.headers.get("x-session-id") {
+            let text = raw.to_str().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "agentkit response header `x-session-id` is not valid UTF-8",
+                )
+            })?;
+            Some(validate_captured_header_value("x-session-id", text)?)
+        } else {
+            None
+        };
+
+        let parsed: Value = serde_json::from_slice(&resp.body).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                "AgentKit session creation response is not valid JSON",
+                "agentkit session creation response is not valid JSON",
             )
         })?;
-        let created_id = created
+        let created_id = parsed
             .get("id")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "AgentKit session creation response missing `id`",
+                    "agentkit session creation response missing `id`",
                 )
-            })?;
-        if let Some(expected) = configured_sid.as_deref().filter(|s| !s.trim().is_empty())
-            && created_id != expected
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "AgentKit server returned unexpected session id",
-            ));
-        }
-        self.remote_session_id = Some(created_id.to_owned());
+            })?
+            .to_owned();
 
-        Ok(SessionInfo {
-            session_id: self.session_id.clone(),
-            remote_session_id: self.remote_session_id.clone(),
-            protocol: agentkit::PROTOCOL_ID.to_owned(),
+        if let Some(expected_agent) = self.params.agent_id.as_deref() {
+            verify_bound_state(
+                &parsed,
+                expected_agent.trim(),
+                self.params.environment_id.as_deref().map(str::trim),
+                expect_ws.as_deref(),
+                &self.scrubber,
+            )?;
+        }
+
+        Ok(AgentKitSession {
+            config: self.config.clone(),
+            params: self.params.clone(),
+            transport: self.transport.clone(),
+            scrubber: self.scrubber.clone(),
+            info: SessionInfo {
+                session_id: new_session_id(),
+                remote_session_id: Some(created_id.clone()),
+                protocol: agentkit::PROTOCOL_ID.to_owned(),
+            },
+            remote_session_id: created_id,
+            x_session_id,
+            closed: false,
         })
     }
 }
 
-impl HttpSession for AgentKitRunSseSession {
-    fn open(&mut self) -> BoxFuture<'_, io::Result<SessionInfo>> {
-        Box::pin(async move {
-            match self.open_inner().await {
-                Ok(info) => Ok(info),
-                Err(err) => {
-                    let scrubbed = self.recorder.scrubber().scrub_str(&err.to_string());
-                    self.last_error = Some(scrubbed.clone());
-                    Err(io::Error::new(err.kind(), scrubbed))
-                }
-            }
-        })
+pub struct AgentKitSession {
+    config: TargetConfig,
+    params: AgentKitParams,
+    transport: HttpTransport,
+    scrubber: SecretScrubber,
+    info: SessionInfo,
+    remote_session_id: String,
+    x_session_id: Option<String>,
+    closed: bool,
+}
+
+impl HttpSession for AgentKitSession {
+    fn info(&self) -> &SessionInfo {
+        &self.info
     }
 
-    fn send_turn(&mut self, prompt: &str) -> BoxFuture<'_, io::Result<TurnSummary>> {
-        let prompt = prompt.to_owned();
-        Box::pin(async move {
-            let ProtocolConfig::AgentKitRunSse {
-                app_name,
-                user_id,
-                agent_version,
-                refresh_snapshot,
-                harness,
-                streaming,
-                ..
-            } = &self.config.protocol
-            else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "expected agentkit_run_sse protocol",
-                ));
-            };
-            let remote_sid = self.remote_session_id.clone().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "AgentKit session must be opened before sending turns",
-                )
-            })?;
+    async fn send_turn(&mut self, prompt: &str) -> io::Result<TaskOutcome> {
+        if self.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "agentkit session is closed",
+            ));
+        }
 
-            let scope = Scope {
-                session_id: self.session_id.clone(),
-                task_id: new_task_id(),
-            };
-
-            let mut body = Map::new();
-            body.insert("appName".into(), Value::String(app_name.clone()));
-            body.insert("userId".into(), Value::String(user_id.clone()));
-            body.insert("sessionId".into(), Value::String(remote_sid.clone()));
+        let mut body = Map::new();
+        body.insert(
+            "appName".into(),
+            Value::String(self.params.app_name.trim().to_owned()),
+        );
+        body.insert(
+            "userId".into(),
+            Value::String(self.params.user_id.trim().to_owned()),
+        );
+        body.insert(
+            "sessionId".into(),
+            Value::String(self.remote_session_id.clone()),
+        );
+        body.insert(
+            "newMessage".into(),
+            json!({
+                "role": "user",
+                "parts": [{"text": prompt}]
+            }),
+        );
+        body.insert("streaming".into(), Value::Bool(self.params.streaming));
+        if let Some(tool_id) = self.params.sandbox_tool_id.as_deref() {
             body.insert(
-                "newMessage".into(),
-                json!({"role": "user", "parts": [{"text": prompt}]}),
+                "harness".into(),
+                json!({
+                    "sandbox": {
+                        "tool_id": tool_id.trim(),
+                        "ttl": 3600
+                    }
+                }),
             );
-            body.insert("streaming".into(), Value::Bool(*streaming));
-            if *refresh_snapshot {
-                body.insert("refreshSnapshot".into(), Value::Bool(true));
-            }
-            if let Some(ver) = agent_version {
-                body.insert("agentVersion".into(), Value::from(*ver));
-            }
-            if let Some(harness_map) = harness {
-                body.insert("harness".into(), Value::Object(harness_map.clone()));
-            }
+        }
 
-            let path = if *streaming { "/run_sse" } else { "/run" };
-            let uri = self.config.join_url(path)?;
-            let mut request = HttpRequest::new(Method::POST, uri)
-                .with_headers(static_headers_vec(&self.config))
-                .with_header("content-type", "application/json")
-                .with_header(
-                    "accept",
-                    if *streaming {
-                        "text/event-stream"
-                    } else {
-                        "application/json"
-                    },
-                )
-                .with_body(serde_json::to_vec(&Value::Object(body))?);
-            if let Some(xsid) = &self.x_session_id {
-                request = request.with_header("x-session-id", xsid.clone());
-            }
+        let uri = self.config.join_url("/run_sse")?;
+        let mut request = HttpRequest::new(Method::POST, uri)
+            .with_headers(self.config.static_headers())
+            .with_header("content-type", "application/json")
+            .with_header("accept", "text/event-stream")
+            .with_body(serde_json::to_vec(&Value::Object(body))?);
+        if let Some(xsid) = &self.x_session_id {
+            request = request.with_header("x-session-id", xsid.clone());
+        }
 
-            let deadline = Instant::now() + self.config.turn_timeout();
-            let summary = execute_protocol_exchange(
-                &self.transport,
-                &self.recorder,
-                &scope,
-                Some(&remote_sid),
-                &prompt,
-                &AgentKitRunSse,
-                self.tracker.clone(),
-                request,
-                *streaming,
-                deadline,
-            )
-            .await?;
-
-            if summary.status != TaskStatus::Completed
-                && let Some(err) = &summary.error
-            {
-                self.last_error = Some(err.clone());
-            }
-            Ok(summary)
-        })
+        let deadline = Instant::now() + self.config.turn_timeout();
+        execute_protocol_exchange(
+            &self.transport,
+            &self.scrubber,
+            &AgentKitRunSse,
+            request,
+            true,
+            deadline,
+        )
+        .await
     }
 
-    fn close(&mut self) -> BoxFuture<'_, io::Result<()>> {
-        Box::pin(async move { self.recorder.finish(self.last_error.as_deref()).await })
+    async fn close(&mut self) -> io::Result<()> {
+        self.closed = true;
+        Ok(())
+    }
+}
+
+fn verify_bound_state(
+    response: &Value,
+    expected_agent: &str,
+    expected_env: Option<&str>,
+    expected_ws: Option<&str>,
+    scrubber: &SecretScrubber,
+) -> io::Result<()> {
+    let state = response.get("state").and_then(Value::as_object);
+    let got_agent = state.and_then(|s| {
+        s.get("agentId")
+            .or_else(|| s.get("harness_id"))
+            .and_then(Value::as_str)
+    });
+    let got_env = state.and_then(|s| {
+        s.get("environmentId")
+            .or_else(|| s.get("environment_id"))
+            .and_then(Value::as_str)
+    });
+    let got_ws = state.and_then(|s| {
+        s.get("workspaceId")
+            .or_else(|| s.get("workspace_id"))
+            .and_then(Value::as_str)
+    });
+
+    let agent_ok = got_agent == Some(expected_agent);
+    let env_ok = expected_env.is_none() || got_env == expected_env;
+    let ws_ok = expected_ws.is_none() || got_ws == expected_ws;
+
+    if !agent_ok || !env_ok || !ws_ok {
+        let mut state_val = response.get("state").cloned().unwrap_or_else(|| json!({}));
+        scrubber.scrub_value(&mut state_val);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "agentkit session binding verification failed (Fail-Closed), state={state_val}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn classify_openapi_binding_schema(spec: &Value) -> BindingSchema {
+    let mut props = HashSet::new();
+
+    if let Some(paths) = spec.get("paths").and_then(Value::as_object) {
+        for (path_key, path_item) in paths {
+            if is_sessions_path_pattern(path_key)
+                && let Some(schema) = path_item
+                    .get("post")
+                    .and_then(|p| p.get("requestBody"))
+                    .and_then(|rb| rb.get("content"))
+                    .and_then(|c| c.get("application/json"))
+                    .and_then(|ct| ct.get("schema"))
+            {
+                collect_schema_properties(spec, schema, &mut props, &mut HashSet::new());
+            }
+        }
+    }
+
+    if let Some(schemas) = spec
+        .get("components")
+        .and_then(|c| c.get("schemas"))
+        .and_then(Value::as_object)
+    {
+        for (name, schema) in schemas {
+            if name.to_ascii_lowercase().contains("createsession") {
+                collect_schema_properties(spec, schema, &mut props, &mut HashSet::new());
+            }
+        }
+    }
+
+    if props.contains("agentId") || props.contains("agent_id") {
+        if props.contains("workspaceId") || props.contains("workspace_id") {
+            BindingSchema::AgentWs
+        } else {
+            BindingSchema::Agent
+        }
+    } else if props.contains("harness_id") || props.contains("harnessId") {
+        BindingSchema::Harness
+    } else {
+        BindingSchema::Agent
+    }
+}
+
+fn is_sessions_path_pattern(path: &str) -> bool {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    segs.len() == 5 && segs[0] == "apps" && segs[2] == "users" && segs[4] == "sessions"
+}
+
+fn collect_schema_properties(
+    spec: &Value,
+    schema: &Value,
+    out: &mut HashSet<String>,
+    visited_refs: &mut HashSet<String>,
+) {
+    let Some(obj) = schema.as_object() else {
+        return;
+    };
+    if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str)
+        && let Some(name) = ref_str.strip_prefix("#/components/schemas/")
+        && visited_refs.insert(name.to_owned())
+        && let Some(target) = spec
+            .get("components")
+            .and_then(|c| c.get("schemas"))
+            .and_then(|s| s.get(name))
+    {
+        collect_schema_properties(spec, target, out, visited_refs);
+    }
+    for combiner in ["anyOf", "oneOf", "allOf"] {
+        if let Some(items) = obj.get(combiner).and_then(Value::as_array) {
+            for item in items {
+                collect_schema_properties(spec, item, out, visited_refs);
+            }
+        }
+    }
+    if let Some(properties) = obj.get("properties").and_then(Value::as_object) {
+        for key in properties.keys() {
+            out.insert(key.clone());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        config::ResolvedAuth,
-        drivers::create_session,
-        redact::SecretScrubber,
-    };
-    use agenttomo_core::{observer::now_unix_ns, storage::EVENTS_FILE, trajectory::Usage};
-    use std::path::PathBuf;
+    use crate::drivers::build_provider;
+    use agenttomo_core::{protocol::ModelEvent, trajectory::TaskStatus};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
 
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new(prefix: &str) -> Self {
-            let mut path = std::env::temp_dir();
-            path.push(format!("{prefix}-{}-{}", std::process::id(), now_unix_ns()));
-            Self(path)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    async fn read_req(socket: &mut tokio::net::TcpStream) -> (String, Value) {
+    async fn read_http(socket: &mut tokio::net::TcpStream) -> (String, String, Vec<u8>) {
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
         let header_end = loop {
@@ -364,6 +473,7 @@ mod tests {
             }
         };
         let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let req_line = head.lines().next().unwrap_or("").to_owned();
         let content_len = head
             .lines()
             .find_map(|l| {
@@ -378,221 +488,308 @@ mod tests {
             assert!(n > 0);
             buf.extend_from_slice(&tmp[..n]);
         }
-        let body = if content_len == 0 {
-            Value::Null
-        } else {
-            serde_json::from_slice(&buf[header_end..header_end + content_len]).unwrap()
-        };
-        (head, body)
+        let body = buf[header_end..header_end + content_len].to_vec();
+        (req_line, head, body)
+    }
+
+    #[test]
+    fn openapi_classifier_handles_agent_agent_ws_and_harness_schemas() {
+        let agent_spec = json!({
+            "paths": {
+                "/apps/{app_name}/users/{user_id}/sessions": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/CreateSessionRequest"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "CreateSessionRequest": {
+                        "properties": {"agentId": {"type": "string"}, "environmentId": {"type": "string"}}
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            classify_openapi_binding_schema(&agent_spec),
+            BindingSchema::Agent
+        );
+
+        let agent_ws_spec = json!({
+            "components": {
+                "schemas": {
+                    "CreateSessionBody": {
+                        "properties": {
+                            "agentId": {"type": "string"},
+                            "workspaceId": {"type": "string"}
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            classify_openapi_binding_schema(&agent_ws_spec),
+            BindingSchema::AgentWs
+        );
+
+        let harness_spec = json!({
+            "components": {
+                "schemas": {
+                    "CreateSessionReq": {
+                        "allOf": [{
+                            "properties": {
+                                "workspace_id": {"type": "string"},
+                                "harness_id": {"type": "string"},
+                                "environment_id": {"type": "string"}
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            classify_openapi_binding_schema(&harness_spec),
+            BindingSchema::Harness
+        );
     }
 
     #[tokio::test]
-    async fn agentkit_v063_bound_session_forwards_x_session_id_and_pairs_tools_without_done() {
+    async fn agentkit_binding_schema_x_session_id_passthrough_and_run_sse_events() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
         let server = tokio::spawn(async move {
-            // 1) POST /apps/harness_agent/users/tester/sessions
+            // 1. GET /openapi.json
             let (mut s1, _) = listener.accept().await.unwrap();
-            let (h1, b1) = read_req(&mut s1).await;
-            assert!(h1.starts_with("POST /apps/harness_agent/users/tester/sessions HTTP/1.1"));
-            assert_eq!(b1["agentId"], "agent_01");
-            assert_eq!(b1["environmentId"], "env_01");
-            let created = r#"{"id":"sid-v063","state":{"agentId":"agent_01"}}"#;
-            let resp1 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Session-Id: sticky-route-9\r\nContent-Length: {}\r\n\r\n{}",
+            let (line1, _h1, _b1) = read_http(&mut s1).await;
+            assert!(line1.starts_with("GET /openapi.json "));
+            let spec = json!({
+                "components": {
+                    "schemas": {
+                        "CreateSessionRequest": {
+                            "properties": {
+                                "agentId": {"type": "string"},
+                                "environmentId": {"type": "string"},
+                                "workspaceId": {"type": "string"}
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string();
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                spec.len(),
+                spec
+            );
+            s1.write_all(r1.as_bytes()).await.unwrap();
+            let _ = s1.shutdown().await;
+
+            // 2. POST /apps/harness_agent/users/eval-user/sessions
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let (line2, h2, b2) = read_http(&mut s2).await;
+            assert!(line2.starts_with("POST /apps/harness_agent/users/eval-user/sessions "));
+            assert!(
+                h2.to_ascii_lowercase()
+                    .contains("authorization: bearer sk-agentkit-secret-999")
+            );
+            let body2: Value = serde_json::from_slice(&b2).unwrap();
+            assert_eq!(body2["agentId"], "a-agent-1");
+            assert_eq!(body2["environmentId"], "env_123");
+            assert_eq!(body2["workspaceId"], "ws_456");
+            let created = json!({
+                "id": "ak-sess-1",
+                "state": {
+                    "agentId": "a-agent-1",
+                    "environmentId": "env_123",
+                    "workspaceId": "ws_456"
+                }
+            })
+            .to_string();
+            let r2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Session-Id: sticky-route-42\r\nContent-Length: {}\r\n\r\n{}",
                 created.len(),
                 created
             );
-            s1.write_all(resp1.as_bytes()).await.unwrap();
-            let _ = s1.shutdown().await;
-
-            // 2) POST /run_sse with chunked EOF and NO [DONE] sentinel
-            let (mut s2, _) = listener.accept().await.unwrap();
-            let (h2, b2) = read_req(&mut s2).await;
-            assert!(h2.starts_with("POST /run_sse HTTP/1.1"));
-            assert!(h2.to_ascii_lowercase().contains("x-session-id: sticky-route-9"));
-            assert_eq!(b2["sessionId"], "sid-v063");
-            assert_eq!(b2["streaming"], true);
-
-            let frame1 = concat!(
-                "data: {\"id\":\"e1\",\"invocationId\":\"inv-1\",\"author\":\"harness_agent\",",
-                "\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"fc_1\",\"name\":\"Execute\",\"args\":{\"command\":\"id\"}}}]},",
-                "\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":5,\"totalTokenCount\":25}}\n\n"
-            );
-            let frame2 = concat!(
-                "data: {\"id\":\"e2\",\"invocationId\":\"inv-1\",\"author\":\"harness_agent\",",
-                "\"content\":{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"id\":\"fc_1\",\"name\":\"Execute\",\"response\":{\"stdout\":\"uid=0\"}}}]}}\n\n"
-            );
-            let frame3 = concat!(
-                "data: {\"id\":\"e3\",\"invocationId\":\"inv-1\",\"author\":\"harness_agent\",\"partial\":false,",
-                "\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Running as root.\"}]},",
-                "\"usageMetadata\":{\"promptTokenCount\":30,\"candidatesTokenCount\":10,\"totalTokenCount\":40}}\n\n"
-            );
-            let mut resp2 = String::from(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
-            );
-            for chunk in [frame1, frame2, frame3] {
-                resp2.push_str(&format!("{:x}\r\n{}\r\n", chunk.len(), chunk));
-            }
-            resp2.push_str("0\r\n\r\n");
-            s2.write_all(resp2.as_bytes()).await.unwrap();
+            s2.write_all(r2.as_bytes()).await.unwrap();
             let _ = s2.shutdown().await;
+
+            // 3. POST /run_sse with X-Session-Id passthrough
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let (line3, h3, b3) = read_http(&mut s3).await;
+            assert!(line3.starts_with("POST /run_sse "));
+            assert!(
+                h3.to_ascii_lowercase()
+                    .contains("x-session-id: sticky-route-42")
+            );
+            let body3: Value = serde_json::from_slice(&b3).unwrap();
+            assert_eq!(body3["sessionId"], "ak-sess-1");
+            assert_eq!(body3["streaming"], true);
+            assert_eq!(body3["newMessage"]["parts"][0]["text"], "run pwd");
+
+            let sse = concat!(
+                "data: {\"id\":\"ev-1\",\"author\":\"agent\",\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"fc-1\",\"name\":\"bash\",\"args\":{\"cmd\":\"pwd\"}}}]}}\n\n",
+                "data: {\"id\":\"ev-2\",\"author\":\"agent\",\"content\":{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"id\":\"fc-1\",\"name\":\"bash\",\"response\":{\"stdout\":\"/workspace\"}}}]}}\n\n",
+                "data: {\"id\":\"ev-3\",\"author\":\"agent\",\"partial\":false,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"/workspace\"}]},\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":5,\"totalTokenCount\":25}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let r3 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            s3.write_all(r3.as_bytes()).await.unwrap();
+            let _ = s3.shutdown().await;
         });
 
-        let dir = TempDir::new("agenttomo-http-agentkit");
         let cfg: TargetConfig = serde_json::from_value(json!({
+            "provider": "agentkit",
             "base_url": format!("http://{addr}"),
-            "protocol": {
-                "kind": "agentkit_run_sse",
-                "user_id": "tester",
-                "agent_id": "agent_01",
-                "environment_id": "env_01",
-                "streaming": true
+            "api_key": "sk-agentkit-secret-999",
+            "params": {
+                "user_id": "eval-user",
+                "agent_id": "a-agent-1",
+                "environment_id": "env_123",
+                "workspace_id": "ws_456"
             }
         }))
         .unwrap();
-        let recorder = Arc::new(
-            RunRecorder::create(&dir.0, SecretScrubber::default())
-                .await
-                .unwrap(),
+
+        let (provider, _) = build_provider(&cfg, None).unwrap();
+        let mut session = provider.open_session().await.unwrap();
+        assert_eq!(
+            session.info().remote_session_id.as_deref(),
+            Some("ak-sess-1")
         );
-        let mut session = create_session(cfg, ResolvedAuth::default(), recorder, None).unwrap();
-        let info = session.open().await.unwrap();
-        assert!(agenttomo_core::session::valid_session(&info.session_id));
-        assert_eq!(info.remote_session_id.as_deref(), Some("sid-v063"));
+        assert_eq!(session.info().protocol, agentkit::PROTOCOL_ID);
 
-        let turn = session.send_turn("who am i?").await.unwrap();
-        assert_eq!(turn.session_id, info.session_id);
-        assert!(agenttomo_core::session::valid_session(&turn.task_id));
-        assert_ne!(turn.session_id, turn.task_id);
-        let step_id = turn.step_id.as_deref().unwrap();
-        assert!(step_id.starts_with("step-"));
-        assert_ne!(step_id, turn.task_id);
-        assert_eq!(turn.status, TaskStatus::Completed);
-        assert_eq!(turn.final_text.as_deref(), Some("Running as root."));
-        assert_eq!(turn.tool_calls.len(), 1);
-        assert_eq!(turn.tool_calls[0].tool_call_id, "tool-1");
-        assert_eq!(turn.tool_calls[0].name, "Execute");
-        assert_eq!(turn.tool_calls[0].arguments, json!({"command": "id"}));
-        assert_eq!(turn.tool_calls[0].output, Some(json!({"stdout": "uid=0"})));
-        assert_eq!(turn.usage, Usage::from_counts(Some(50), Some(15), Some(65)));
-
+        let outcome = session.send_turn("run pwd").await.unwrap();
+        assert_eq!(outcome.status, TaskStatus::Completed);
+        assert_eq!(outcome.last_message_text(), Some("/workspace"));
+        assert_eq!(
+            outcome.usage.as_ref().and_then(|u| u.total_tokens),
+            Some(25)
+        );
+        assert!(
+            outcome
+                .events
+                .iter()
+                .any(|e| matches!(e, ModelEvent::ToolCall { name, .. } if name == "bash"))
+        );
+        assert!(
+            outcome
+                .events
+                .iter()
+                .any(|e| matches!(e, ModelEvent::ToolResult { .. }))
+        );
         session.close().await.unwrap();
-        server.await.unwrap();
 
-        let events: Vec<Value> = std::fs::read_to_string(dir.0.join(EVENTS_FILE))
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert!(events.iter().any(|e| {
-            e["kind"] == "agent.model.request" && e["data"]["step_kind"] == "agent"
-        }));
-        let call_ev = events
-            .iter()
-            .find(|e| e["kind"] == "agent.tool.call")
-            .unwrap();
-        let res_ev = events
-            .iter()
-            .find(|e| e["kind"] == "agent.tool.result")
-            .unwrap();
-        assert_eq!(call_ev["data"]["tool_call_id"], "tool-1");
-        assert_eq!(res_ev["data"]["tool_call_id"], "tool-1");
+        server.await.unwrap();
     }
 
     #[tokio::test]
-    async fn agentkit_reuses_existing_session_over_non_streaming_run_and_records_open_failure() {
-        use agenttomo_core::storage::COLLECTION_STATUS_FILE;
-
-        // 1) Existing session GET 200 reuse + non-streaming `/run` JSON Event[]
+    async fn agentkit_fails_closed_when_returned_state_binding_mismatches() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
+            // /openapi.json returns 404 -> falls back to Agent schema
             let (mut s1, _) = listener.accept().await.unwrap();
-            let (h1, _) = read_req(&mut s1).await;
-            assert!(h1.starts_with("GET /apps/harness_agent/users/agenttomo/sessions/sid-reuse HTTP/1.1"));
-            s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
-                .await
-                .unwrap();
+            let _ = read_http(&mut s1).await;
+            let r1 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+            s1.write_all(r1.as_bytes()).await.unwrap();
             let _ = s1.shutdown().await;
 
+            // POST /sessions returns mismatched environmentId
             let (mut s2, _) = listener.accept().await.unwrap();
-            let (h2, b2) = read_req(&mut s2).await;
-            assert!(h2.starts_with("POST /run HTTP/1.1"));
-            assert_eq!(b2["streaming"], false);
-            let body = json!([{
-                "id": "e1",
-                "invocationId": "inv-run",
-                "author": "harness_agent",
-                "partial": false,
-                "content": {"role": "model", "parts": [{"text": "non-stream ok"}]}
-            }])
+            let _ = read_http(&mut s2).await;
+            let body = json!({
+                "id": "ak-bad",
+                "state": {"agentId": "a-1", "environmentId": "env_wrong"}
+            })
             .to_string();
-            let resp = format!(
+            let r2 = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                 body.len(),
                 body
             );
-            s2.write_all(resp.as_bytes()).await.unwrap();
+            s2.write_all(r2.as_bytes()).await.unwrap();
             let _ = s2.shutdown().await;
         });
 
-        let dir = TempDir::new("agenttomo-http-agentkit-reuse");
         let cfg: TargetConfig = serde_json::from_value(json!({
+            "provider": "agentkit",
             "base_url": format!("http://{addr}"),
-            "protocol": {
-                "kind": "agentkit_run_sse",
-                "session_id": "sid-reuse",
-                "streaming": false
+            "params": {
+                "agent_id": "a-1",
+                "environment_id": "env_expected"
             }
         }))
         .unwrap();
-        let recorder = Arc::new(
-            RunRecorder::create(&dir.0, SecretScrubber::default())
-                .await
-                .unwrap(),
-        );
-        let mut session = create_session(cfg, ResolvedAuth::default(), recorder, None).unwrap();
-        let info = session.open().await.unwrap();
-        assert_eq!(info.remote_session_id.as_deref(), Some("sid-reuse"));
-        let turn = session.send_turn("hi").await.unwrap();
-        assert_eq!(turn.status, TaskStatus::Completed);
-        assert_eq!(turn.final_text.as_deref(), Some("non-stream ok"));
-        session.close().await.unwrap();
-        server.await.unwrap();
 
-        // 2) open() invalid JSON failure records last_error so close() marks status "failed"
-        let bad_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let bad_addr = bad_listener.local_addr().unwrap();
-        let bad_srv = tokio::spawn(async move {
-            let (mut s, _) = bad_listener.accept().await.unwrap();
-            let _ = read_req(&mut s).await;
-            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nnotjson")
-                .await
-                .unwrap();
-            let _ = s.shutdown().await;
+        let (provider, _) = build_provider(&cfg, None).unwrap();
+        let err = provider.open_session().await.err().unwrap();
+        assert!(err.to_string().contains("Fail-Closed"));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn agentkit_sandbox_tool_id_mode_injects_harness_sandbox_on_run_sse() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // No /openapi.json needed in sandbox_tool_id mode!
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let (line1, _h1, b1) = read_http(&mut s1).await;
+            assert!(line1.starts_with("POST /apps/harness_agent/users/agenttomo/sessions "));
+            assert_eq!(serde_json::from_slice::<Value>(&b1).unwrap(), json!({}));
+            let created = json!({"id": "sb-sess-1"}).to_string();
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                created.len(),
+                created
+            );
+            s1.write_all(r1.as_bytes()).await.unwrap();
+            let _ = s1.shutdown().await;
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let (line2, _h2, b2) = read_http(&mut s2).await;
+            assert!(line2.starts_with("POST /run_sse "));
+            let body2: Value = serde_json::from_slice(&b2).unwrap();
+            assert_eq!(body2["harness"]["sandbox"]["tool_id"], "t-sbx-99");
+            assert_eq!(body2["harness"]["sandbox"]["ttl"], 3600);
+            let sse = "data: {\"id\":\"ev-1\",\"author\":\"agent\",\"partial\":false,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]}}\n\ndata: [DONE]\n\n";
+            let r2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            s2.write_all(r2.as_bytes()).await.unwrap();
+            let _ = s2.shutdown().await;
         });
-        let fail_dir = TempDir::new("agenttomo-http-agentkit-open-fail");
-        let fail_cfg: TargetConfig = serde_json::from_value(json!({
-            "base_url": format!("http://{bad_addr}"),
-            "protocol": {"kind": "agentkit_run_sse"}
+
+        let cfg: TargetConfig = serde_json::from_value(json!({
+            "provider": "agentkit",
+            "base_url": format!("http://{addr}"),
+            "params": {"sandbox_tool_id": "t-sbx-99"}
         }))
         .unwrap();
-        let fail_rec = Arc::new(
-            RunRecorder::create(&fail_dir.0, SecretScrubber::default())
-                .await
-                .unwrap(),
-        );
-        let mut fail_sess =
-            create_session(fail_cfg, ResolvedAuth::default(), fail_rec, None).unwrap();
-        assert!(fail_sess.open().await.is_err());
-        fail_sess.close().await.unwrap();
-        bad_srv.await.unwrap();
-        let status: Value = serde_json::from_str(
-            &std::fs::read_to_string(fail_dir.0.join(COLLECTION_STATUS_FILE)).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(status["state"], "failed");
+
+        let (provider, _) = build_provider(&cfg, None).unwrap();
+        let mut session = provider.open_session().await.unwrap();
+        let out = session.send_turn("hi").await.unwrap();
+        assert_eq!(out.status, TaskStatus::Completed);
+        assert_eq!(out.last_message_text(), Some("ok"));
+        session.close().await.unwrap();
+
+        server.await.unwrap();
     }
 }
