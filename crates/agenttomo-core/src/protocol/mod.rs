@@ -11,7 +11,10 @@ pub use crate::trajectory::{
     MessageKind, ModelStatus, StepKind, ToolExecution, ToolVisibility, Usage, kind,
 };
 
-pub const MAX_CONTENT: usize = 32 * 1024 * 1024;
+pub use crate::limits::{
+    DEFAULT_RUN_BUDGET_BYTES, DEFAULT_RUN_BUDGET_MIB, MAX_CONTENT, MAX_CONTENT_MIB,
+    MAX_SSE_STREAM_BYTES,
+};
 
 /// Strongly-typed semantic event produced by a [`ModelDecoder`].
 ///

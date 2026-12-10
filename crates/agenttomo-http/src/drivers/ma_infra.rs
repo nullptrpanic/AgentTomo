@@ -2,13 +2,14 @@
 //! `POST /v1/sessions` -> `POST /v1/sessions/{id}/events` -> paginated
 //! `GET /v1/sessions/{id}/events?limit=100&order=asc&after_id=...` -> `POST /archive`.
 use crate::{
-    config::{MaInfraParams, PROVIDER_MA_INFRA, TargetConfig},
+    config::{DEFAULT_MA_EVENTS_PAGE_LIMIT, MaInfraParams, PROVIDER_MA_INFRA, TargetConfig},
     redact::SecretScrubber,
     selector::percent_encode_component,
     session::{HttpSession, SessionInfo, TargetProvider, TaskOutcome},
     transport::{HttpRequest, HttpTransport},
 };
 use agenttomo_core::{
+    limits::HTTP_ERROR_SNIPPET_MAX_CHARS,
     protocol::{MessageKind, ModelEvent, ModelStatus, ToolExecution, ToolVisibility, Usage},
     session::new_session_id,
 };
@@ -146,7 +147,10 @@ impl TargetProvider for MaInfraProvider {
             return Err(io::Error::other(format!(
                 "MA session creation failed (HTTP {}): {}",
                 resp.status.as_u16(),
-                snippet.chars().take(512).collect::<String>()
+                snippet
+                    .chars()
+                    .take(HTTP_ERROR_SNIPPET_MAX_CHARS)
+                    .collect::<String>()
             )));
         }
         let created: Value = serde_json::from_slice(&resp.body).map_err(|_| {
@@ -189,7 +193,8 @@ pub struct MaInfraSession {
 impl MaInfraSession {
     fn build_events_url(&self, sid: &str, after_id: Option<&str>) -> io::Result<http::Uri> {
         let sid_enc = percent_encode_component(sid);
-        let mut path = format!("/v1/sessions/{sid_enc}/events?limit=100&order=asc");
+        let mut path =
+            format!("/v1/sessions/{sid_enc}/events?limit={DEFAULT_MA_EVENTS_PAGE_LIMIT}&order=asc");
         if let Some(cursor) = after_id.filter(|s| !s.is_empty()) {
             path.push_str("&after_id=");
             path.push_str(&percent_encode_component(cursor));
@@ -213,7 +218,10 @@ impl MaInfraSession {
                 return Err(io::Error::other(format!(
                     "MA session baseline event fetch failed (HTTP {}): {}",
                     resp.status.as_u16(),
-                    snippet.chars().take(512).collect::<String>()
+                    snippet
+                        .chars()
+                        .take(HTTP_ERROR_SNIPPET_MAX_CHARS)
+                        .collect::<String>()
                 )));
             }
             let page: Value = serde_json::from_slice(&resp.body).map_err(|_| {
@@ -309,7 +317,10 @@ impl HttpSession for MaInfraSession {
                 let msg = format!(
                     "MA event submission failed (HTTP {}): {}",
                     resp.status.as_u16(),
-                    snippet.chars().take(512).collect::<String>()
+                    snippet
+                        .chars()
+                        .take(HTTP_ERROR_SNIPPET_MAX_CHARS)
+                        .collect::<String>()
                 );
                 events.push(ModelEvent::CaptureError {
                     response_id: None,
@@ -382,7 +393,10 @@ impl HttpSession for MaInfraSession {
                     let msg = format!(
                         "MA event poll failed (HTTP {}): {}",
                         resp.status.as_u16(),
-                        snippet.chars().take(512).collect::<String>()
+                        snippet
+                            .chars()
+                            .take(HTTP_ERROR_SNIPPET_MAX_CHARS)
+                            .collect::<String>()
                     );
                     events.push(ModelEvent::CaptureError {
                         response_id: None,

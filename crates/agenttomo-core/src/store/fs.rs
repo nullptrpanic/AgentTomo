@@ -4,13 +4,14 @@
 //! - `run-meta.json` (`0o600`, atomic write)
 //! - `collection-status.json` (`0o600`, atomic write)
 //! - `events.jsonl` (`0o600`, append + flush)
-//! - `agent-payloads.bin` (`0o600`, bounded 32 MiB/payload, 512 MiB/run)
+//! - `agent-payloads.bin` (`0o600`, bounded 128 MiB/payload, 1 GiB/run)
 use super::{
     EVENTS_FILE, EventStore, RUN_META_FILE, RunFinishStatus, RunMeta, RunRecorder,
     payload_field_for_kind,
 };
 use crate::{
     fact::EventRecord,
+    limits::PREVIEW_MAX_CHARS,
     storage::{PayloadStore, create_private_dir, create_private_file, write_collection_status},
     trajectory::PayloadRef,
 };
@@ -23,8 +24,6 @@ use tokio::{
     fs::{File, OpenOptions},
     io::AsyncWriteExt,
 };
-
-const PREVIEW_MAX_CHARS: usize = 4096;
 
 #[derive(Clone, Debug)]
 enum DirMode {

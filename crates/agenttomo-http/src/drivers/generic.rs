@@ -3,7 +3,8 @@
 //! interpolation, RFC 3986 path percent-encoding, and read-only selectors).
 use crate::{
     config::{
-        GenericHttpParams, GenericMode, GenericResponseMapping, PROVIDER_GENERIC_HTTP, TargetConfig,
+        GenericHttpParams, GenericMode, GenericResponseMapping, MAX_GENERIC_SSE_PARSE_ERRORS,
+        PROVIDER_GENERIC_HTTP, TargetConfig,
     },
     drivers::validate_captured_header_value,
     redact::SecretScrubber,
@@ -15,9 +16,9 @@ use crate::{
     transport::{BufferedResponse, HttpRequest, HttpTransport, SseReadStep, SseResponse},
 };
 use agenttomo_core::{
+    limits::{HTTP_ERROR_SNIPPET_MAX_CHARS, MAX_CONTENT, MAX_CONTENT_MIB},
     protocol::{
-        MAX_CONTENT, MessageKind, ModelEvent, ModelStatus, StepKind, ToolExecution, ToolVisibility,
-        Usage,
+        MessageKind, ModelEvent, ModelStatus, StepKind, ToolExecution, ToolVisibility, Usage,
     },
     session::new_session_id,
 };
@@ -27,7 +28,6 @@ use std::{collections::BTreeMap, io};
 use tokio::time::Instant;
 
 pub const PROTOCOL_ID: &str = "generic.http";
-const MAX_SSE_PARSE_ERRORS: usize = 3;
 
 pub struct GenericHttpProvider {
     config: TargetConfig,
@@ -99,7 +99,10 @@ impl TargetProvider for GenericHttpProvider {
                 return Err(io::Error::other(format!(
                     "generic_http session.create failed (HTTP {}): {}",
                     resp.status.as_u16(),
-                    snippet.chars().take(512).collect::<String>()
+                    snippet
+                        .chars()
+                        .take(HTTP_ERROR_SNIPPET_MAX_CHARS)
+                        .collect::<String>()
                 )));
             }
 
@@ -445,7 +448,7 @@ impl GenericSseState {
                 error: msg.clone(),
                 status_code: Some(self.status_code),
             });
-            if self.parse_errors >= MAX_SSE_PARSE_ERRORS {
+            if self.parse_errors >= MAX_GENERIC_SSE_PARSE_ERRORS {
                 self.finalized = true;
                 out.push(ModelEvent::Complete {
                     response_id: None,
@@ -551,7 +554,9 @@ impl GenericSseState {
             self.delta_capped = true;
             out.push(ModelEvent::CaptureError {
                 response_id: None,
-                error: "generic_http accumulated SSE text exceeded 32 MiB limit".to_owned(),
+                error: format!(
+                    "generic_http accumulated SSE text exceeded {MAX_CONTENT_MIB} MiB limit"
+                ),
                 status_code: Some(self.status_code),
             });
             return;
@@ -660,7 +665,9 @@ fn decode_json_response(
                 let raw = String::from_utf8_lossy(&resp.body);
                 format!(
                     "HTTP {status_code}: {}",
-                    raw.chars().take(512).collect::<String>()
+                    raw.chars()
+                        .take(HTTP_ERROR_SNIPPET_MAX_CHARS)
+                        .collect::<String>()
                 )
             });
         return vec![

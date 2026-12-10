@@ -9,7 +9,7 @@
 //! - Always invokes `POST /run_sse` (never falls back to `/run`) and reuses
 //!   `agenttomo_core::protocol::agentkit::AgentKitRunSse`.
 use crate::{
-    config::{AgentKitParams, PROVIDER_AGENTKIT, TargetConfig},
+    config::{AgentKitParams, DEFAULT_AGENTKIT_SANDBOX_TTL_SECS, PROVIDER_AGENTKIT, TargetConfig},
     drivers::validate_captured_header_value,
     redact::SecretScrubber,
     selector::percent_encode_component,
@@ -17,6 +17,7 @@ use crate::{
     transport::{HttpRequest, HttpTransport},
 };
 use agenttomo_core::{
+    limits::HTTP_ERROR_SNIPPET_MAX_CHARS,
     protocol::agentkit::{self, AgentKitRunSse},
     session::new_session_id,
 };
@@ -181,7 +182,10 @@ impl TargetProvider for AgentKitProvider {
             return Err(io::Error::other(format!(
                 "agentkit session creation failed (HTTP {}): {}",
                 resp.status.as_u16(),
-                snippet.chars().take(512).collect::<String>()
+                snippet
+                    .chars()
+                    .take(HTTP_ERROR_SNIPPET_MAX_CHARS)
+                    .collect::<String>()
             )));
         }
 
@@ -292,7 +296,7 @@ impl HttpSession for AgentKitSession {
                 json!({
                     "sandbox": {
                         "tool_id": tool_id.trim(),
-                        "ttl": 3600
+                        "ttl": DEFAULT_AGENTKIT_SANDBOX_TTL_SECS
                     }
                 }),
             );

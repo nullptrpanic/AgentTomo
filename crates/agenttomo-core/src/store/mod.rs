@@ -27,9 +27,10 @@ pub const EVENTS_FILE: &str = "events.jsonl";
 pub const PAYLOAD_FILE: &str = "agent-payloads.bin";
 pub const COLLECTION_STATUS_FILE: &str = "collection-status.json";
 
-/// Default per-run memory budget (1 GiB) enforced by [`MemoryEventStore`] to
-/// prevent runaway or adversarial Agent outputs from causing OOM.
-pub const DEFAULT_MEMORY_RUN_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
+/// Default per-run memory budget enforced by [`MemoryEventStore`] to prevent
+/// runaway or adversarial Agent outputs from causing OOM (derived from
+/// [`crate::limits::DEFAULT_RUN_BUDGET_BYTES`]).
+pub const DEFAULT_MEMORY_RUN_BUDGET_BYTES: usize = crate::limits::DEFAULT_RUN_BUDGET_BYTES;
 
 /// Non-sensitive run metadata written once on open and sealed with `finished_at` on close.
 ///

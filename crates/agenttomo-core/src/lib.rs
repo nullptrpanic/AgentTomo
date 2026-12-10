@@ -6,6 +6,7 @@
 //! clean foundation.
 pub mod content_encoding;
 pub mod fact;
+pub mod limits;
 pub mod observer;
 pub mod protocol;
 #[cfg(feature = "proxy")]

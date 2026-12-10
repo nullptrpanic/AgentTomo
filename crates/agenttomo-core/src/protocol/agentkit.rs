@@ -8,6 +8,7 @@ use super::{
     MAX_CONTENT, MessageKind, ModelDecoder, ModelEvent, ModelProtocol, ModelStatus, StepKind,
     StreamEnd, StreamEvent, ToolExecution, ToolVisibility, Usage,
 };
+use crate::limits::ERROR_SNIPPET_MAX_CHARS;
 use http::StatusCode;
 use serde_json::{Value, json};
 use std::{collections::HashSet, io};
@@ -121,7 +122,7 @@ fn extract_error(value: &Value) -> Option<String> {
                 None
             }
         })?;
-    Some(raw.chars().take(1024).collect())
+    Some(raw.chars().take(ERROR_SNIPPET_MAX_CHARS).collect())
 }
 
 fn unwrap_envelope(value: &Value) -> &Value {
@@ -330,7 +331,10 @@ impl Decoder {
 
         if let Some(parts) = content["parts"].as_array() {
             for part in parts {
-                if let Some(fc) = part.get("functionCall").or_else(|| part.get("function_call")) {
+                if let Some(fc) = part
+                    .get("functionCall")
+                    .or_else(|| part.get("function_call"))
+                {
                     if !partial {
                         frame_had_tool_call = true;
                         let name = fc["name"]
@@ -580,9 +584,7 @@ impl ModelDecoder for Decoder {
             body: body.clone(),
         }];
 
-        let new_message = body
-            .get("newMessage")
-            .or_else(|| body.get("new_message"));
+        let new_message = body.get("newMessage").or_else(|| body.get("new_message"));
         if let Some(parts) = new_message.and_then(|m| m["parts"].as_array()) {
             for part in parts {
                 if let Some(fr) = part
@@ -628,13 +630,13 @@ impl ModelDecoder for Decoder {
                         v.get("detail")
                             .or_else(|| v.get("message"))
                             .and_then(Value::as_str)
-                            .map(|s| s.chars().take(1024).collect())
+                            .map(|s| s.chars().take(ERROR_SNIPPET_MAX_CHARS).collect())
                     })
                 })
                 .unwrap_or_else(|| {
                     String::from_utf8_lossy(bytes)
                         .chars()
-                        .take(1024)
+                        .take(ERROR_SNIPPET_MAX_CHARS)
                         .collect()
                 });
             let error = format!("HTTP {status} {detail}").trim_end().to_owned();
@@ -705,7 +707,7 @@ impl ModelDecoder for Decoder {
             return self.finish(StreamEnd::Complete);
         }
         if event.event == Some("error") && serde_json::from_str::<Value>(data).is_err() {
-            let msg: String = data.chars().take(1024).collect();
+            let msg: String = data.chars().take(ERROR_SNIPPET_MAX_CHARS).collect();
             return Ok(self.fail_immediately(msg, None));
         }
         let value = match serde_json::from_str::<Value>(data) {

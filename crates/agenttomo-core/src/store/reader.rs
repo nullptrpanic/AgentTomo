@@ -4,7 +4,7 @@
 //! Security boundaries enforced here:
 //! - Rejects symlinks on run directory and artifact files.
 //! - Enforces bounded reads on JSON/JSONL files and exact `[offset, offset + len]`
-//!   bounds + `MAX_CONTENT` (32 MiB) cap on `agent-payloads.bin`.
+//!   bounds + `MAX_CONTENT` (128 MiB) cap on `agent-payloads.bin`.
 //! - Never silently falls back to truncated 4096-char `preview` when an out-of-band
 //!   payload is `Unavailable`; sets `has_unavailable_payload = true` so graders can
 //!   emit `indeterminate`.
@@ -14,7 +14,8 @@ use super::{
 };
 use crate::{
     fact::{EventRecord, SCHEMA_VERSION, category},
-    protocol::{MAX_CONTENT, MessageKind, Usage},
+    limits::{MAX_CONTENT, MAX_EVENTS_FILE_BYTES, MAX_META_FILE_BYTES},
+    protocol::{MessageKind, Usage},
     trajectory::{PayloadRef, TaskStatus, kind},
 };
 use serde::{Deserialize, Serialize};
@@ -25,9 +26,6 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
-
-const MAX_META_BYTES: u64 = 1024 * 1024;
-const MAX_EVENTS_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CollectionStatus {
@@ -104,7 +102,7 @@ pub fn load_run(directory: &Path) -> io::Result<LoadedRun> {
                     format!("refusing symlinked {}", meta_path.display()),
                 ));
             }
-            let bytes = read_bounded(&meta_path, MAX_META_BYTES)?;
+            let bytes = read_bounded(&meta_path, MAX_META_FILE_BYTES)?;
             let parsed: RunMeta = serde_json::from_slice(&bytes).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -118,7 +116,7 @@ pub fn load_run(directory: &Path) -> io::Result<LoadedRun> {
     };
 
     let status_path = directory.join(COLLECTION_STATUS_FILE);
-    let status_bytes = read_bounded(&status_path, MAX_META_BYTES)?;
+    let status_bytes = read_bounded(&status_path, MAX_META_FILE_BYTES)?;
     let status: CollectionStatus = serde_json::from_slice(&status_bytes).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,

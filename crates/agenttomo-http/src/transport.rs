@@ -5,15 +5,16 @@
 //! - Never reads host `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` env vars.
 //! - Refuses all HTTP 3xx redirects explicitly (never forwards auth headers).
 //! - Rejects framing/hop-by-hop headers in both request headers and auth headers.
-//! - Caps buffered bodies at `MAX_CONTENT` (32 MiB) and cumulative SSE streams
-//!   at `MAX_SSE_STREAM_BYTES` (64 MiB raw wire & 64 MiB decompressed).
+//! - Caps buffered bodies at `MAX_CONTENT` and cumulative SSE streams at
+//!   `MAX_SSE_STREAM_BYTES` (raw wire & decompressed).
 //! - Decompresses buffered responses once via `ContentEncoding` and streams
 //!   compressed 2xx SSE incrementally via `SseDecoder` -> `SseParser`.
 //! - Routes every 4xx/5xx response on streaming calls to `HttpError` (never `SseParser`).
 use crate::config::FORBIDDEN_FRAMING_HEADERS;
+pub use agenttomo_core::protocol::MAX_SSE_STREAM_BYTES;
 use agenttomo_core::{
     content_encoding::{self, ContentEncoding, SseDecoder},
-    protocol::{MAX_CONTENT, StreamEvent},
+    protocol::{MAX_CONTENT, MAX_CONTENT_MIB, StreamEvent},
     proxy::{
         BoxIo,
         outbound::{Proxy, connect_host},
@@ -37,10 +38,6 @@ use tokio_rustls::TlsConnector;
 use tokio_util::task::AbortOnDropHandle;
 
 const DEFAULT_USER_AGENT: &str = "agenttomo-http/0.1";
-
-/// Cumulative per-turn raw & decompressed SSE byte budget (64 MiB) blocking
-/// cross-chunk decompression bombs and unbounded stream OOMs.
-pub const MAX_SSE_STREAM_BYTES: usize = 64 * 1024 * 1024;
 
 /// Outbound HTTP request without embedded credentials (auth headers are injected
 /// exclusively inside [`HttpTransport`] at send time).
@@ -169,17 +166,13 @@ impl SseStream {
                 Ok(frame) => frame,
                 Err(_) => {
                     self.done = true;
-                    return SseReadStep::Interrupted(
-                        "timed out waiting for SSE chunk".to_owned(),
-                    );
+                    return SseReadStep::Interrupted("timed out waiting for SSE chunk".to_owned());
                 }
             };
             let Some(frame_result) = next else {
                 self.done = true;
                 if self.decoder.is_some() && !self.stream_ended {
-                    return SseReadStep::Interrupted(
-                        "incomplete compressed SSE stream".to_owned(),
-                    );
+                    return SseReadStep::Interrupted("incomplete compressed SSE stream".to_owned());
                 }
                 self.parser.finish();
                 drain_owned_events(&mut self.parser, out);
@@ -194,9 +187,7 @@ impl SseStream {
                 Ok(frame) => frame,
                 Err(error) => {
                     self.done = true;
-                    return SseReadStep::Interrupted(format!(
-                        "SSE transport read failed: {error}"
-                    ));
+                    return SseReadStep::Interrupted(format!("SSE transport read failed: {error}"));
                 }
             };
             let Some(data) = frame.data_ref() else {
@@ -233,7 +224,8 @@ impl SseStream {
                     parser.feed(plain);
                     drain_owned_events(parser, out);
                     if parser.overflows() != before {
-                        stream_err = Some("SSE frame exceeded 32 MiB limit".to_owned());
+                        stream_err =
+                            Some(format!("SSE frame exceeded {MAX_CONTENT_MIB} MiB limit"));
                     }
                 };
 
@@ -476,7 +468,9 @@ impl HttpTransport {
 
         let io = timeout(connect_dur, self.dial_target(&target))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out connecting to target"))??;
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "timed out connecting to target")
+            })??;
 
         let req_dur = effective_timeout(self.request_timeout, deadline)?;
         let (mut sender, conn) = timeout(
@@ -519,9 +513,8 @@ impl HttpTransport {
         if !target.is_https {
             return Ok(stream);
         }
-        let server_name = ServerName::try_from(target.host.clone()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name")
-        })?;
+        let server_name = ServerName::try_from(target.host.clone())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name"))?;
         let tls = TlsConnector::from(self.tls_config.clone())
             .connect(server_name, stream)
             .await
@@ -620,9 +613,9 @@ impl HttpTransport {
                 .map_err(|error| io::Error::other(format!("HTTP body read failed: {error}")))?;
             if let Some(chunk) = frame.data_ref() {
                 if chunk.len() > MAX_CONTENT.saturating_sub(raw.len()) {
-                    return Err(io::Error::other(
-                        "HTTP response body exceeded 32 MiB limit",
-                    ));
+                    return Err(io::Error::other(format!(
+                        "HTTP response body exceeded {MAX_CONTENT_MIB} MiB limit"
+                    )));
                 }
                 raw.extend_from_slice(chunk);
             }
@@ -636,9 +629,9 @@ impl HttpTransport {
         let mut decoded = Vec::new();
         encoding.read(&raw, MAX_CONTENT + 1, &mut decoded)?;
         if decoded.len() > MAX_CONTENT {
-            return Err(io::Error::other(
-                "decoded HTTP response body exceeded 32 MiB limit",
-            ));
+            return Err(io::Error::other(format!(
+                "decoded HTTP response body exceeded {MAX_CONTENT_MIB} MiB limit"
+            )));
         }
         Ok(decoded)
     }
@@ -699,9 +692,9 @@ impl ParsedTarget {
                 )
             })?;
         let is_https = *scheme == Scheme::HTTPS;
-        let authority = uri
-            .authority()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "request URI missing host"))?;
+        let authority = uri.authority().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "request URI missing host")
+        })?;
         if authority.as_str().contains('@') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -811,7 +804,10 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("302 redirect not followed"), "{err}");
+        assert!(
+            err.to_string().contains("302 redirect not followed"),
+            "{err}"
+        );
 
         // Auth headers must never override transport framing headers.
         let bad_auth = HttpTransport::new(None, Duration::from_secs(5), Duration::from_secs(5))
@@ -850,7 +846,11 @@ mod tests {
         assert_eq!(resp.status, StatusCode::OK);
         assert_eq!(resp.body, br#"{"ok":"gzip"}"#);
         let captured_req = req_task.await.unwrap();
-        assert!(captured_req.to_ascii_lowercase().contains("authorization: bearer secret-tok"));
+        assert!(
+            captured_req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer secret-tok")
+        );
 
         // Zstd buffered response
         let zstd_bytes = zstd::stream::encode_all(&br#"{"ok":"zstd"}"#[..], 1).unwrap();
@@ -935,7 +935,9 @@ mod tests {
         // Cumulative decoded SSE byte budget blocks cross-chunk gzip expansion bombs.
         let mut gz_big = GzEncoder::new(Vec::new(), Compression::best());
         for _ in 0..20 {
-            gz_big.write_all(b"data: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\n").unwrap();
+            gz_big
+                .write_all(b"data: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\n")
+                .unwrap();
         }
         let big_bytes = gz_big.finish().unwrap();
         let mut raw_big = format!(
@@ -1018,13 +1020,10 @@ mod tests {
             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
         });
 
-        let transport = HttpTransport::new(
-            Some(proxy),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-        )
-        .unwrap()
-        .with_tls_config(Arc::new(client_cfg));
+        let transport =
+            HttpTransport::new(Some(proxy), Duration::from_secs(5), Duration::from_secs(5))
+                .unwrap()
+                .with_tls_config(Arc::new(client_cfg));
 
         let resp = transport
             .send_buffered(

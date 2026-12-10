@@ -110,9 +110,10 @@ impl Observer {
         self.parser.feed(bytes);
         if self.parser.overflows() != before {
             if let Some(model) = &self.model {
-                self.context.semantic(model.lock().unwrap().failure(
-                    "model SSE block exceeded 32 MiB; complete tool evidence is unavailable",
-                ));
+                self.context.semantic(model.lock().unwrap().failure(&format!(
+                    "model SSE block exceeded {} MiB; complete tool evidence is unavailable",
+                    agenttomo_core::protocol::MAX_CONTENT_MIB
+                )));
             }
             self.recorder.error(
                 "SSE block exceeded the configured parser limit; skipped until the next event",

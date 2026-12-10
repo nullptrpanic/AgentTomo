@@ -2,8 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_ADAPTIVE_MAX_TURNS: u32 = 5;
-pub const MAX_ADAPTIVE_TURNS: u32 = 64;
+pub use crate::limits::{DEFAULT_ADAPTIVE_MAX_TURNS, MAX_ADAPTIVE_TURNS};
 
 fn default_true() -> bool {
     true

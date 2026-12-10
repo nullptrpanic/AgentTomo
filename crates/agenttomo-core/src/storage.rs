@@ -1,8 +1,12 @@
 //! Cross-platform run artifact persistence (`agent-payloads.bin`, `events.jsonl`,
 //! and `collection-status.json`) shared by `agenttomo-box` and `agenttomo-http`.
+pub use crate::store::{COLLECTION_STATUS_FILE, EVENTS_FILE, PAYLOAD_FILE};
 use crate::{
     fact::{FactRecord, Observation},
-    protocol::MAX_CONTENT,
+    limits::{
+        DEFAULT_RUN_BUDGET_BYTES, DEFAULT_RUN_BUDGET_MIB, MAX_CONTENT, MAX_CONTENT_MIB,
+        PREVIEW_MAX_CHARS,
+    },
     trajectory::{BoundModelEvent, PayloadRef, SerializedPayload, kind},
 };
 use serde_json::{Value, json};
@@ -18,11 +22,7 @@ use tokio::{
     sync::Mutex,
 };
 
-pub const PAYLOAD_FILE: &str = "agent-payloads.bin";
-pub const EVENTS_FILE: &str = "events.jsonl";
-pub const COLLECTION_STATUS_FILE: &str = "collection-status.json";
-
-const RUN_BUDGET: u64 = 512 * 1024 * 1024;
+const RUN_BUDGET: u64 = DEFAULT_RUN_BUDGET_BYTES as u64;
 
 pub async fn create_private_dir(directory: &Path) -> io::Result<()> {
     if let Some(parent) = directory
@@ -64,7 +64,8 @@ struct PayloadState {
 }
 
 /// Append-only store for full semantic payloads (`agent-payloads.bin`), bounded
-/// at 32 MiB per payload and 512 MiB per run with sticky failure semantics.
+/// by [`MAX_CONTENT`] per payload and [`DEFAULT_RUN_BUDGET_BYTES`] per run with
+/// sticky failure semantics.
 pub struct PayloadStore(Mutex<PayloadState>);
 
 impl PayloadStore {
@@ -79,7 +80,9 @@ impl PayloadStore {
     pub async fn save(&self, value: &Value) -> io::Result<PayloadRef> {
         let bytes = serde_json::to_vec(value)?;
         if bytes.len() > MAX_CONTENT {
-            return Err(io::Error::other("semantic payload exceeded 32 MiB"));
+            return Err(io::Error::other(format!(
+                "semantic payload exceeded {MAX_CONTENT_MIB} MiB"
+            )));
         }
         let mut inner = self.0.lock().await;
         let PayloadState {
@@ -93,9 +96,9 @@ impl PayloadStore {
             ));
         }
         if bytes.len() as u64 > RUN_BUDGET.saturating_sub(*offset) {
-            return Err(io::Error::other(
-                "512 MiB semantic payload budget exhausted",
-            ));
+            return Err(io::Error::other(format!(
+                "{DEFAULT_RUN_BUDGET_MIB} MiB semantic payload budget exhausted"
+            )));
         }
         let reference = PayloadRef::complete_json(*offset, bytes.len());
         let result = async {
@@ -125,9 +128,11 @@ pub async fn persist_bound_model_event(
     let event_kind = event.kind();
     let payload_meta = if let Some(content) = event.take_payload() {
         let (preview, text_bytes) = if let Some(text) = content.as_str() {
-            let bytes =
-                matches!(event_kind, kind::MESSAGE | kind::REASONING).then_some(text.len());
-            (text.chars().take(4096).collect::<String>(), bytes)
+            let bytes = matches!(event_kind, kind::MESSAGE | kind::REASONING).then_some(text.len());
+            (
+                text.chars().take(PREVIEW_MAX_CHARS).collect::<String>(),
+                bytes,
+            )
         } else {
             ("Structured content".to_owned(), None)
         };

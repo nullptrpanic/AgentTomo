@@ -7,6 +7,7 @@ use super::{
     MessageKind, ModelDecoder, ModelEvent, ModelProtocol, ModelStatus, StreamEvent, ToolExecution,
     ToolVisibility, Usage,
 };
+use crate::limits::{ERROR_SNIPPET_MAX_CHARS, PREVIEW_MAX_CHARS};
 
 pub const PROTOCOL_ID: &str = "openai.responses";
 
@@ -67,7 +68,7 @@ impl ModelDecoder for Response {
                 .or(value["message"].as_str())
                 .or(value.as_str());
             let message = detail
-                .map(|text| text.chars().take(4096).collect::<String>())
+                .map(|text| text.chars().take(PREVIEW_MAX_CHARS).collect::<String>())
                 .unwrap_or_default();
             events.push(ModelEvent::CaptureError {
                 response_id: None,
@@ -323,7 +324,7 @@ fn model_error(value: &Value) -> String {
         .or(value.as_str())
         .unwrap_or("Model reported an error")
         .chars()
-        .take(1024)
+        .take(ERROR_SNIPPET_MAX_CHARS)
         .collect()
 }
 
@@ -470,11 +471,23 @@ mod tests {
     #[test]
     fn messages_normalize_semantics_without_losing_original_phase() {
         for (phase_json, expected_kind, expected_phase) in [
-            (json!("commentary"), MessageKind::Intermediate, Some("commentary")),
-            (json!("final_answer"), MessageKind::Final, Some("final_answer")),
+            (
+                json!("commentary"),
+                MessageKind::Intermediate,
+                Some("commentary"),
+            ),
+            (
+                json!("final_answer"),
+                MessageKind::Final,
+                Some("final_answer"),
+            ),
             (Value::Null, MessageKind::Unknown, None),
             (json!(""), MessageKind::Unknown, Some("")),
-            (json!("future_phase"), MessageKind::Unknown, Some("future_phase")),
+            (
+                json!("future_phase"),
+                MessageKind::Unknown,
+                Some("future_phase"),
+            ),
         ] {
             let payload = json!({"type":"response.output_item.done","item":{
                 "id":"message-1","type":"message","role":"assistant","phase":phase_json,
@@ -595,12 +608,19 @@ mod tests {
             1
         );
         let events = response.event(json!({"type":"response.completed","response":{"id":"resp1","output":[tool,{"type":"message","id":"msg1","content":[{"type":"output_text","text":"done"}]}]}}));
-        assert!(!events.iter().any(|event| matches!(event, ModelEvent::ToolCall { .. })));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ModelEvent::ToolCall { .. }))
+        );
         assert!(events.iter().any(|event| matches!(
             event,
             ModelEvent::Message { text, .. } if text == "done"
         )));
-        assert!(matches!(events.last().unwrap(), ModelEvent::Complete { .. }));
+        assert!(matches!(
+            events.last().unwrap(),
+            ModelEvent::Complete { .. }
+        ));
     }
 
     #[test]
@@ -619,7 +639,9 @@ mod tests {
         let calls: Vec<_> = events
             .iter()
             .filter_map(|e| match e {
-                ModelEvent::ToolCall { external_call_id, .. } => external_call_id.as_deref(),
+                ModelEvent::ToolCall {
+                    external_call_id, ..
+                } => external_call_id.as_deref(),
                 _ => None,
             })
             .collect();

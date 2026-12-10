@@ -35,6 +35,24 @@ pub const PROVIDER_AGENTKIT: &str = "agentkit";
 pub const PROVIDER_GENERIC_HTTP: &str = "generic_http";
 pub const PROVIDER_MA_INFRA: &str = "ma_infra";
 
+/// Centralized HTTP timeout, polling, and driver operational defaults.
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 15;
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 180;
+pub const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
+pub const DEFAULT_MAX_POLL_INTERVAL_MS: u64 = 3000;
+pub const DEFAULT_AGENTKIT_SANDBOX_TTL_SECS: u64 = 3600;
+pub const DEFAULT_MA_EVENTS_PAGE_LIMIT: usize = 100;
+pub const MAX_GENERIC_SSE_PARSE_ERRORS: usize = 3;
+
+pub const DEFAULT_CHAT_PATH: &str = "/v1/chat/completions";
+pub const DEFAULT_RESPONSES_PATH: &str = "/v1/responses";
+pub const DEFAULT_AGENTKIT_APP_NAME: &str = "harness_agent";
+pub const DEFAULT_AGENTKIT_USER_ID: &str = "agenttomo";
+pub const DEFAULT_MA_BETA_HEADER: &str = "managed-agents-2026-04-01";
+pub const DEFAULT_MA_SESSION_TITLE: &str = "AgentTomo HTTP Session";
+pub const DEFAULT_SSE_DONE_SENTINEL: &str = "[DONE]";
+
 /// Fact storage backend configuration in [`EvalConfig`].
 ///
 /// Defaults to bounded in-memory storage (`{"type": "memory"}`); set
@@ -953,37 +971,37 @@ fn default_true() -> bool {
     true
 }
 fn default_connect_timeout_secs() -> u64 {
-    15
+    DEFAULT_CONNECT_TIMEOUT_SECS
 }
 fn default_request_timeout_secs() -> u64 {
-    60
+    DEFAULT_REQUEST_TIMEOUT_SECS
 }
 fn default_turn_timeout_secs() -> u64 {
-    180
+    DEFAULT_TURN_TIMEOUT_SECS
 }
 fn default_chat_path() -> String {
-    "/v1/chat/completions".to_owned()
+    DEFAULT_CHAT_PATH.to_owned()
 }
 fn default_responses_path() -> String {
-    "/v1/responses".to_owned()
+    DEFAULT_RESPONSES_PATH.to_owned()
 }
 fn default_agentkit_app_name() -> String {
-    "harness_agent".to_owned()
+    DEFAULT_AGENTKIT_APP_NAME.to_owned()
 }
 fn default_agentkit_user_id() -> String {
-    "agenttomo".to_owned()
+    DEFAULT_AGENTKIT_USER_ID.to_owned()
 }
 fn default_ma_beta() -> String {
-    "managed-agents-2026-04-01".to_owned()
+    DEFAULT_MA_BETA_HEADER.to_owned()
 }
 fn default_ma_title() -> String {
-    "AgentTomo HTTP Session".to_owned()
+    DEFAULT_MA_SESSION_TITLE.to_owned()
 }
 fn default_poll_interval_ms() -> u64 {
-    1000
+    DEFAULT_POLL_INTERVAL_MS
 }
 fn default_max_poll_interval_ms() -> u64 {
-    3000
+    DEFAULT_MAX_POLL_INTERVAL_MS
 }
 fn default_agent_step_kind() -> StepKind {
     StepKind::Agent
@@ -992,7 +1010,7 @@ fn default_post() -> String {
     "POST".to_owned()
 }
 fn default_done_sentinel() -> String {
-    "[DONE]".to_owned()
+    DEFAULT_SSE_DONE_SENTINEL.to_owned()
 }
 
 #[cfg(test)]

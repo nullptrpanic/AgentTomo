@@ -22,8 +22,7 @@ use super::{
     },
 };
 
-/// Strict maximum JSON size per `pack.json` or `<sample_id>.json` file (1 MiB).
-pub const MAX_SAMPLE_FILE_BYTES: u64 = 1024 * 1024;
+pub use crate::limits::MAX_SAMPLE_FILE_BYTES;
 
 /// Validated sample loaded from disk with resolved effective graders.
 #[derive(Clone, Debug, PartialEq, Eq)]

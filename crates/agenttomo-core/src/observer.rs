@@ -1,7 +1,10 @@
 //! Cross-platform semantic model observer shared by `agenttomo-box` and `agenttomo-http`.
 use crate::{
     content_encoding::ContentEncoding,
-    protocol::{MAX_CONTENT, ModelDecoder, ModelEvent, ModelProtocol, StreamEnd, StreamEvent},
+    protocol::{
+        MAX_CONTENT, MAX_CONTENT_MIB, ModelDecoder, ModelEvent, ModelProtocol, StreamEnd,
+        StreamEvent,
+    },
     session::new_step_id,
     trajectory::{BoundModelEvent, Scope, StepKind, ToolExecution},
 };
@@ -226,9 +229,9 @@ impl Observer {
         status: Option<StatusCode>,
     ) -> Vec<BoundModelEvent> {
         let result = if oversized {
-            Err(io::Error::other(
-                "model body exceeded 32 MiB semantic limit",
-            ))
+            Err(io::Error::other(format!(
+                "model body exceeded {MAX_CONTENT_MIB} MiB semantic limit"
+            )))
         } else if !complete {
             Err(io::Error::other("model body was interrupted"))
         } else {
@@ -369,7 +372,8 @@ impl Observer {
                     let local_tool = matches!(
                         event,
                         ModelEvent::ToolStarted { .. } | ModelEvent::ToolCall { .. }
-                    ) && event.tool_execution() != Some(ToolExecution::ProviderOrNative);
+                    ) && event.tool_execution()
+                        != Some(ToolExecution::ProviderOrNative);
                     let (id, original_scope) =
                         self.tracker.call(active_scope, &external, local_tool);
                     if is_result {
@@ -402,9 +406,9 @@ pub fn decode_body_bytes(bytes: Vec<u8>, encoding: &str) -> io::Result<Vec<u8>> 
     let mut output = Vec::new();
     encoding.read(&bytes, MAX_CONTENT + 1, &mut output)?;
     if output.len() > MAX_CONTENT {
-        return Err(io::Error::other(
-            "decoded model body exceeded 32 MiB semantic limit",
-        ));
+        return Err(io::Error::other(format!(
+            "decoded model body exceeded {MAX_CONTENT_MIB} MiB semantic limit"
+        )));
     }
     Ok(output)
 }
