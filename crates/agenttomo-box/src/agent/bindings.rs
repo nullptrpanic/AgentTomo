@@ -1,11 +1,34 @@
 //! Bind a process once. The active-call fallback is explicitly inferred.
-pub use agenttomo_core::trajectory::{Association, Binding, Scope};
+pub use agenttomo_core::trajectory::Scope;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::HashMap,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{Arc, Mutex},
 };
+
+/// Provenance of process-to-agent attribution in `agenttomo-box`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Association {
+    ExplicitEnvironment,
+    InferredProcessBirth,
+    InferredActiveCall,
+    InheritedExplicit,
+    InheritedInferred,
+    AgentRuntime,
+    ConversationRuntime,
+}
+
+/// Frozen or turn-scoped attribution attached to box process/file/network facts.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Binding {
+    #[serde(flatten)]
+    pub scope: Scope,
+    pub tool_call_id: Option<String>,
+    pub association: Association,
+}
 
 #[derive(Default)]
 struct State {

@@ -133,7 +133,7 @@ fn parallel_function_calls_and_replayed_results_keep_their_identity() {
     assert_eq!(calls[0].payload(), Some(json!(r#"{"city":"北京"}"#)));
     assert_eq!(calls[1].payload(), Some(json!("{}")));
     for (start, call) in started.iter().zip(&calls) {
-        assert_eq!(start.tool_call_id, call.tool_call_id);
+        assert_eq!(start.context.tool_call_id, call.context.tool_call_id);
         assert_eq!(call.event.response_id(), Some("reply"));
     }
     let complete = end.last().unwrap();
@@ -165,12 +165,18 @@ fn parallel_function_calls_and_replayed_results_keep_their_identity() {
     assert_eq!(request.len(), 3);
     assert!(matches!(request[0].event, ModelEvent::Request { .. }));
     assert!(matches!(request[1].event, ModelEvent::ToolResult { .. }));
-    assert_eq!(request[1].tool_call_id, calls[1].tool_call_id);
+    assert_eq!(
+        request[1].context.tool_call_id,
+        calls[1].context.tool_call_id
+    );
     assert_eq!(
         request[1].payload(),
         Some(json!([{"type":"text","text":"12:00"}]))
     );
-    assert_eq!(request[2].tool_call_id, calls[0].tool_call_id);
+    assert_eq!(
+        request[2].context.tool_call_id,
+        calls[0].context.tool_call_id
+    );
     assert_eq!(request[2].payload(), Some(json!("sunny")));
     let mut replay = chat_observer(&hub, "turn2");
     replay.feed_body(messages.as_bytes());
@@ -188,7 +194,10 @@ fn incomplete_functions_keep_the_observation_without_claiming_a_complete_call() 
             .to_string(),
         ));
         let end = wire.event(&StreamEvent::data("[DONE]"));
-        assert!(end.iter().all(|e| !matches!(e.event, ModelEvent::ToolCall { .. })));
+        assert!(
+            end.iter()
+                .all(|e| !matches!(e.event, ModelEvent::ToolCall { .. }))
+        );
         let complete = end.last().unwrap();
         assert!(matches!(
             complete.event,
@@ -198,8 +207,7 @@ fn incomplete_functions_keep_the_observation_without_claiming_a_complete_call() 
             }
         ));
         assert_eq!(
-            complete.payload().unwrap()["choices"][0]["message"]["tool_calls"][0]["function"]
-                ["arguments"],
+            complete.payload().unwrap()["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
             "{"
         );
     }
@@ -309,8 +317,8 @@ fn selected_decoder_owns_payload_syntax_and_completion_sentinels() {
     let request = observer.finish_body("identity", true, None);
     assert!(matches!(request[0].event, ModelEvent::Request { .. }));
     assert_eq!(request[0].payload(), Some("plain request, not JSON".into()));
-    assert_eq!(request[0].scope.as_ref().unwrap().task_id, "t");
-    assert_eq!(request[0].protocol.as_deref(), Some("test.plain"));
+    assert_eq!(request[0].context.scope.as_ref().unwrap().task_id, "t");
+    assert_eq!(request[0].context.protocol.as_deref(), Some("test.plain"));
     let event = observer.event(&StreamEvent::data("[DONE]"));
     assert_eq!(event[0].payload(), Some("[DONE]".into()));
     assert_eq!(
@@ -322,17 +330,23 @@ fn selected_decoder_owns_payload_syntax_and_completion_sentinels() {
 
     let mut unscoped = Observer::new(None, Hub::default(), protocol.as_ref());
     let events = unscoped.event(&StreamEvent::data("hello"));
-    assert!(events[0].scope.is_none());
-    assert_eq!(events[0].protocol.as_deref(), Some("test.plain"));
+    assert!(events[0].context.scope.is_none());
+    assert_eq!(events[0].context.protocol.as_deref(), Some("test.plain"));
 }
 
 #[test]
 fn streams_get_independent_decoder_state() {
     let mut first = observer(&PlainProtocol);
     let mut second = observer(&PlainProtocol);
-    assert!(matches!(&first.event(&StreamEvent::data("first"))[0].event, ModelEvent::Message { item_id, .. } if item_id == "seq-1"));
-    assert!(matches!(&first.event(&StreamEvent::data("second"))[0].event, ModelEvent::Message { item_id, .. } if item_id == "seq-2"));
-    assert!(matches!(&second.event(&StreamEvent::data("first"))[0].event, ModelEvent::Message { item_id, .. } if item_id == "seq-1"));
+    assert!(
+        matches!(&first.event(&StreamEvent::data("first"))[0].event, ModelEvent::Message { item_id, .. } if item_id == "seq-1")
+    );
+    assert!(
+        matches!(&first.event(&StreamEvent::data("second"))[0].event, ModelEvent::Message { item_id, .. } if item_id == "seq-2")
+    );
+    assert!(
+        matches!(&second.event(&StreamEvent::data("first"))[0].event, ModelEvent::Message { item_id, .. } if item_id == "seq-1")
+    );
 
     let protocol = detect_default(&Method::POST, "/v1/responses").unwrap();
     let mut first = observer(protocol.as_ref());
@@ -378,7 +392,7 @@ fn chat_completions_streams_visible_text_and_completes_once() {
     ));
     let first = wire.event(&StreamEvent::data(r#"{"id":"chat1","model":"fixture","choices":[{"index":0,"delta":{"content":"hello","reasoning_content":"internal"}}]}"#));
     assert!(matches!(first[0].event, ModelEvent::Started { .. }));
-    assert_eq!(first[0].step_kind, StepKind::Llm);
+    assert_eq!(first[0].context.step_kind, Some(StepKind::Llm));
     let ModelEvent::MessageDelta {
         item_id: delta_item,
         delta,
@@ -390,7 +404,9 @@ fn chat_completions_streams_visible_text_and_completes_once() {
     assert_eq!(delta, "hello");
     assert!(!delta.contains("internal"));
     wire.event(&StreamEvent::data(r#"{"id":"chat1","choices":[{"index":0,"delta":{"content":" world"},"finish_reason":"stop"}]}"#));
-    wire.event(&StreamEvent::data(r#"{"id":"chat1","choices":[],"usage":{"total_tokens":7}}"#));
+    wire.event(&StreamEvent::data(
+        r#"{"id":"chat1","choices":[],"usage":{"total_tokens":7}}"#,
+    ));
     let end = wire.event(&StreamEvent::data("[DONE]"));
     assert!(matches!(
         &end[0].event,

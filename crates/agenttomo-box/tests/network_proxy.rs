@@ -316,12 +316,12 @@ fn queued_udp_and_zero_datagrams_are_drained_after_every_tracee_exits() {
         .unwrap();
     assert_eq!(summary["data"]["start_source"], "proxy_first_datagram");
     assert!(
-        summary["data"]["started_unix_ns"].as_u64().unwrap()
-            <= first_send["observed_unix_ns"].as_u64().unwrap()
+        summary["data"]["started_unix_ns"].as_u64().unwrap() / 1_000_000
+            <= first_send["timestamp"].as_u64().unwrap()
     );
     assert!(
-        summary["data"]["completed_unix_ns"].as_u64().unwrap()
-            <= summary["observed_unix_ns"].as_u64().unwrap()
+        summary["data"]["completed_unix_ns"].as_u64().unwrap() / 1_000_000
+            <= summary["timestamp"].as_u64().unwrap()
     );
     assert!(summary["data"]["duration_ns"].as_u64().unwrap() > 0);
 }
@@ -467,7 +467,7 @@ fn network_records_come_only_from_the_proxy_and_include_original_endpoints() {
     assert_eq!(flow["data"]["start_source"], "proxy_accept");
     let start = flow["data"]["started_unix_ns"].as_u64().unwrap();
     let end = flow["data"]["completed_unix_ns"].as_u64().unwrap();
-    assert!(start <= upstream["observed_unix_ns"].as_u64().unwrap());
-    assert!(end >= start && end <= flow["observed_unix_ns"].as_u64().unwrap());
+    assert!(start / 1_000_000 <= upstream["timestamp"].as_u64().unwrap());
+    assert!(end >= start && end / 1_000_000 <= flow["timestamp"].as_u64().unwrap());
     assert!(flow["data"]["duration_ns"].as_u64().unwrap() > 0);
 }

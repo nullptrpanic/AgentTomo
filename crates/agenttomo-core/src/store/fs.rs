@@ -5,12 +5,9 @@
 //! - `collection-status.json` (`0o600`, atomic write)
 //! - `events.jsonl` (`0o600`, append + flush)
 //! - `agent-payloads.bin` (`0o600`, bounded 128 MiB/payload, 1 GiB/run)
-use super::{
-    EVENTS_FILE, EventStore, RUN_META_FILE, RunFinishStatus, RunMeta, RunRecorder,
-    payload_field_for_kind,
-};
+use super::{EVENTS_FILE, EventStore, RUN_META_FILE, RunFinishStatus, RunMeta, RunRecorder};
 use crate::{
-    fact::EventRecord,
+    fact::{EventData, EventRecord},
     limits::PREVIEW_MAX_CHARS,
     storage::{PayloadStore, create_private_dir, create_private_file, write_collection_status},
     trajectory::PayloadRef,
@@ -107,9 +104,12 @@ impl RunRecorder for FsRunRecorder {
     }
 
     async fn record(&mut self, mut event: EventRecord) -> io::Result<()> {
-        if let Some(field_name) = payload_field_for_kind(&event.kind)
-            && let Some(obj) = event.data.as_object_mut()
-            && let Some(raw_payload) = obj.remove(field_name)
+        if let EventData::Model {
+            context,
+            event: model_event,
+        } = &mut event.data
+            && context.payload.is_none()
+            && let Some(raw_payload) = model_event.take_payload()
         {
             let preview = if let Some(text) = raw_payload.as_str() {
                 text.chars().take(PREVIEW_MAX_CHARS).collect::<String>()
@@ -120,11 +120,8 @@ impl RunRecorder for FsRunRecorder {
                 Ok(reference) => reference,
                 Err(error) => PayloadRef::unavailable(error.to_string()),
             };
-            obj.insert("preview".into(), preview.into());
-            obj.insert(
-                "payload".into(),
-                serde_json::to_value(reference).expect("PayloadRef serialization cannot fail"),
-            );
+            context.preview = Some(preview);
+            context.payload = Some(reference);
         }
 
         let mut bytes = serde_json::to_vec(&event)?;

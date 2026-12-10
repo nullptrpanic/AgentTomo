@@ -5,6 +5,7 @@ pub mod file_preview;
 pub(crate) mod http;
 pub(crate) mod streams;
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,7 +15,23 @@ use serde_json::{Value, json};
 use tokio::fs::{DirBuilder, File, OpenOptions};
 use tokio::io::AsyncWriteExt;
 
-pub use agenttomo_core::fact::Observation;
+/// Raw observed sandbox event before sequencing and writing to `events.jsonl`.
+#[derive(Clone, Debug)]
+pub struct Observation {
+    pub source: &'static str,
+    pub kind: Cow<'static, str>,
+    pub data: Value,
+}
+
+impl Observation {
+    pub fn new(source: &'static str, kind: impl Into<Cow<'static, str>>, data: Value) -> Self {
+        Self {
+            source,
+            kind: kind.into(),
+            data,
+        }
+    }
+}
 
 pub fn default_output_dir() -> io::Result<PathBuf> {
     let timestamp = SystemTime::now()

@@ -72,8 +72,8 @@ pub enum SampleRunStatus {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TurnRecord {
     pub turn_index: usize,
-    pub session_id: String,
-    pub task_id: String,
+    #[serde(flatten)]
+    pub scope: Scope,
     pub status: TaskStatus,
     pub event_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -358,13 +358,7 @@ impl SampleRunner {
             let turn_index = u32::try_from(idx + 1).ok();
 
             sequence += 1;
-            let started_ev = build_task_started_event(
-                sequence,
-                &scope,
-                &turn.prompt,
-                turn_index,
-                info.remote_session_id.as_deref(),
-            );
+            let started_ev = build_task_started_event(sequence, &scope, &turn.prompt, turn_index);
             if let Err(err) = recorder.record(started_ev).await {
                 let msg = self.scrubber.scrub_str(&err.to_string());
                 sample_failed = true;
@@ -391,8 +385,7 @@ impl SampleRunner {
                         .await;
                     turn_records.push(TurnRecord {
                         turn_index: idx + 1,
-                        session_id: scope.session_id,
-                        task_id: scope.task_id,
+                        scope,
                         status: TaskStatus::Cancelled,
                         event_count: 0,
                         last_message: None,
@@ -459,8 +452,7 @@ impl SampleRunner {
 
                     turn_records.push(TurnRecord {
                         turn_index: idx + 1,
-                        session_id: scope.session_id,
-                        task_id: scope.task_id,
+                        scope,
                         status: eff_status,
                         event_count,
                         last_message,
@@ -491,8 +483,7 @@ impl SampleRunner {
                         .await;
                     turn_records.push(TurnRecord {
                         turn_index: idx + 1,
-                        session_id: scope.session_id,
-                        task_id: scope.task_id,
+                        scope,
                         status: TaskStatus::Failed,
                         event_count: 0,
                         last_message: None,
@@ -599,7 +590,6 @@ mod tests {
     };
     use agenttomo_core::{
         fact::{SCHEMA_VERSION, is_core_agent_event_kind},
-        observer::now_unix_ns,
         sample::{Sample, resolve_effective_graders},
         session::new_session_id,
         trajectory::kind,
@@ -621,7 +611,7 @@ mod tests {
             let p = std::env::temp_dir().join(format!(
                 "{prefix}-{}-{}",
                 std::process::id(),
-                now_unix_ns()
+                new_session_id()
             ));
             fs::create_dir_all(&p).unwrap();
             Self(p)
@@ -778,25 +768,23 @@ mod tests {
             stored
                 .events
                 .iter()
-                .all(|e| is_core_agent_event_kind(&e.kind))
+                .all(|e| is_core_agent_event_kind(e.kind()))
         );
-        let started_ev = stored
-            .events
-            .iter()
-            .find(|e| e.kind == kind::TASK_STARTED)
-            .unwrap();
-        assert_eq!(started_ev.data["turn_index"], 1);
+        let turns = stored.turns();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].turn_index(), Some(1));
+        // Inbound Agent reply is stored verbatim without redaction.
+        assert_eq!(
+            turns[0].messages()[0].text,
+            "echo: hello LEAKED_CANARY_sk-agent-999"
+        );
         let msg_ev = stored
             .events
             .iter()
-            .find(|e| e.kind == kind::MESSAGE)
+            .find(|e| e.kind() == kind::MESSAGE)
             .unwrap();
-        // Inbound Agent reply is stored verbatim without redaction.
-        assert_eq!(
-            msg_ev.data["text"],
-            "echo: hello LEAKED_CANARY_sk-agent-999"
-        );
-        assert!(msg_ev.data.get("text_bytes").is_none());
+        let msg_json = serde_json::to_value(msg_ev).unwrap();
+        assert!(msg_json["data"].get("text_bytes").is_none());
     }
 
     #[tokio::test]
@@ -872,13 +860,13 @@ mod tests {
         assert!(meta_raw.get("title").is_none());
         assert!(meta_raw.get("source_mode").is_none());
 
-        let turns = loaded_run.materialize_turns();
+        let turns = loaded_run.turns();
         assert_eq!(turns.len(), 2);
-        assert_eq!(turns[0].turn_index, Some(1));
-        assert_eq!(turns[1].turn_index, Some(2));
-        assert_eq!(turns[0].session_id, outcome.sessions[0].session_id);
-        assert_eq!(turns[1].session_id, outcome.sessions[1].session_id);
-        assert_eq!(turns[1].messages[0].text, "partial before error");
+        assert_eq!(turns[0].turn_index(), Some(1));
+        assert_eq!(turns[1].turn_index(), Some(2));
+        assert_eq!(turns[0].scope.session_id, outcome.sessions[0].session_id);
+        assert_eq!(turns[1].scope.session_id, outcome.sessions[1].session_id);
+        assert_eq!(turns[1].messages()[0].text, "partial before error");
 
         let events: Vec<Value> = fs::read_to_string(run_dir.join(EVENTS_FILE))
             .unwrap()

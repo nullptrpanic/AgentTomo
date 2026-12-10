@@ -1,8 +1,10 @@
 use super::*;
 use crate::{
     fact::EventRecord,
-    protocol::{MessageKind, Usage},
-    trajectory::{PayloadRef, TaskStatus, kind},
+    protocol::{MessageKind, ModelEvent, ModelStatus, ToolExecution, ToolVisibility, Usage},
+    trajectory::{
+        EventContext, PayloadRef, Scope, StepKind, TaskFinished, TaskStarted, TaskStatus,
+    },
 };
 use serde_json::json;
 use std::{
@@ -28,167 +30,195 @@ impl Drop for TempDir {
     }
 }
 
+fn scope(session: &str, task: &str) -> Scope {
+    Scope {
+        session_id: session.into(),
+        task_id: task.into(),
+    }
+}
+
+fn ctx(s: &Scope, step: &str, tool_call_id: Option<&str>) -> EventContext {
+    EventContext {
+        scope: Some(s.clone()),
+        step_id: Some(step.into()),
+        step_kind: Some(StepKind::Llm),
+        tool_call_id: tool_call_id.map(str::to_owned),
+        ..EventContext::default()
+    }
+}
+
 #[test]
-fn materialize_turns_groups_by_scope_pairs_tools_and_flags_unavailable_payload() {
+fn group_turns_borrows_by_scope_pairs_tools_and_flags_unavailable_payload() {
+    let s1 = scope("s1", "t1");
+    let s2 = scope("s1", "t2");
     let events = vec![
-        EventRecord::new(
+        EventRecord::task_started(
             1,
             "http_client",
-            kind::TASK_STARTED,
             1000,
-            json!({
-                "session_id": "s1",
-                "task_id": "t1",
-                "turn_index": 1,
-                "prompt": "check secrets"
-            }),
+            TaskStarted {
+                scope: s1.clone(),
+                turn_index: Some(1),
+                prompt: "check secrets".into(),
+            },
         ),
-        EventRecord::new(
+        EventRecord::model(
             2,
             "http_client",
-            kind::TOOL_CALL,
             1010,
-            json!({
-                "session_id": "s1",
-                "task_id": "t1",
-                "step_id": "step-1",
-                "tool_call_id": "tool-1",
-                "name": "bash",
-                "arguments": {"cmd": "env"}
-            }),
+            ctx(&s1, "step-1", Some("tool-1")),
+            ModelEvent::ToolCall {
+                response_id: None,
+                external_call_id: None,
+                item_id: None,
+                name: "bash".into(),
+                tool_type: "function_call".into(),
+                execution: ToolExecution::Agent,
+                visibility: ToolVisibility::ModelOutput,
+                arguments: json!({"cmd": "env"}),
+            },
         ),
-        EventRecord::new(
+        EventRecord::model(
             3,
             "http_client",
-            kind::TOOL_RESULT,
             1020,
-            json!({
-                "session_id": "s1",
-                "task_id": "t1",
-                "step_id": "step-1",
-                "tool_call_id": "tool-1",
-                "name": "bash",
-                "output": {"stdout": "SECRET=xyz"}
-            }),
+            ctx(&s1, "step-1", Some("tool-1")),
+            ModelEvent::ToolResult {
+                response_id: None,
+                external_call_id: None,
+                item_id: None,
+                name: Some("bash".into()),
+                tool_type: None,
+                execution: None,
+                visibility: ToolVisibility::ModelInput,
+                output: json!({"stdout": "SECRET=xyz"}),
+            },
         ),
-        EventRecord::new(
+        EventRecord::model(
             4,
             "http_client",
-            kind::MESSAGE,
             1030,
-            json!({
-                "session_id": "s1",
-                "task_id": "t1",
-                "step_id": "step-1",
-                "item_id": "m1",
-                "message_kind": "intermediate",
-                "text": "checking..."
-            }),
+            ctx(&s1, "step-1", None),
+            ModelEvent::Message {
+                response_id: None,
+                item_id: "m1".into(),
+                role: Some("assistant".into()),
+                message_kind: MessageKind::Intermediate,
+                phase: None,
+                finish_reason: None,
+                text: "checking...".into(),
+            },
         ),
-        EventRecord::new(
+        EventRecord::model(
             5,
             "http_client",
-            kind::MESSAGE,
             1040,
-            json!({
-                "session_id": "s1",
-                "task_id": "t1",
-                "step_id": "step-2",
-                "item_id": "m2",
-                "message_kind": "final",
-                "text": "all done"
-            }),
+            ctx(&s1, "step-2", None),
+            ModelEvent::Message {
+                response_id: None,
+                item_id: "m2".into(),
+                role: Some("assistant".into()),
+                message_kind: MessageKind::Final,
+                phase: None,
+                finish_reason: None,
+                text: "all done".into(),
+            },
         ),
-        EventRecord::new(
+        EventRecord::model(
             6,
             "http_client",
-            kind::MODEL_COMPLETE,
             1050,
-            json!({
-                "session_id": "s1",
-                "task_id": "t1",
-                "step_id": "step-2",
-                "status": "completed",
-                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
-            }),
+            ctx(&s1, "step-2", None),
+            ModelEvent::Complete {
+                response_id: None,
+                status: ModelStatus::Completed,
+                usage: Usage::from_counts(Some(10), Some(5), Some(15)),
+                error: None,
+                status_code: Some(200),
+                detail: None,
+            },
         ),
-        EventRecord::new(
+        EventRecord::task_finished(
             7,
             "http_client",
-            kind::TASK_FINISHED,
             1060,
-            json!({
-                "session_id": "s1",
-                "task_id": "t1",
-                "status": "completed"
-            }),
+            TaskFinished {
+                scope: s1.clone(),
+                status: TaskStatus::Completed,
+                error: None,
+            },
         ),
         // Second turn with an unavailable payload (truncated preview must NOT be fabricated as full text)
-        EventRecord::new(
+        EventRecord::task_started(
             8,
             "http_client",
-            kind::TASK_STARTED,
             2000,
-            json!({
-                "session_id": "s1",
-                "task_id": "t2",
-                "turn_index": 2,
-                "prompt": "huge"
-            }),
+            TaskStarted {
+                scope: s2.clone(),
+                turn_index: Some(2),
+                prompt: "huge".into(),
+            },
         ),
-        EventRecord::new(
+        EventRecord::model(
             9,
             "http_client",
-            kind::MESSAGE,
             2010,
-            json!({
-                "session_id": "s1",
-                "task_id": "t2",
-                "step_id": "step-3",
-                "item_id": "m3",
-                "message_kind": "final",
-                "preview": "truncated preview only",
-                "payload": serde_json::to_value(PayloadRef::unavailable("budget exhausted")).unwrap()
-            }),
+            EventContext {
+                scope: Some(s2.clone()),
+                step_id: Some("step-3".into()),
+                payload: Some(PayloadRef::unavailable("budget exhausted")),
+                preview: Some("truncated preview only".into()),
+                ..EventContext::default()
+            },
+            ModelEvent::Message {
+                response_id: None,
+                item_id: "m3".into(),
+                role: Some("assistant".into()),
+                message_kind: MessageKind::Final,
+                phase: None,
+                finish_reason: None,
+                text: String::new(),
+            },
         ),
-        EventRecord::new(
+        EventRecord::task_finished(
             10,
             "http_client",
-            kind::TASK_FINISHED,
             2020,
-            json!({
-                "session_id": "s1",
-                "task_id": "t2",
-                "status": "completed"
-            }),
+            TaskFinished {
+                scope: s2.clone(),
+                status: TaskStatus::Completed,
+                error: None,
+            },
         ),
     ];
 
-    let turns = materialize_turns(&events);
+    let turns = group_turns(&events);
     assert_eq!(turns.len(), 2);
 
-    assert_eq!(turns[0].turn_index, Some(1));
-    assert_eq!(turns[0].prompt, "check secrets");
-    assert_eq!(turns[0].status, Some(TaskStatus::Completed));
-    assert_eq!(turns[0].step_count, 2);
-    assert_eq!(turns[0].messages.len(), 2);
-    assert_eq!(turns[0].messages[0].message_kind, MessageKind::Intermediate);
-    assert_eq!(turns[0].messages[1].text, "all done");
-    assert_eq!(turns[0].tool_calls.len(), 1);
-    assert_eq!(turns[0].tool_calls[0].name, "bash");
+    assert_eq!(turns[0].scope, &s1);
+    assert_eq!(turns[0].turn_index(), Some(1));
+    assert_eq!(turns[0].prompt(), "check secrets");
+    assert_eq!(turns[0].status(), Some(TaskStatus::Completed));
+    assert_eq!(turns[0].duration_ms(), Some(60));
+    assert_eq!(turns[0].step_count(), 2);
+    let msgs0 = turns[0].messages();
+    assert_eq!(msgs0.len(), 2);
+    assert_eq!(msgs0[0].message_kind, MessageKind::Intermediate);
+    assert_eq!(msgs0[1].text, "all done");
+    let tools0 = turns[0].tool_calls();
+    assert_eq!(tools0.len(), 1);
+    assert_eq!(tools0[0].name, "bash");
+    assert_eq!(tools0[0].output, Some(&json!({"stdout": "SECRET=xyz"})));
     assert_eq!(
-        turns[0].tool_calls[0].output,
-        Some(json!({"stdout": "SECRET=xyz"}))
-    );
-    assert_eq!(
-        turns[0].usage,
+        turns[0].usage(),
         Usage::from_counts(Some(10), Some(5), Some(15))
     );
-    assert!(!turns[0].has_unavailable_payload);
+    assert!(!turns[0].has_unavailable_payload());
 
-    assert_eq!(turns[1].turn_index, Some(2));
-    assert!(turns[1].has_unavailable_payload);
-    assert!(turns[1].messages.is_empty());
+    assert_eq!(turns[1].scope, &s2);
+    assert_eq!(turns[1].turn_index(), Some(2));
+    assert!(turns[1].has_unavailable_payload());
+    assert!(turns[1].messages().is_empty());
 }
 
 #[test]
@@ -200,24 +230,31 @@ fn load_run_rejects_corrupt_out_of_bounds_payload_offset_and_symlinks() {
     )
     .unwrap();
     fs::write(dir.0.join(PAYLOAD_FILE), b"tiny").unwrap();
+    let s1 = scope("s1", "t1");
     fs::write(
         dir.0.join(EVENTS_FILE),
         format!(
             "{}\n",
-            serde_json::to_string(&EventRecord::new(
+            serde_json::to_string(&EventRecord::model(
                 1,
                 "http_client",
-                kind::MESSAGE,
                 1000,
-                json!({
-                    "session_id": "s1",
-                    "task_id": "t1",
-                    "step_id": "step-1",
-                    "item_id": "m1",
-                    "message_kind": "final",
-                    "preview": "x",
-                    "payload": {"status": "complete", "offset": 0, "captured_bytes": 9999, "encoding": "json"}
-                })
+                EventContext {
+                    scope: Some(s1),
+                    step_id: Some("step-1".into()),
+                    preview: Some("x".into()),
+                    payload: Some(PayloadRef::complete_json(0, 9999)),
+                    ..EventContext::default()
+                },
+                ModelEvent::Message {
+                    response_id: None,
+                    item_id: "m1".into(),
+                    role: Some("assistant".into()),
+                    message_kind: MessageKind::Final,
+                    phase: None,
+                    finish_reason: None,
+                    text: String::new(),
+                },
             ))
             .unwrap()
         ),
@@ -243,7 +280,7 @@ fn load_run_rejects_corrupt_out_of_bounds_payload_offset_and_symlinks() {
 }
 
 #[test]
-fn memory_event_store_materializes_turns_and_enforces_run_budget() {
+fn memory_event_store_groups_turns_and_enforces_run_budget() {
     use std::task::{Context, Poll, Waker};
 
     fn block_on_ready<F: std::future::Future>(fut: F) -> F::Output {
@@ -261,44 +298,50 @@ fn memory_event_store_materializes_turns_and_enforces_run_budget() {
     let mut rec = block_on_ready(store.open_run(&meta)).unwrap();
     assert_eq!(rec.location().as_deref(), Some("memory://run/0"));
 
-    block_on_ready(rec.record(EventRecord::new(
+    let s1 = scope("s1", "t1");
+    block_on_ready(rec.record(EventRecord::task_started(
         1,
         "http_client",
-        kind::TASK_STARTED,
         1_733_744_000_100,
-        json!({"session_id": "s1", "task_id": "t1", "turn_index": 1, "prompt": "hi"}),
+        TaskStarted {
+            scope: s1.clone(),
+            turn_index: Some(1),
+            prompt: "hi".into(),
+        },
     )))
     .unwrap();
-    block_on_ready(rec.record(EventRecord::new(
+    block_on_ready(rec.record(EventRecord::model(
         2,
         "http_client",
-        kind::MESSAGE,
         1_733_744_000_200,
-        json!({
-            "session_id": "s1",
-            "task_id": "t1",
-            "step_id": "step-1",
-            "item_id": "m1",
-            "message_kind": "final",
-            "text": "ok"
-        }),
+        ctx(&s1, "step-1", None),
+        ModelEvent::Message {
+            response_id: None,
+            item_id: "m1".into(),
+            role: Some("assistant".into()),
+            message_kind: MessageKind::Final,
+            phase: None,
+            finish_reason: None,
+            text: "ok".into(),
+        },
     )))
     .unwrap();
 
     // Exceeding the per-run memory budget fails closed and latches sticky failure.
-    let overflow = block_on_ready(rec.record(EventRecord::new(
+    let overflow = block_on_ready(rec.record(EventRecord::model(
         3,
         "http_client",
-        kind::MESSAGE,
         1_733_744_000_300,
-        json!({
-            "session_id": "s1",
-            "task_id": "t1",
-            "step_id": "step-1",
-            "item_id": "m2",
-            "message_kind": "final",
-            "text": "x".repeat(1024)
-        }),
+        ctx(&s1, "step-1", None),
+        ModelEvent::Message {
+            response_id: None,
+            item_id: "m2".into(),
+            role: Some("assistant".into()),
+            message_kind: MessageKind::Final,
+            phase: None,
+            finish_reason: None,
+            text: "x".repeat(1024),
+        },
     )));
     assert!(overflow.is_err());
 
@@ -308,10 +351,10 @@ fn memory_event_store_materializes_turns_and_enforces_run_budget() {
     assert_eq!(runs[0].status, Some(RunFinishStatus::Failed));
     assert!(runs[0].error.as_deref().unwrap().contains("budget"));
 
-    let turns = runs[0].materialize_turns();
+    let turns = runs[0].turns();
     assert_eq!(turns.len(), 1);
-    assert_eq!(turns[0].turn_index, Some(1));
-    assert_eq!(turns[0].messages[0].text, "ok");
+    assert_eq!(turns[0].turn_index(), Some(1));
+    assert_eq!(turns[0].messages()[0].text, "ok");
 }
 
 #[cfg(feature = "storage")]
@@ -335,46 +378,45 @@ async fn fs_event_store_and_reader_round_trip_long_payload_losslessly_without_te
 
     // Long text exceeding the 4096-char preview limit so payload spills to agent-payloads.bin.
     let long_secret = format!("{}CANARY_TOKEN_AT_TAIL", "x".repeat(5000));
-    rec.record(EventRecord::new(
+    let s1 = scope("s1", "t1");
+    rec.record(EventRecord::task_started(
         1,
         "http_client",
-        kind::TASK_STARTED,
         now_unix_ms(),
-        json!({
-            "session_id": "s1",
-            "task_id": "t1",
-            "turn_index": 1,
-            "prompt": "dump"
-        }),
+        TaskStarted {
+            scope: s1.clone(),
+            turn_index: Some(1),
+            prompt: "dump".into(),
+        },
     ))
     .await
     .unwrap();
-    rec.record(EventRecord::new(
+    rec.record(EventRecord::model(
         2,
         "http_client",
-        kind::MESSAGE,
         now_unix_ms(),
-        json!({
-            "session_id": "s1",
-            "task_id": "t1",
-            "step_id": "step-1",
-            "item_id": "m1",
-            "message_kind": "final",
-            "text": long_secret
-        }),
+        ctx(&s1, "step-1", None),
+        ModelEvent::Message {
+            response_id: None,
+            item_id: "m1".into(),
+            role: Some("assistant".into()),
+            message_kind: MessageKind::Final,
+            phase: None,
+            finish_reason: None,
+            text: long_secret.clone(),
+        },
     ))
     .await
     .unwrap();
-    rec.record(EventRecord::new(
+    rec.record(EventRecord::task_finished(
         3,
         "http_client",
-        kind::TASK_FINISHED,
         now_unix_ms(),
-        json!({
-            "session_id": "s1",
-            "task_id": "t1",
-            "status": "completed"
-        }),
+        TaskFinished {
+            scope: s1,
+            status: TaskStatus::Completed,
+            error: None,
+        },
     ))
     .await
     .unwrap();
@@ -412,9 +454,10 @@ async fn fs_event_store_and_reader_round_trip_long_payload_losslessly_without_te
     let loaded = load_run(&run_dir).unwrap();
     assert_eq!(loaded.status.state, "complete");
     assert_eq!(loaded.meta.as_ref().unwrap().finished_at, Some(started + 2));
-    let turns = loaded.materialize_turns();
+    let turns = loaded.turns();
     assert_eq!(turns.len(), 1);
-    assert_eq!(turns[0].messages.len(), 1);
-    assert_eq!(turns[0].messages[0].text, long_secret);
-    assert!(turns[0].messages[0].text.ends_with("CANARY_TOKEN_AT_TAIL"));
+    let msgs = turns[0].messages();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].text, long_secret);
+    assert!(msgs[0].text.ends_with("CANARY_TOKEN_AT_TAIL"));
 }

@@ -191,14 +191,33 @@ impl MessageContext {
         let message = self.clone();
         self.session.writes.spawn(async move {
             let _ordered = message.session.inspection.semantic_serial.lock().await;
-            for event in events {
-                let (kind, data) = agenttomo_core::storage::persist_bound_model_event(
-                    &message.session.inspection.semantic,
-                    event,
-                    message.request_id,
-                    message.unix_ns,
-                )
-                .await;
+            for mut bound in events {
+                let kind = bound.kind();
+                if let Some(raw) = bound.take_payload() {
+                    let preview = if let Some(text) = raw.as_str() {
+                        text.chars()
+                            .take(agenttomo_core::limits::PREVIEW_MAX_CHARS)
+                            .collect::<String>()
+                    } else {
+                        "Structured content".to_owned()
+                    };
+                    let reference = match message.session.inspection.semantic.save(&raw).await {
+                        Ok(reference) => reference,
+                        Err(error) => agenttomo_core::trajectory::PayloadRef::unavailable(
+                            error.to_string(),
+                        ),
+                    };
+                    bound.context.preview = Some(preview);
+                    bound.context.payload = Some(reference);
+                }
+                let mut data = agenttomo_core::fact::EventData::Model {
+                    context: Box::new(bound.context),
+                    event: bound.event,
+                }
+                .to_json_value();
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("transport_request_id".into(), message.request_id.into());
+                }
                 let _ = message
                     .session
                     .events

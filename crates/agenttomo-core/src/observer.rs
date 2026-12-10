@@ -6,22 +6,14 @@ use crate::{
         StreamEvent,
     },
     session::new_step_id,
-    trajectory::{BoundModelEvent, Scope, StepKind, ToolExecution},
+    trajectory::{BoundModelEvent, EventContext, Scope, StepKind, ToolExecution},
 };
 use http::StatusCode;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
 };
-
-pub fn now_unix_ns() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-}
 
 /// Correlates external model tool-call IDs with internal `tool_call_id`s and owning task scopes.
 ///
@@ -383,13 +375,15 @@ impl Observer {
                     scope = Some(original_scope);
                 }
                 Some(BoundModelEvent {
-                    scope,
-                    protocol: Some(self.protocol_id.clone()),
-                    step_id,
-                    step_kind: self.step_kind,
-                    tool_call_id,
-                    captured_unix_ns: now_unix_ns(),
-                    message_started_unix_ns: None,
+                    context: EventContext {
+                        scope,
+                        protocol: Some(self.protocol_id.clone()),
+                        step_id: Some(step_id),
+                        step_kind: Some(self.step_kind),
+                        tool_call_id,
+                        payload: None,
+                        preview: None,
+                    },
                     event,
                 })
             })
@@ -512,14 +506,30 @@ mod tests {
             None,
         );
         assert_eq!(bound.len(), 5);
-        assert!(bound[0].step_id.starts_with("step-"));
-        assert_eq!(bound[0].step_id, expected_step);
-        assert!(bound.iter().all(|e| e.step_id == expected_step));
-        assert_eq!(bound[0].step_kind, StepKind::Agent);
-        assert_eq!(bound[0].protocol.as_deref(), Some("volcengine.ma_infra"));
-        assert!(bound[1].tool_call_id.is_none());
-        assert_eq!(bound[2].tool_call_id.as_deref(), Some("tool-1"));
-        assert_eq!(bound[3].tool_call_id.as_deref(), Some("tool-1"));
+        assert!(
+            bound[0]
+                .context
+                .step_id
+                .as_deref()
+                .is_some_and(|s| s.starts_with("step-"))
+        );
+        assert_eq!(
+            bound[0].context.step_id.as_deref(),
+            Some(expected_step.as_str())
+        );
+        assert!(
+            bound
+                .iter()
+                .all(|e| e.context.step_id.as_deref() == Some(expected_step.as_str()))
+        );
+        assert_eq!(bound[0].context.step_kind, Some(StepKind::Agent));
+        assert_eq!(
+            bound[0].context.protocol.as_deref(),
+            Some("volcengine.ma_infra")
+        );
+        assert!(bound[1].context.tool_call_id.is_none());
+        assert_eq!(bound[2].context.tool_call_id.as_deref(), Some("tool-1"));
+        assert_eq!(bound[3].context.tool_call_id.as_deref(), Some("tool-1"));
         assert!(observer.finish_response(true).is_empty());
     }
 

@@ -23,7 +23,12 @@ function timestamp(event, ns = eventTime(event)) {
   time.title = date.toISOString() + " (UTC); displayed in your local time zone";
   if (Number.isFinite(event.data?.started_unix_ns) && event.data.started_unix_ns >= 0) {
     time.title += `\nStart: ${event.data.start_source || "operation"}`;
-    for (const [label, value] of [["Completed", event.data.completed_unix_ns], ["Recorded", event.recorded_unix_ns ?? event.observed_unix_ns]]) {
+    const recordedNs = Number.isFinite(event.recorded_unix_ns)
+      ? event.recorded_unix_ns
+      : (Number.isFinite(event.observed_unix_ns)
+        ? event.observed_unix_ns
+        : (Number.isFinite(event.timestamp) ? event.timestamp * 1e6 : NaN));
+    for (const [label, value] of [["Completed", event.data.completed_unix_ns], ["Recorded", recordedNs]]) {
       const stamp = new Date(value / 1e6);
       if (Number.isFinite(value) && Number.isFinite(stamp.getTime())) time.title += `\n${label}: ${stamp.toISOString()}`;
     }

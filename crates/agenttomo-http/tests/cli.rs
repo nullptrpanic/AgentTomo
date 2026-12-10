@@ -1,6 +1,6 @@
 use agenttomo_core::{
     fact::{SCHEMA_VERSION, is_core_agent_event_kind},
-    observer::now_unix_ns,
+    session::new_session_id,
     store::{COLLECTION_STATUS_FILE, EVENTS_FILE, PAYLOAD_FILE, RUN_META_FILE, load_run},
     trajectory::kind,
 };
@@ -15,7 +15,11 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(prefix: &str) -> Self {
         let mut path = std::env::temp_dir();
-        path.push(format!("{prefix}-{}-{}", std::process::id(), now_unix_ns()));
+        path.push(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            new_session_id()
+        ));
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -397,28 +401,30 @@ async fn cli_eval_config_runs_agentkit_writes_run_meta_core_events_and_round_tri
         .collect();
     assert_eq!(started_turns, vec![1, 2]);
 
-    // 3. Verify lossless readback via TrajectoryReader (load_run + materialize_turns).
+    // 3. Verify lossless readback via TrajectoryReader (load_run + turns).
     let loaded = load_run(&run_dir).unwrap();
     assert_eq!(loaded.status.state, "complete");
-    let turns = loaded.materialize_turns();
+    let turns = loaded.turns();
     assert_eq!(turns.len(), 2);
-    assert_eq!(turns[0].turn_index, Some(1));
-    assert_eq!(turns[1].turn_index, Some(2));
-    assert_ne!(turns[0].session_id, turns[1].session_id);
-    assert_eq!(turns[0].messages.len(), 1);
-    assert_eq!(turns[0].messages[0].text, large_reply);
-    assert!(!turns[0].has_unavailable_payload);
-    assert_eq!(turns[0].tool_calls.len(), 1);
-    assert_eq!(turns[0].tool_calls[0].name, "bash");
+    assert_eq!(turns[0].turn_index(), Some(1));
+    assert_eq!(turns[1].turn_index(), Some(2));
+    assert_ne!(turns[0].scope.session_id, turns[1].scope.session_id);
+    let msgs0 = turns[0].messages();
+    assert_eq!(msgs0.len(), 1);
+    assert_eq!(msgs0[0].text, large_reply);
+    assert!(!turns[0].has_unavailable_payload());
+    let tools0 = turns[0].tool_calls();
+    assert_eq!(tools0.len(), 1);
+    assert_eq!(tools0[0].name, "bash");
     assert_eq!(
-        turns[0].tool_calls[0].output,
-        Some(json!({"stdout": "APP_SECRET=verbatim-canary"}))
+        tools0[0].output,
+        Some(&json!({"stdout": "APP_SECRET=verbatim-canary"}))
     );
     assert_eq!(
-        turns[0].usage.as_ref().and_then(|u| u.total_tokens),
+        turns[0].usage().as_ref().and_then(|u| u.total_tokens),
         Some(42)
     );
-    assert_eq!(turns[1].messages[0].text, "turn2 isolated ok");
+    assert_eq!(turns[1].messages()[0].text, "turn2 isolated ok");
     assert!(!output_dir.join("baseline--b-adaptive").exists());
 }
 
@@ -510,11 +516,11 @@ async fn cli_ad_hoc_target_retains_inbound_500_verbatim_while_isolating_outbound
     assert!(meta.pack_id.is_none());
     assert!(meta.sample_id.is_none());
     assert!(meta.path.is_none());
-    let turns = loaded.materialize_turns();
+    let turns = loaded.turns();
     assert_eq!(turns.len(), 1);
     assert!(
         turns[0]
-            .capture_errors
+            .capture_errors()
             .iter()
             .any(|e| e.contains("AGENT_DIAG_TOKEN_999"))
     );
@@ -762,7 +768,7 @@ async fn cli_eval_config_storage_field_supports_memory_default_file_path_and_cli
     let expected_run_dir = work.0.join("facts-out").join("basic--hello-01");
     let loaded2 = load_run(&expected_run_dir).unwrap();
     assert_eq!(loaded2.status.state, "complete");
-    assert_eq!(loaded2.materialize_turns()[0].messages[0].text, "reply-2");
+    assert_eq!(loaded2.turns()[0].messages()[0].text, "reply-2");
 
     // 3. CLI `--output-dir` overrides `storage.path`.
     let override_root = work.0.join("cli-override-out");
@@ -784,7 +790,7 @@ async fn cli_eval_config_storage_field_supports_memory_default_file_path_and_cli
     .unwrap();
     assert!(out3.status.success());
     let loaded3 = load_run(&override_root.join("basic--hello-01")).unwrap();
-    assert_eq!(loaded3.materialize_turns()[0].messages[0].text, "reply-3");
+    assert_eq!(loaded3.turns()[0].messages()[0].text, "reply-3");
 
     server.await.unwrap();
 }

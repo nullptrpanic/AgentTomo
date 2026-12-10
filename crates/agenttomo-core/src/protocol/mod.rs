@@ -4,7 +4,8 @@ pub mod chat_completions;
 pub mod responses;
 
 use http::{HeaderMap, Method, StatusCode, Uri, uri::Authority};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::{io, sync::Arc};
 
 pub use crate::trajectory::{
@@ -21,83 +22,151 @@ pub use crate::limits::{
 /// Protocol decoders normalize vendor wire syntax into this closed set of
 /// semantic variants. Only genuinely unstructured model payloads (full request
 /// bodies, tool arguments/results, complete response snapshots) remain [`Value`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
 pub enum ModelEvent {
+    #[serde(rename = "agent.model.request")]
     Request {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         stream: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         parallel_tool_calls: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         generate: Option<bool>,
+        #[serde(default)]
         body: Value,
     },
+    #[serde(rename = "agent.model.started")]
     Started {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         response_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         status_code: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<Value>,
     },
+    #[serde(rename = "agent.message.delta")]
     MessageDelta {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         response_id: Option<String>,
+        #[serde(default)]
         item_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         role: Option<String>,
+        #[serde(default)]
         delta: String,
+        #[serde(default)]
         delta_truncated: bool,
     },
+    #[serde(rename = "agent.message")]
     Message {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         response_id: Option<String>,
+        #[serde(default)]
         item_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         role: Option<String>,
+        #[serde(default)]
         message_kind: MessageKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         phase: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         finish_reason: Option<String>,
+        #[serde(default)]
         text: String,
     },
+    #[serde(rename = "agent.reasoning")]
     Reasoning {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         response_id: Option<String>,
+        #[serde(default)]
         item_id: String,
+        #[serde(default)]
         text: String,
     },
+    #[serde(rename = "agent.tool.started")]
     ToolStarted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         response_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         external_call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         item_id: Option<String>,
+        #[serde(default)]
         name: String,
+        #[serde(default)]
         tool_type: String,
+        #[serde(default)]
         execution: ToolExecution,
+        #[serde(default)]
         visibility: ToolVisibility,
     },
+    #[serde(rename = "agent.tool.call")]
     ToolCall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         response_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         external_call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         item_id: Option<String>,
+        #[serde(default)]
         name: String,
+        #[serde(default)]
         tool_type: String,
+        #[serde(default)]
         execution: ToolExecution,
+        #[serde(default)]
         visibility: ToolVisibility,
+        #[serde(default)]
         arguments: Value,
     },
+    #[serde(rename = "agent.tool.result")]
     ToolResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         response_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         external_call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         item_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         execution: Option<ToolExecution>,
+        #[serde(default)]
         visibility: ToolVisibility,
+        #[serde(default)]
         output: Value,
     },
+    #[serde(rename = "agent.model.complete")]
     Complete {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         response_id: Option<String>,
+        #[serde(default)]
         status: ModelStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         status_code: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<Value>,
     },
+    #[serde(rename = "agent.capture.error")]
     CaptureError {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         response_id: Option<String>,
+        #[serde(default)]
         error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         status_code: Option<u16>,
     },
 }
@@ -203,6 +272,62 @@ impl ModelEvent {
         }
     }
 
+    /// Primary JSON field name holding this variant's large semantic payload
+    /// when offloaded to `agent-payloads.bin`.
+    pub fn payload_field_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Request { .. } => Some("body"),
+            Self::Message { .. } | Self::Reasoning { .. } => Some("text"),
+            Self::ToolCall { .. } => Some("arguments"),
+            Self::ToolResult { .. } => Some("output"),
+            Self::Started { .. } | Self::Complete { .. } => Some("detail"),
+            Self::MessageDelta { .. } | Self::ToolStarted { .. } | Self::CaptureError { .. } => {
+                None
+            }
+        }
+    }
+
+    /// Returns `true` if `kind` matches one of [`ModelEvent`]'s canonical `agent.*` kinds.
+    pub fn is_model_event_kind(event_kind: &str) -> bool {
+        matches!(
+            event_kind,
+            kind::MODEL_REQUEST
+                | kind::MODEL_STARTED
+                | kind::MESSAGE_DELTA
+                | kind::MESSAGE
+                | kind::REASONING
+                | kind::TOOL_STARTED
+                | kind::TOOL_CALL
+                | kind::TOOL_RESULT
+                | kind::MODEL_COMPLETE
+                | kind::CAPTURE_ERROR
+        )
+    }
+
+    /// Serialize this variant's fields into a flat JSON object map (without the `"kind"` tag).
+    pub fn to_data_map(&self, omit_offloaded_payload: bool) -> Map<String, Value> {
+        let mut map = match serde_json::to_value(self).expect("ModelEvent serialization cannot fail")
+        {
+            Value::Object(map) => map,
+            _ => unreachable!("tagged ModelEvent always serializes to a JSON object"),
+        };
+        map.remove("kind");
+        if omit_offloaded_payload && let Some(field) = self.payload_field_name() {
+            map.remove(field);
+        }
+        map
+    }
+
+    /// Deserialize a [`ModelEvent`] from its external `kind` tag and flat JSON `data` object.
+    pub fn from_kind_and_data(event_kind: &str, data: &Value) -> Result<Self, serde_json::Error> {
+        let mut map = match data {
+            Value::Object(obj) => obj.clone(),
+            _ => Map::new(),
+        };
+        map.insert("kind".to_owned(), Value::String(event_kind.to_owned()));
+        serde_json::from_value(Value::Object(map))
+    }
+
     /// Borrow/clone the out-of-band payload value for inspection or tests.
     pub fn payload(&self) -> Option<Value> {
         match self {
@@ -232,6 +357,25 @@ impl ModelEvent {
             Self::MessageDelta { .. }
             | Self::ToolStarted { .. }
             | Self::CaptureError { .. } => None,
+        }
+    }
+
+    /// Restore a previously offloaded payload (e.g., read back from `agent-payloads.bin`).
+    pub fn set_payload(&mut self, value: Value) {
+        match self {
+            Self::Request { body, .. } => *body = value,
+            Self::Started { detail, .. } | Self::Complete { detail, .. } => *detail = Some(value),
+            Self::Message { text, .. } | Self::Reasoning { text, .. } => {
+                *text = match value {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                };
+            }
+            Self::ToolCall { arguments, .. } => *arguments = value,
+            Self::ToolResult { output, .. } => *output = value,
+            Self::MessageDelta { .. }
+            | Self::ToolStarted { .. }
+            | Self::CaptureError { .. } => {}
         }
     }
 }

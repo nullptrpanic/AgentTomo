@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 pub use agenttomo_core::store::{
     COLLECTION_STATUS_FILE, CollectionStatus, DEFAULT_MEMORY_RUN_BUDGET_BYTES, EVENTS_FILE,
-    EventStore, FsEventStore, FsRunRecorder, LoadedRun, MaterializedMessage, MaterializedToolCall,
-    MaterializedTurn, MemoryEventStore, MemoryRunRecorder, MemoryStoredRun, PAYLOAD_FILE,
-    RUN_META_FILE, RunFinishStatus, RunMeta, RunRecorder, load_run, materialize_turns,
+    EventStore, FsEventStore, FsRunRecorder, LoadedRun, MemoryEventStore, MemoryRunRecorder,
+    MemoryStoredRun, MessageRef, PAYLOAD_FILE, RUN_META_FILE, RunFinishStatus, RunMeta,
+    RunRecorder, ToolCallRef, TurnView, group_turns, load_run,
 };
 
 pub const HTTP_SOURCE: &str = "http_client";

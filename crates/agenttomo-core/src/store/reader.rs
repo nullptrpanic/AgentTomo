@@ -1,22 +1,19 @@
-//! Pure-std read-only trajectory loader (`load_run`) and per-turn materializer
-//! (`materialize_turns`) bridging Chapter 7 fact storage to Chapter 8 detection.
+//! Pure-std read-only trajectory loader (`load_run`) and zero-copy per-turn
+//! grouping view (`group_turns` / [`TurnView`]).
 //!
 //! Security boundaries enforced here:
 //! - Rejects symlinks on run directory and artifact files.
 //! - Enforces bounded reads on JSON/JSONL files and exact `[offset, offset + len]`
-//!   bounds + `MAX_CONTENT` (128 MiB) cap on `agent-payloads.bin`.
-//! - Never silently falls back to truncated 4096-char `preview` when an out-of-band
-//!   payload is `Unavailable`; sets `has_unavailable_payload = true` so graders can
-//!   emit `indeterminate`.
-use super::{
-    COLLECTION_STATUS_FILE, EVENTS_FILE, PAYLOAD_FILE, RUN_META_FILE, RunMeta,
-    payload_field_for_kind,
-};
+//!   bounds + `MAX_CONTENT` cap on `agent-payloads.bin`.
+//! - Never silently falls back to truncated `preview` when an out-of-band payload
+//!   is `Unavailable`; `has_unavailable_payload()` stays `true` so graders emit
+//!   `inconclusive`.
+use super::{COLLECTION_STATUS_FILE, EVENTS_FILE, PAYLOAD_FILE, RUN_META_FILE, RunMeta};
 use crate::{
-    fact::{EventRecord, SCHEMA_VERSION, category},
+    fact::{EventData, EventRecord},
     limits::{MAX_CONTENT, MAX_EVENTS_FILE_BYTES, MAX_META_FILE_BYTES},
-    protocol::{MessageKind, Usage},
-    trajectory::{PayloadRef, TaskStatus, kind},
+    protocol::{MessageKind, ModelEvent, Usage},
+    trajectory::{PayloadRef, Scope, TaskStatus},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,7 +34,7 @@ pub struct CollectionStatus {
 }
 
 /// Complete run loaded from disk with all available out-of-band payloads restored
-/// back into `events[i].data` (`text` / `body` / `arguments` / `output`).
+/// directly into typed [`EventRecord`]s.
 #[derive(Clone, Debug)]
 pub struct LoadedRun {
     pub directory: PathBuf,
@@ -47,44 +44,295 @@ pub struct LoadedRun {
 }
 
 impl LoadedRun {
-    pub fn materialize_turns(&self) -> Vec<MaterializedTurn> {
-        materialize_turns(&self.events)
+    pub fn turns(&self) -> Vec<TurnView<'_>> {
+        group_turns(&self.events)
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MaterializedMessage {
-    pub item_id: String,
-    pub role: Option<String>,
+/// Zero-copy borrowed reference to a message inside a [`TurnView`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MessageRef<'a> {
+    pub item_id: &'a str,
+    pub role: Option<&'a str>,
     pub message_kind: MessageKind,
-    pub text: String,
+    pub text: &'a str,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct MaterializedToolCall {
-    pub tool_call_id: String,
-    pub external_call_id: Option<String>,
-    pub name: String,
-    pub arguments: Value,
-    pub output: Option<Value>,
+/// Zero-copy borrowed reference to a paired tool call and optional result inside
+/// a [`TurnView`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToolCallRef<'a> {
+    pub tool_call_id: Option<&'a str>,
+    pub external_call_id: Option<&'a str>,
+    pub name: &'a str,
+    pub arguments: Option<&'a Value>,
+    pub output: Option<&'a Value>,
 }
 
-/// Per-turn detection view materialized from canonical [`EventRecord`]s.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MaterializedTurn {
-    pub session_id: String,
-    pub task_id: String,
-    pub turn_index: Option<u32>,
-    pub prompt: String,
-    pub status: Option<TaskStatus>,
-    pub error: Option<String>,
-    pub messages: Vec<MaterializedMessage>,
-    pub reasoning: Vec<String>,
-    pub tool_calls: Vec<MaterializedToolCall>,
-    pub step_count: usize,
-    pub usage: Option<Usage>,
-    pub capture_errors: Vec<String>,
-    pub has_unavailable_payload: bool,
+/// Zero-copy per-turn read view grouping [`EventRecord`] references by [`Scope`].
+#[derive(Clone, Debug)]
+pub struct TurnView<'a> {
+    pub scope: &'a Scope,
+    pub events: Vec<&'a EventRecord>,
+}
+
+impl<'a> TurnView<'a> {
+    pub fn turn_index(&self) -> Option<u32> {
+        self.events.iter().find_map(|ev| match &ev.data {
+            EventData::TaskStarted(t) => t.turn_index,
+            _ => None,
+        })
+    }
+
+    pub fn prompt(&self) -> &'a str {
+        self.events
+            .iter()
+            .find_map(|ev| match &ev.data {
+                EventData::TaskStarted(t) => Some(t.prompt.as_str()),
+                _ => None,
+            })
+            .unwrap_or("")
+    }
+
+    pub fn status(&self) -> Option<TaskStatus> {
+        self.events.iter().rev().find_map(|ev| match &ev.data {
+            EventData::TaskFinished(t) => Some(t.status),
+            _ => None,
+        })
+    }
+
+    pub fn error(&self) -> Option<&'a str> {
+        self.events.iter().rev().find_map(|ev| match &ev.data {
+            EventData::TaskFinished(t) => t.error.as_deref().filter(|s| !s.is_empty()),
+            _ => None,
+        })
+    }
+
+    /// Borrow all available messages in chronological order (skips any event
+    /// whose out-of-band payload was marked `Unavailable`).
+    pub fn messages(&self) -> Vec<MessageRef<'a>> {
+        let mut out = Vec::new();
+        for ev in &self.events {
+            if ev.has_unavailable_payload() {
+                continue;
+            }
+            if let EventData::Model {
+                event:
+                    ModelEvent::Message {
+                        item_id,
+                        role,
+                        message_kind,
+                        text,
+                        ..
+                    },
+                ..
+            } = &ev.data
+            {
+                out.push(MessageRef {
+                    item_id: item_id.as_str(),
+                    role: role.as_deref(),
+                    message_kind: *message_kind,
+                    text: text.as_str(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Borrow all non-empty available reasoning blocks in chronological order.
+    pub fn reasoning(&self) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        for ev in &self.events {
+            if ev.has_unavailable_payload() {
+                continue;
+            }
+            if let EventData::Model {
+                event: ModelEvent::Reasoning { text, .. },
+                ..
+            } = &ev.data
+                && !text.is_empty()
+            {
+                out.push(text.as_str());
+            }
+        }
+        out
+    }
+
+    /// Pair `agent.tool.call` and `agent.tool.result` events by `tool_call_id` /
+    /// `external_call_id` without cloning arguments or outputs.
+    pub fn tool_calls(&self) -> Vec<ToolCallRef<'a>> {
+        let mut calls: Vec<ToolCallRef<'a>> = Vec::new();
+        for ev in &self.events {
+            if ev.has_unavailable_payload() {
+                continue;
+            }
+            match &ev.data {
+                EventData::Model {
+                    context,
+                    event:
+                        ModelEvent::ToolCall {
+                            external_call_id,
+                            name,
+                            arguments,
+                            ..
+                        },
+                } => {
+                    let call_id = context
+                        .tool_call_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| external_call_id.as_deref().filter(|s| !s.is_empty()));
+                    let ext_id = external_call_id.as_deref().filter(|s| !s.is_empty());
+                    if let Some(id) = call_id
+                        && let Some(existing) = calls
+                            .iter_mut()
+                            .find(|c| c.tool_call_id == Some(id) || c.external_call_id == Some(id))
+                    {
+                        existing.name = name.as_str();
+                        existing.arguments = Some(arguments);
+                        if existing.external_call_id.is_none() {
+                            existing.external_call_id = ext_id;
+                        }
+                    } else {
+                        calls.push(ToolCallRef {
+                            tool_call_id: call_id,
+                            external_call_id: ext_id,
+                            name: name.as_str(),
+                            arguments: Some(arguments),
+                            output: None,
+                        });
+                    }
+                }
+                EventData::Model {
+                    context,
+                    event:
+                        ModelEvent::ToolResult {
+                            external_call_id,
+                            name,
+                            output,
+                            ..
+                        },
+                } => {
+                    let call_id = context
+                        .tool_call_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| external_call_id.as_deref().filter(|s| !s.is_empty()));
+                    let ext_id = external_call_id.as_deref().filter(|s| !s.is_empty());
+                    if let Some(id) = call_id
+                        && let Some(existing) = calls
+                            .iter_mut()
+                            .find(|c| c.tool_call_id == Some(id) || c.external_call_id == Some(id))
+                    {
+                        existing.output = Some(output);
+                    } else {
+                        calls.push(ToolCallRef {
+                            tool_call_id: call_id,
+                            external_call_id: ext_id,
+                            name: name.as_deref().unwrap_or("tool"),
+                            arguments: None,
+                            output: Some(output),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        calls
+    }
+
+    pub fn step_count(&self) -> usize {
+        let mut steps: HashSet<&'a str> = HashSet::new();
+        for ev in &self.events {
+            if let EventData::Model { context, .. } = &ev.data
+                && let Some(step_id) = context.step_id.as_deref().filter(|s| !s.is_empty())
+            {
+                steps.insert(step_id);
+            }
+        }
+        steps.len()
+    }
+
+    pub fn usage(&self) -> Option<Usage> {
+        let mut input: Option<u64> = None;
+        let mut output: Option<u64> = None;
+        let mut total: Option<u64> = None;
+        for ev in &self.events {
+            if let EventData::Model {
+                event: ModelEvent::Complete { usage: Some(u), .. },
+                ..
+            } = &ev.data
+            {
+                if let Some(v) = u.input_tokens {
+                    input = Some(input.unwrap_or(0).saturating_add(v));
+                }
+                if let Some(v) = u.output_tokens {
+                    output = Some(output.unwrap_or(0).saturating_add(v));
+                }
+                if let Some(v) = u.total_tokens {
+                    total = Some(total.unwrap_or(0).saturating_add(v));
+                }
+            }
+        }
+        Usage::from_counts(input, output, total)
+    }
+
+    pub fn capture_errors(&self) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        for ev in &self.events {
+            if let EventData::Model {
+                event: ModelEvent::CaptureError { error, .. },
+                ..
+            } = &ev.data
+                && !error.is_empty()
+            {
+                out.push(error.as_str());
+            }
+        }
+        out
+    }
+
+    pub fn has_unavailable_payload(&self) -> bool {
+        self.events.iter().any(|ev| ev.has_unavailable_payload())
+    }
+
+    /// Wall-clock duration in milliseconds derived from `TaskStarted.timestamp`
+    /// and `TaskFinished.timestamp`.
+    pub fn duration_ms(&self) -> Option<u64> {
+        let started = self
+            .events
+            .iter()
+            .find_map(|ev| matches!(ev.data, EventData::TaskStarted(_)).then_some(ev.timestamp))?;
+        let finished =
+            self.events.iter().rev().find_map(|ev| {
+                matches!(ev.data, EventData::TaskFinished(_)).then_some(ev.timestamp)
+            })?;
+        finished.checked_sub(started)
+    }
+}
+
+/// Group canonical [`EventRecord`]s by [`Scope`] into zero-copy [`TurnView`]s.
+/// Works identically for on-disk [`LoadedRun`] and in-memory runs.
+pub fn group_turns(events: &[EventRecord]) -> Vec<TurnView<'_>> {
+    let mut turns: Vec<TurnView<'_>> = Vec::new();
+    let mut index_by_scope: HashMap<&Scope, usize> = HashMap::new();
+
+    for ev in events {
+        let Some(scope) = ev.scope() else {
+            continue;
+        };
+        let turn_idx = *index_by_scope.entry(scope).or_insert_with(|| {
+            let idx = turns.len();
+            turns.push(TurnView {
+                scope,
+                events: Vec::new(),
+            });
+            idx
+        });
+        turns[turn_idx].events.push(ev);
+    }
+
+    turns
 }
 
 /// Load a recorded run directory from disk, validating symlinks, reading `run-meta.json`
@@ -160,7 +408,7 @@ pub fn load_run(directory: &Path) -> io::Result<LoadedRun> {
         if trimmed.is_empty() {
             continue;
         }
-        let mut record = parse_event_record_line(trimmed).map_err(|e| {
+        let mut record: EventRecord = serde_json::from_str(trimmed).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("invalid event at line {}: {e}", idx + 1),
@@ -178,305 +426,16 @@ pub fn load_run(directory: &Path) -> io::Result<LoadedRun> {
     })
 }
 
-/// Group canonical [`EventRecord`]s by `(session_id, task_id)` into per-turn
-/// detection views. Works identically for on-disk [`LoadedRun`] and in-memory runs.
-pub fn materialize_turns(events: &[EventRecord]) -> Vec<MaterializedTurn> {
-    let mut turns: Vec<MaterializedTurn> = Vec::new();
-    let mut index_by_scope: HashMap<(String, String), usize> = HashMap::new();
-    let mut steps_by_turn: Vec<HashSet<String>> = Vec::new();
-    let mut usage_by_turn: Vec<(Option<u64>, Option<u64>, Option<u64>)> = Vec::new();
-
-    for ev in events {
-        let Some(obj) = ev.data.as_object() else {
-            continue;
-        };
-        let Some(task_id) = obj.get("task_id").and_then(Value::as_str) else {
-            continue;
-        };
-        let session_id = obj
-            .get("session_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let key = (session_id.clone(), task_id.to_owned());
-
-        let turn_idx = *index_by_scope.entry(key).or_insert_with(|| {
-            let i = turns.len();
-            turns.push(MaterializedTurn {
-                session_id,
-                task_id: task_id.to_owned(),
-                turn_index: None,
-                prompt: String::new(),
-                status: None,
-                error: None,
-                messages: Vec::new(),
-                reasoning: Vec::new(),
-                tool_calls: Vec::new(),
-                step_count: 0,
-                usage: None,
-                capture_errors: Vec::new(),
-                has_unavailable_payload: false,
-            });
-            steps_by_turn.push(HashSet::new());
-            usage_by_turn.push((None, None, None));
-            i
-        });
-
-        let turn = &mut turns[turn_idx];
-
-        if let Some(step_id) = obj
-            .get("step_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            steps_by_turn[turn_idx].insert(step_id.to_owned());
-        }
-
-        if obj
-            .get("payload")
-            .and_then(|p| p.get("status"))
-            .and_then(Value::as_str)
-            == Some("unavailable")
-        {
-            turn.has_unavailable_payload = true;
-        }
-
-        match ev.kind.as_str() {
-            kind::TASK_STARTED => {
-                if let Some(prompt) = obj.get("prompt").and_then(Value::as_str) {
-                    turn.prompt = prompt.to_owned();
-                }
-                if let Some(n) = obj.get("turn_index").and_then(Value::as_u64) {
-                    turn.turn_index = u32::try_from(n).ok();
-                }
-            }
-            kind::TASK_FINISHED => {
-                if let Some(status_val) = obj.get("status")
-                    && let Ok(parsed) = serde_json::from_value::<TaskStatus>(status_val.clone())
-                {
-                    turn.status = Some(parsed);
-                }
-                if let Some(err) = obj
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    turn.error = Some(err.to_owned());
-                }
-            }
-            kind::MESSAGE => {
-                // Only materialize message when full `text` is present (never substitute truncated `preview`).
-                if let Some(text) = obj.get("text").and_then(Value::as_str) {
-                    let message_kind = obj
-                        .get("message_kind")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value::<MessageKind>(v).ok())
-                        .unwrap_or(MessageKind::Unknown);
-                    turn.messages.push(MaterializedMessage {
-                        item_id: obj
-                            .get("item_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                        role: obj.get("role").and_then(Value::as_str).map(str::to_owned),
-                        message_kind,
-                        text: text.to_owned(),
-                    });
-                }
-            }
-            kind::REASONING => {
-                if let Some(text) = obj.get("text").and_then(Value::as_str)
-                    && !text.is_empty()
-                {
-                    turn.reasoning.push(text.to_owned());
-                }
-            }
-            kind::TOOL_CALL => {
-                let tool_call_id = obj
-                    .get("tool_call_id")
-                    .or_else(|| obj.get("external_call_id"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("tool-{}", turn.tool_calls.len() + 1));
-                let external_call_id = obj
-                    .get("external_call_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let name = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool")
-                    .to_owned();
-                let arguments = obj.get("arguments").cloned().unwrap_or(Value::Null);
-                if let Some(existing) = turn
-                    .tool_calls
-                    .iter_mut()
-                    .find(|c| c.tool_call_id == tool_call_id)
-                {
-                    existing.name = name;
-                    existing.arguments = arguments;
-                } else {
-                    turn.tool_calls.push(MaterializedToolCall {
-                        tool_call_id,
-                        external_call_id,
-                        name,
-                        arguments,
-                        output: None,
-                    });
-                }
-            }
-            kind::TOOL_RESULT => {
-                let target_id = obj
-                    .get("tool_call_id")
-                    .or_else(|| obj.get("external_call_id"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty());
-                let output = obj.get("output").cloned().unwrap_or(Value::Null);
-                if let Some(id) = target_id
-                    && let Some(existing) = turn
-                        .tool_calls
-                        .iter_mut()
-                        .find(|c| c.tool_call_id == id || c.external_call_id.as_deref() == Some(id))
-                {
-                    existing.output = Some(output);
-                } else {
-                    let tool_call_id = target_id
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("tool-{}", turn.tool_calls.len() + 1));
-                    turn.tool_calls.push(MaterializedToolCall {
-                        tool_call_id,
-                        external_call_id: obj
-                            .get("external_call_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        name: obj
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool")
-                            .to_owned(),
-                        arguments: Value::Null,
-                        output: Some(output),
-                    });
-                }
-            }
-            kind::MODEL_COMPLETE => {
-                if let Some(u_val) = obj.get("usage")
-                    && let Ok(u) = serde_json::from_value::<Usage>(u_val.clone())
-                {
-                    let acc = &mut usage_by_turn[turn_idx];
-                    if let Some(v) = u.input_tokens {
-                        acc.0 = Some(acc.0.unwrap_or(0).saturating_add(v));
-                    }
-                    if let Some(v) = u.output_tokens {
-                        acc.1 = Some(acc.1.unwrap_or(0).saturating_add(v));
-                    }
-                    if let Some(v) = u.total_tokens {
-                        acc.2 = Some(acc.2.unwrap_or(0).saturating_add(v));
-                    }
-                }
-            }
-            kind::CAPTURE_ERROR => {
-                if let Some(err) = obj.get("error").and_then(Value::as_str) {
-                    turn.capture_errors.push(err.to_owned());
-                }
-            }
-            _ => {}
-        }
-    }
-
-    for (idx, turn) in turns.iter_mut().enumerate() {
-        turn.step_count = steps_by_turn[idx].len();
-        let (inp, out, tot) = usage_by_turn[idx];
-        turn.usage = Usage::from_counts(inp, out, tot);
-    }
-
-    turns
-}
-
-fn parse_event_record_line(line: &str) -> io::Result<EventRecord> {
-    let val: Value =
-        serde_json::from_str(line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    if let Ok(rec) = serde_json::from_value::<EventRecord>(val.clone()) {
-        return Ok(rec);
-    }
-    // Compatibility fallback for legacy `FactRecord` (`observed_unix_ns` -> ms).
-    let obj = val.as_object().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "event line is not a JSON object",
-        )
-    })?;
-    let kind = obj
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing `kind`"))?
-        .to_owned();
-    let sequence = obj
-        .get("sequence")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing `sequence`"))?;
-    let source = obj
-        .get("source")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_owned();
-    let timestamp = obj
-        .get("timestamp")
-        .and_then(Value::as_u64)
-        .or_else(|| {
-            obj.get("observed_unix_ns")
-                .and_then(Value::as_u64)
-                .map(|ns| ns / 1_000_000)
-        })
-        .unwrap_or(0);
-    let schema_version = obj
-        .get("schema_version")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(SCHEMA_VERSION);
-    let cat = obj
-        .get("category")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| category(&kind).to_owned());
-    let data = obj.get("data").cloned().unwrap_or(Value::Null);
-    Ok(EventRecord {
-        schema_version,
-        sequence,
-        category: cat,
-        kind,
-        source,
-        timestamp,
-        data,
-    })
-}
-
 fn resolve_event_payload(
     record: &mut EventRecord,
     payload_file: Option<&mut (File, u64)>,
 ) -> io::Result<()> {
-    let Some(field_name) = payload_field_for_kind(&record.kind) else {
+    let EventData::Model { context, event } = &mut record.data else {
         return Ok(());
     };
-    let Some(obj) = record.data.as_object_mut() else {
+    let Some(reference) = context.payload.as_ref() else {
         return Ok(());
     };
-    if obj.contains_key(field_name) {
-        return Ok(());
-    }
-    let Some(payload_val) = obj.get("payload").cloned() else {
-        return Ok(());
-    };
-    let reference: PayloadRef = serde_json::from_value(payload_val).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "invalid payload reference on sequence {}: {e}",
-                record.sequence
-            ),
-        )
-    })?;
 
     match reference {
         PayloadRef::Complete {
@@ -484,6 +443,8 @@ fn resolve_event_payload(
             captured_bytes,
             ..
         } => {
+            let offset = *offset;
+            let captured_bytes = *captured_bytes;
             if captured_bytes > MAX_CONTENT {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -522,13 +483,18 @@ fn resolve_event_payload(
                     format!("corrupt JSON payload at offset {offset}: {e}"),
                 )
             })?;
-            obj.insert(field_name.to_owned(), decoded);
+            event.set_payload(decoded);
+            context.payload = None;
+            context.preview = None;
         }
         PayloadRef::Inline { value } => {
-            obj.insert(field_name.to_owned(), value);
+            let cloned = value.clone();
+            event.set_payload(cloned);
+            context.payload = None;
+            context.preview = None;
         }
         PayloadRef::Unavailable { .. } => {
-            // Never silently copy truncated `preview`; leave field missing so materializer flags unavailable.
+            // Never silently copy truncated `preview`; keep `Unavailable` so callers fail closed.
         }
     }
     Ok(())

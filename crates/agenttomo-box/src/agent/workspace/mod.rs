@@ -10,13 +10,9 @@ mod fs;
 mod loopback;
 
 use super::Scope;
-use crate::execution::protocol;
+use crate::{execution::protocol, recording::Observation};
 use agenttomo_core::{
-    fact::Observation,
-    trajectory::{
-        CaptureError, SourceMode, TaskDiagnostic, TaskFinished, TaskRejected, TaskStarted,
-        TaskStatus,
-    },
+    trajectory::{TaskFinished, TaskStarted, TaskStatus, kind},
     workspace::{WorkspaceEvent, WorkspaceRequest, WorkspaceSpec, validate_filename},
 };
 use std::{
@@ -547,13 +543,16 @@ pub async fn drive(
                         if let Some(active) = &running {
                             if active != &scope {
                                 let error = "Another task is already running.".to_owned();
-                                observations.send(TaskRejected {
-                                    scope: scope.clone(),
-                                    status: TaskStatus::Rejected,
-                                    error: error.clone(),
-                                    context_reset: None,
-                                    captured_unix_ns: super::now(),
-                                }.into_observation("agent_launcher")).await.map_err(io::Error::other)?;
+                                observations.send(Observation::new(
+                                    "agent_launcher",
+                                    kind::TASK_REJECTED,
+                                    serde_json::json!({
+                                        "session_id": scope.session_id,
+                                        "task_id": scope.task_id,
+                                        "status": TaskStatus::Rejected,
+                                        "error": error,
+                                    }),
+                                )).await.map_err(io::Error::other)?;
                                 host_events.send(WorkspaceEvent::TaskBusy { scope, error }).await.map_err(io::Error::other)?;
                             }
                             continue;
@@ -567,28 +566,30 @@ pub async fn drive(
                         }
                         host_events.send(WorkspaceEvent::TaskBegun { scope }).await.map_err(io::Error::other)?;
                     }
-                    WorkspaceRequest::MarkTaskStarted { scope, prompt, conversation_id, context_reset } => {
+                    WorkspaceRequest::MarkTaskStarted { scope, prompt, .. } => {
                         if running.as_ref() == Some(&scope) {
                             started = true;
                         }
-                        observations.send(TaskStarted {
+                        let payload = serde_json::to_value(TaskStarted {
                             scope,
-                            source_mode: SourceMode::Box,
                             prompt,
                             turn_index: None,
-                            conversation_id,
-                            context_reset,
-                            captured_unix_ns: super::now(),
-                        }.into_observation("agent_launcher")).await.map_err(io::Error::other)?;
+                        })
+                        .expect("TaskStarted serialization cannot fail");
+                        observations.send(Observation::new("agent_launcher", kind::TASK_STARTED, payload)).await.map_err(io::Error::other)?;
                     }
                     WorkspaceRequest::TaskDiagnostic { scope, error } => {
-                        observations.send(TaskDiagnostic {
-                            scope,
-                            error,
-                            captured_unix_ns: super::now(),
-                        }.into_observation("agent_launcher")).await.map_err(io::Error::other)?;
+                        observations.send(Observation::new(
+                            "agent_launcher",
+                            kind::TASK_DIAGNOSTIC,
+                            serde_json::json!({
+                                "session_id": scope.session_id,
+                                "task_id": scope.task_id,
+                                "error": error,
+                            }),
+                        )).await.map_err(io::Error::other)?;
                     }
-                    WorkspaceRequest::RejectTask { scope, error, context_reset } => {
+                    WorkspaceRequest::RejectTask { scope, error, .. } => {
                         let was_cancelled = if !started && running.as_ref() == Some(&scope) {
                             agents.finish_turn(&scope);
                             reports.finish(&scope);
@@ -599,13 +600,16 @@ pub async fn drive(
                         } else {
                             false
                         };
-                        observations.send(TaskRejected {
-                            scope,
-                            status: if was_cancelled { TaskStatus::Cancelled } else { TaskStatus::Rejected },
-                            error,
-                            context_reset,
-                            captured_unix_ns: super::now(),
-                        }.into_observation("agent_launcher")).await.map_err(io::Error::other)?;
+                        observations.send(Observation::new(
+                            "agent_launcher",
+                            kind::TASK_REJECTED,
+                            serde_json::json!({
+                                "session_id": scope.session_id,
+                                "task_id": scope.task_id,
+                                "status": if was_cancelled { TaskStatus::Cancelled } else { TaskStatus::Rejected },
+                                "error": error,
+                            }),
+                        )).await.map_err(io::Error::other)?;
                     }
                     WorkspaceRequest::FinishFileWatch { scope } => {
                         let evidence = reports.finish(&scope);
@@ -614,7 +618,7 @@ pub async fn drive(
                             .await
                             .map_err(io::Error::other)?;
                     }
-                    WorkspaceRequest::FinishTask { scope, status, exit_code, error, context_reset } => {
+                    WorkspaceRequest::FinishTask { scope, status, error, .. } => {
                         let (was_cancelled, file_watch_evidence) = if running.as_ref() == Some(&scope) {
                             agents.finish_turn(&scope);
                             let evidence = reports.finish(&scope);
@@ -631,14 +635,13 @@ pub async fn drive(
                         } else {
                             status
                         };
-                        observations.send(TaskFinished {
+                        let payload = serde_json::to_value(TaskFinished {
                             scope: scope.clone(),
                             status: final_status,
-                            exit_code,
                             error: if final_status == TaskStatus::Cancelled { None } else { error },
-                            context_reset,
-                            captured_unix_ns: super::now(),
-                        }.into_observation("agent_launcher")).await.map_err(io::Error::other)?;
+                        })
+                        .expect("TaskFinished serialization cannot fail");
+                        observations.send(Observation::new("agent_launcher", kind::TASK_FINISHED, payload)).await.map_err(io::Error::other)?;
                         host_events.send(WorkspaceEvent::TaskFinished {
                             scope,
                             status: final_status,
@@ -654,13 +657,15 @@ pub async fn drive(
                         }
                         cancelled = true;
                         if let Err(error) = agents.cancel(&active) {
-                            observations.send(CaptureError {
-                                scope: active.clone(),
-                                error: format!("some task processes could not be stopped and remain traced: {error}"),
-                                step_id: None,
-                                status_code: None,
-                                captured_unix_ns: super::now(),
-                            }.into_observation("agent_launcher")).await.map_err(io::Error::other)?;
+                            observations.send(Observation::new(
+                                "agent_launcher",
+                                kind::CAPTURE_ERROR,
+                                serde_json::json!({
+                                    "session_id": active.session_id,
+                                    "task_id": active.task_id,
+                                    "error": format!("some task processes could not be stopped and remain traced: {error}"),
+                                }),
+                            )).await.map_err(io::Error::other)?;
                         }
                         protocol::send(&mut write, &WorkspaceRequest::CancelTask { scope: Some(active.clone()) }).await?;
                         host_events.send(WorkspaceEvent::TaskCancelled { scope: active }).await.map_err(io::Error::other)?;

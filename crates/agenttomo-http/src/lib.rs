@@ -21,10 +21,9 @@ pub use config::{
 pub use drivers::{BuiltInProvider, BuiltInSession, build_provider};
 pub use recorder::{
     COLLECTION_STATUS_FILE, CollectionStatus, DEFAULT_MEMORY_RUN_BUDGET_BYTES, EVENTS_FILE,
-    EventStore, FsEventStore, FsRunRecorder, HTTP_SOURCE, LoadedRun, MaterializedMessage,
-    MaterializedToolCall, MaterializedTurn, MemoryEventStore, MemoryRunRecorder, MemoryStoredRun,
-    PAYLOAD_FILE, RUN_META_FILE, RunFinishStatus, RunMeta, RunRecorder, default_output_dir,
-    load_run, materialize_turns,
+    EventStore, FsEventStore, FsRunRecorder, HTTP_SOURCE, LoadedRun, MemoryEventStore,
+    MemoryRunRecorder, MemoryStoredRun, MessageRef, PAYLOAD_FILE, RUN_META_FILE, RunFinishStatus,
+    RunMeta, RunRecorder, ToolCallRef, TurnView, default_output_dir, group_turns, load_run,
 };
 pub use redact::SecretScrubber;
 pub use runner::{CancelSignal, SampleRunOutcome, SampleRunStatus, SampleRunner, TurnRecord};
@@ -34,5 +33,5 @@ pub use session::{
 };
 pub use transport::{
     BufferedResponse, HttpRequest, HttpTransport, MAX_SSE_STREAM_BYTES, OwnedStreamEvent,
-    SseOutcome, SseReadStep, SseResponse, SseStream,
+    SseReadStep, SseResponse, SseStream,
 };

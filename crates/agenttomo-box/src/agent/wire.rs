@@ -153,9 +153,21 @@ mod tests {
             client.websocket_request(br#"{"type":"response.create","response":{"model":"m"}}"#);
         let req2 =
             client.websocket_request(br#"{"type":"response.create","response":{"model":"m"}}"#);
-        assert!(req1[0].step_id.starts_with("step-"));
-        assert!(req2[0].step_id.starts_with("step-"));
-        assert_ne!(req1[0].step_id, req2[0].step_id);
+        assert!(
+            req1[0]
+                .context
+                .step_id
+                .as_deref()
+                .is_some_and(|s| s.starts_with("step-"))
+        );
+        assert!(
+            req2[0]
+                .context
+                .step_id
+                .as_deref()
+                .is_some_and(|s| s.starts_with("step-"))
+        );
+        assert_ne!(req1[0].context.step_id, req2[0].context.step_id);
 
         let start1 = server.event(&StreamEvent::data(
             r#"{"type":"response.created","response":{"id":"r1","model":"m"}}"#,
@@ -163,13 +175,13 @@ mod tests {
         let start2 = server.event(&StreamEvent::data(
             r#"{"type":"response.created","response":{"id":"r2","model":"m"}}"#,
         ));
-        assert_eq!(start1[0].step_id, req1[0].step_id);
-        assert_eq!(start2[0].step_id, req2[0].step_id);
+        assert_eq!(start1[0].context.step_id, req1[0].context.step_id);
+        assert_eq!(start2[0].context.step_id, req2[0].context.step_id);
 
         let late1 = server.event(&StreamEvent::data(
             r#"{"type":"response.completed","response":{"id":"r1","status":"completed","output":[]}}"#,
         ));
-        assert_eq!(late1[0].step_id, req1[0].step_id);
+        assert_eq!(late1[0].context.step_id, req1[0].context.step_id);
     }
 
     #[test]

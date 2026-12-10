@@ -1,13 +1,16 @@
 //! Extensible fact storage traits (`EventStore` / `RunRecorder`), `RunMeta`,
 //! in-memory store, default filesystem directory store (`FsEventStore`), and
-//! read-only trajectory loader (`load_run` / `materialize_turns`).
+//! read-only trajectory loader (`load_run` / `group_turns`).
 #[cfg(feature = "storage")]
 pub mod fs;
 pub mod reader;
 #[cfg(test)]
 mod tests;
 
-use crate::fact::{EventRecord, SCHEMA_VERSION};
+use crate::{
+    fact::{EventData, EventRecord, SCHEMA_VERSION},
+    protocol::ModelEvent,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     future::Future,
@@ -18,8 +21,7 @@ use std::{
 #[cfg(feature = "storage")]
 pub use fs::{FsEventStore, FsRunRecorder, write_run_meta};
 pub use reader::{
-    CollectionStatus, LoadedRun, MaterializedMessage, MaterializedToolCall, MaterializedTurn,
-    load_run, materialize_turns,
+    CollectionStatus, LoadedRun, MessageRef, ToolCallRef, TurnView, group_turns, load_run,
 };
 
 pub const RUN_META_FILE: &str = "run-meta.json";
@@ -128,19 +130,6 @@ pub trait RunRecorder: Send {
     ) -> impl Future<Output = io::Result<()>> + Send;
 }
 
-/// Field name in `event.data` carrying the primary semantic payload for a given
-/// `agent.*` event kind (used by out-of-band storage implementations and readers).
-pub fn payload_field_for_kind(kind: &str) -> Option<&'static str> {
-    use crate::trajectory::kind as k;
-    match kind {
-        k::MODEL_REQUEST => Some("body"),
-        k::MESSAGE | k::REASONING => Some("text"),
-        k::TOOL_CALL => Some("arguments"),
-        k::TOOL_RESULT => Some("output"),
-        _ => None,
-    }
-}
-
 /// Completed or in-progress run held by [`MemoryEventStore`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct MemoryStoredRun {
@@ -151,10 +140,10 @@ pub struct MemoryStoredRun {
 }
 
 impl MemoryStoredRun {
-    /// Materialize per-turn detection views directly from in-memory events
-    /// (identical interface to [`LoadedRun::materialize_turns`]).
-    pub fn materialize_turns(&self) -> Vec<MaterializedTurn> {
-        materialize_turns(&self.events)
+    /// Group in-memory events into zero-copy per-turn views
+    /// (identical interface to [`LoadedRun::turns`]).
+    pub fn turns(&self) -> Vec<TurnView<'_>> {
+        group_turns(&self.events)
     }
 }
 
@@ -276,11 +265,60 @@ impl RunRecorder for MemoryRunRecorder {
 }
 
 fn estimate_event_bytes(event: &EventRecord) -> usize {
-    64usize
-        .saturating_add(event.category.len())
-        .saturating_add(event.kind.len())
-        .saturating_add(event.source.len())
-        .saturating_add(estimate_json_bytes(&event.data))
+    let base = 64usize
+        .saturating_add(event.category().len())
+        .saturating_add(event.kind().len())
+        .saturating_add(event.source.len());
+    let data_bytes = match &event.data {
+        EventData::TaskStarted(t) => 32usize
+            .saturating_add(t.scope.session_id.len())
+            .saturating_add(t.scope.task_id.len())
+            .saturating_add(t.prompt.len()),
+        EventData::TaskFinished(t) => 32usize
+            .saturating_add(t.scope.session_id.len())
+            .saturating_add(t.scope.task_id.len())
+            .saturating_add(t.error.as_ref().map_or(0, String::len)),
+        EventData::Model { context, event } => {
+            let ctx_bytes = context
+                .scope
+                .as_ref()
+                .map_or(0, |s| s.session_id.len() + s.task_id.len())
+                .saturating_add(context.step_id.as_ref().map_or(0, String::len))
+                .saturating_add(context.tool_call_id.as_ref().map_or(0, String::len))
+                .saturating_add(context.protocol.as_ref().map_or(0, String::len))
+                .saturating_add(context.preview.as_ref().map_or(0, String::len));
+            let ev_bytes = match event {
+                ModelEvent::Request { body, model, .. } => model
+                    .as_ref()
+                    .map_or(0, String::len)
+                    .saturating_add(estimate_json_bytes(body)),
+                ModelEvent::Started { detail, .. } => detail.as_ref().map_or(0, estimate_json_bytes),
+                ModelEvent::MessageDelta { delta, item_id, .. } => {
+                    item_id.len().saturating_add(delta.len())
+                }
+                ModelEvent::Message { text, item_id, .. }
+                | ModelEvent::Reasoning { text, item_id, .. } => {
+                    item_id.len().saturating_add(text.len())
+                }
+                ModelEvent::ToolStarted { name, .. } => name.len(),
+                ModelEvent::ToolCall {
+                    name, arguments, ..
+                } => name.len().saturating_add(estimate_json_bytes(arguments)),
+                ModelEvent::ToolResult { name, output, .. } => name
+                    .as_ref()
+                    .map_or(0, String::len)
+                    .saturating_add(estimate_json_bytes(output)),
+                ModelEvent::Complete { error, detail, .. } => error
+                    .as_ref()
+                    .map_or(0, String::len)
+                    .saturating_add(detail.as_ref().map_or(0, estimate_json_bytes)),
+                ModelEvent::CaptureError { error, .. } => error.len(),
+            };
+            48usize.saturating_add(ctx_bytes).saturating_add(ev_bytes)
+        }
+        EventData::Custom { data, .. } => estimate_json_bytes(data),
+    };
+    base.saturating_add(data_bytes)
 }
 
 fn estimate_json_bytes(value: &serde_json::Value) -> usize {

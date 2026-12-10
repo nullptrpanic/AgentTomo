@@ -253,16 +253,13 @@ impl Observer {
             (&mut self.model, &self.context, &message.semantic)
         {
             if complete && message.decoded && semantic.seen == semantic.bytes.len() as u64 {
-                let mut events = if self.client {
+                let events = if self.client {
                     model.websocket_request(&semantic.bytes)
                 } else {
                     model.event(&crate::agent::StreamEvent::data(
                         std::str::from_utf8(&semantic.bytes).unwrap_or(""),
                     ))
                 };
-                for event in &mut events {
-                    event.message_started_unix_ns = Some(message.started);
-                }
                 context.semantic(events);
             } else {
                 if !self.failed {

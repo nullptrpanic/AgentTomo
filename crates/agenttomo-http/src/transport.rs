@@ -262,22 +262,6 @@ pub enum SseResponse {
     HttpError(BufferedResponse),
 }
 
-/// Summary outcome returned by [`HttpTransport::send_sse`].
-#[derive(Debug)]
-pub enum SseOutcome {
-    Complete {
-        status: StatusCode,
-        headers: HeaderMap,
-    },
-    Interrupted {
-        status: StatusCode,
-        headers: HeaderMap,
-        error: String,
-    },
-    Buffered(BufferedResponse),
-    HttpError(BufferedResponse),
-}
-
 #[derive(Clone)]
 pub struct HttpTransport {
     proxy: Option<Proxy>,
@@ -411,51 +395,6 @@ impl HttpTransport {
             decoded_bytes: 0,
             done: false,
         })))
-    }
-
-    /// Convenience callback wrapper over [`HttpTransport::open_sse`].
-    pub async fn send_sse<F>(
-        &self,
-        request: HttpRequest,
-        deadline: Option<Instant>,
-        mut on_event: F,
-    ) -> io::Result<SseOutcome>
-    where
-        F: FnMut(StreamEvent<'_>),
-    {
-        match self.open_sse(request, deadline).await? {
-            SseResponse::HttpError(resp) => Ok(SseOutcome::HttpError(resp)),
-            SseResponse::Buffered(resp) => Ok(SseOutcome::Buffered(resp)),
-            SseResponse::Stream(mut stream) => {
-                let mut batch = Vec::new();
-                loop {
-                    batch.clear();
-                    match stream.next_batch(&mut batch).await {
-                        SseReadStep::Events => {
-                            for ev in &batch {
-                                on_event(ev.as_stream_event());
-                            }
-                        }
-                        SseReadStep::Complete => {
-                            return Ok(SseOutcome::Complete {
-                                status: stream.status(),
-                                headers: stream.headers().clone(),
-                            });
-                        }
-                        SseReadStep::Interrupted(error) => {
-                            for ev in &batch {
-                                on_event(ev.as_stream_event());
-                            }
-                            return Ok(SseOutcome::Interrupted {
-                                status: stream.status(),
-                                headers: stream.headers().clone(),
-                                error,
-                            });
-                        }
-                    }
-                }
-            }
-        }
     }
 
     async fn send_head(
@@ -873,7 +812,7 @@ mod tests {
 
     #[tokio::test]
     async fn sse_routes_401_to_http_error_decompresses_gzip_and_enforces_cumulative_budget() {
-        // 401 JSON body on streaming endpoint -> SseOutcome::HttpError (NEVER SseParser)
+        // 401 JSON body on streaming endpoint -> SseResponse::HttpError (NEVER SseParser)
         let body = br#"{"error":{"message":"invalid key sk-test-secret"}}"#;
         let raw_resp = format!(
             "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -884,18 +823,15 @@ mod tests {
         let (base, _task) = spawn_raw_server(raw_resp).await;
         let transport =
             HttpTransport::new(None, Duration::from_secs(5), Duration::from_secs(5)).unwrap();
-        let mut called = false;
         let outcome = transport
-            .send_sse(
+            .open_sse(
                 HttpRequest::new(Method::POST, format!("{base}/sse").parse().unwrap()),
                 None,
-                |_| called = true,
             )
             .await
             .unwrap();
-        assert!(!called);
         match outcome {
-            SseOutcome::HttpError(err_resp) => {
+            SseResponse::HttpError(err_resp) => {
                 assert_eq!(err_resp.status, StatusCode::UNAUTHORIZED);
                 assert_eq!(err_resp.body, body);
             }
@@ -915,15 +851,30 @@ mod tests {
         raw_resp.extend_from_slice(&gz_bytes);
         let (base, _task) = spawn_raw_server(raw_resp).await;
         let mut events = Vec::new();
-        let outcome = transport
-            .send_sse(
+        let mut stream = match transport
+            .open_sse(
                 HttpRequest::new(Method::POST, format!("{base}/sse").parse().unwrap()),
                 None,
-                |ev| events.push((ev.event.map(str::to_owned), ev.data.to_owned())),
             )
             .await
-            .unwrap();
-        assert!(matches!(outcome, SseOutcome::Complete { .. }));
+            .unwrap()
+        {
+            SseResponse::Stream(s) => s,
+            other => panic!("expected Stream, got {other:?}"),
+        };
+        let mut batch = Vec::new();
+        loop {
+            batch.clear();
+            match stream.next_batch(&mut batch).await {
+                SseReadStep::Events => {
+                    for ev in &batch {
+                        events.push((ev.event.clone(), ev.data.clone()));
+                    }
+                }
+                SseReadStep::Complete => break,
+                SseReadStep::Interrupted(err) => panic!("unexpected interrupt: {err}"),
+            }
+        }
         assert_eq!(
             events,
             vec![
@@ -948,20 +899,26 @@ mod tests {
         raw_big.extend_from_slice(&big_bytes);
         let (base_big, _task_big) = spawn_raw_server(raw_big).await;
         let capped = transport.clone().with_max_sse_bytes(256);
-        let outcome = capped
-            .send_sse(
+        let mut capped_stream = match capped
+            .open_sse(
                 HttpRequest::new(Method::POST, format!("{base_big}/sse").parse().unwrap()),
                 None,
-                |_| {},
             )
             .await
-            .unwrap();
-        match outcome {
-            SseOutcome::Interrupted { error, .. } => {
-                assert!(error.contains("budget"), "{error}");
+            .unwrap()
+        {
+            SseResponse::Stream(s) => s,
+            other => panic!("expected Stream, got {other:?}"),
+        };
+        let error = loop {
+            batch.clear();
+            match capped_stream.next_batch(&mut batch).await {
+                SseReadStep::Events => {}
+                SseReadStep::Complete => panic!("expected Interrupted on budget cap"),
+                SseReadStep::Interrupted(error) => break error,
             }
-            other => panic!("expected Interrupted on budget cap, got {other:?}"),
-        }
+        };
+        assert!(error.contains("budget"), "{error}");
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@ const valid = value => Number.isFinite(value) && value >= 0;
 export function eventTime(event) {
   if (event.kind === "file.report_marker" && valid(event.data?.captured_unix_ns)) return event.data.captured_unix_ns;
   if (valid(event.data?.started_unix_ns)) return event.data.started_unix_ns;
+  if (valid(event.timestamp)) return event.timestamp * 1e6;
   return valid(event.observed_unix_ns) ? event.observed_unix_ns : null;
 }
 

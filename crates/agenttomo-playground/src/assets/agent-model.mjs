@@ -4,7 +4,10 @@ import { orderByStart } from "./event-time.mjs";
 const utf8 = new TextEncoder();
 const toMillis = raw => Number.isFinite(raw) ? raw / 1e6 : NaN;
 
-export const capturedTime = event => toMillis(event?.data?.captured_unix_ns ?? event?.observed_unix_ns);
+export const capturedTime = event =>
+  Number.isFinite(event?.timestamp)
+    ? event.timestamp
+    : toMillis(event?.data?.captured_unix_ns ?? event?.observed_unix_ns);
 
 export function elapsedTime(task, start, end = task.finished) {
   const began = capturedTime(start);
@@ -98,7 +101,9 @@ export class AgentModel {
       }
       session.activity = Math.max(session.activity, event.sequence || 0);
     }
-    const observed = toMillis(event.observed_unix_ns ?? d.captured_unix_ns);
+    const observed = Number.isFinite(event.timestamp)
+      ? event.timestamp
+      : toMillis(event.observed_unix_ns ?? d.captured_unix_ns);
     if (task.state === "running" && !task.finished && Number.isFinite(observed)) {
       // A replayed or delayed event must not rewind the live clock.
       task.clockOffset = Math.max(task.clockOffset ?? -Infinity, observed - Date.now());

@@ -1,10 +1,8 @@
-//! Strongly-typed trajectory event contract shared across `box`, future `http`,
-//! and `playground` (zero legacy compatibility shims).
+//! Strongly-typed canonical trajectory data contract shared across `agenttomo-core`,
+//! `agenttomo-http`, `agenttomo-box`, and `agenttomo-playground`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-use crate::fact::Observation;
 
 /// Canonical `agent.*` event kind constants.
 pub mod kind {
@@ -28,22 +26,14 @@ pub mod kind {
     pub const CAPTURE_ERROR: &str = "agent.capture.error";
 }
 
-/// Identifies a task within an observation session.
+/// Identifies a single turn (`task_id`) within a logical conversation (`session_id`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct Scope {
     pub session_id: String,
     pub task_id: String,
 }
 
-/// Observation engine that produced a trajectory task.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SourceMode {
-    Box,
-    Http,
-}
-
-/// Canonical terminal status for `agent.task.finished` and `agent.task.rejected`.
+/// Canonical terminal status for `agent.task.finished`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
@@ -63,59 +53,41 @@ pub enum StepKind {
 
 /// Normalized `agent.message` placement semantics.
 /// `Unknown` defers final-answer inference to completed-task tail checks.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageKind {
     Intermediate,
     Final,
+    #[default]
     Unknown,
 }
 
 /// Whether a tool call is executed locally by the agent or inline by the model provider.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolExecution {
+    #[default]
     Agent,
     ProviderOrNative,
 }
 
 /// Direction in which a tool artifact is observed on the model wire.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolVisibility {
+    #[default]
     ModelOutput,
     ModelInput,
 }
 
 /// Canonical terminal status of a single model invocation (`agent.model.complete`).
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelStatus {
+    #[default]
     Completed,
     Incomplete,
     Failed,
-}
-
-/// Provenance of process-to-agent attribution in `agenttomo-box`.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Association {
-    ExplicitEnvironment,
-    InferredProcessBirth,
-    InferredActiveCall,
-    InheritedExplicit,
-    InheritedInferred,
-    AgentRuntime,
-    ConversationRuntime,
-}
-
-/// Frozen or turn-scoped attribution attached to box process/file/network facts.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Binding {
-    #[serde(flatten)]
-    pub scope: Scope,
-    pub tool_call_id: Option<String>,
-    pub association: Association,
 }
 
 /// Normalized token usage across wire protocols (Responses, Chat Completions, etc.).
@@ -185,24 +157,10 @@ impl PayloadRef {
 pub struct TaskStarted {
     #[serde(flatten)]
     pub scope: Scope,
-    pub source_mode: SourceMode,
+    #[serde(default)]
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_index: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub conversation_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_reset: Option<bool>,
-    pub captured_unix_ns: u128,
-}
-
-/// Typed `agent.task.diagnostic` payload.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct TaskDiagnostic {
-    #[serde(flatten)]
-    pub scope: Scope,
-    pub error: String,
-    pub captured_unix_ns: u128,
 }
 
 /// Typed `agent.task.finished` payload.
@@ -211,111 +169,51 @@ pub struct TaskFinished {
     #[serde(flatten)]
     pub scope: Scope,
     pub status: TaskStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_reset: Option<bool>,
-    pub captured_unix_ns: u128,
 }
 
-/// Typed `agent.task.rejected` payload.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct TaskRejected {
-    #[serde(flatten)]
-    pub scope: Scope,
-    pub status: TaskStatus,
-    pub error: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_reset: Option<bool>,
-    pub captured_unix_ns: u128,
-}
-
-/// Typed `agent.capture.error` payload.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct CaptureError {
-    #[serde(flatten)]
-    pub scope: Scope,
-    pub error: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+/// Correlation context attached to a [`crate::protocol::ModelEvent`] inside an
+/// [`crate::fact::EventRecord`] (flattened into the JSON `data` object alongside
+/// the `ModelEvent` fields).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct EventContext {
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Scope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status_code: Option<u16>,
-    pub captured_unix_ns: u128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_kind: Option<StepKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// Populated only by out-of-band file storage (`FsEventStore`) when a large
+    /// payload is stored in `agent-payloads.bin` or marked `Unavailable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<PayloadRef>,
+    /// Truncated preview written alongside out-of-band `payload` references.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
-impl TaskStarted {
-    pub fn into_observation(self, source: &'static str) -> Observation {
-        Observation::new(
-            source,
-            kind::TASK_STARTED,
-            serde_json::to_value(self).expect("TaskStarted serialization cannot fail"),
-        )
+impl EventContext {
+    pub fn for_scope(scope: Scope) -> Self {
+        Self {
+            scope: Some(scope),
+            ..Self::default()
+        }
+    }
+
+    pub fn has_unavailable_payload(&self) -> bool {
+        matches!(self.payload, Some(PayloadRef::Unavailable { .. }))
     }
 }
 
-impl TaskDiagnostic {
-    pub fn into_observation(self, source: &'static str) -> Observation {
-        Observation::new(
-            source,
-            kind::TASK_DIAGNOSTIC,
-            serde_json::to_value(self).expect("TaskDiagnostic serialization cannot fail"),
-        )
-    }
-}
-
-impl TaskFinished {
-    pub fn into_observation(self, source: &'static str) -> Observation {
-        Observation::new(
-            source,
-            kind::TASK_FINISHED,
-            serde_json::to_value(self).expect("TaskFinished serialization cannot fail"),
-        )
-    }
-}
-
-impl TaskRejected {
-    pub fn into_observation(self, source: &'static str) -> Observation {
-        Observation::new(
-            source,
-            kind::TASK_REJECTED,
-            serde_json::to_value(self).expect("TaskRejected serialization cannot fail"),
-        )
-    }
-}
-
-impl CaptureError {
-    pub fn into_observation(self, source: &'static str) -> Observation {
-        Observation::new(
-            source,
-            kind::CAPTURE_ERROR,
-            serde_json::to_value(self).expect("CaptureError serialization cannot fail"),
-        )
-    }
-}
-
-/// Metadata produced when persisting a [`crate::protocol::ModelEvent`]'s large payload
-/// out of band (e.g., into `agent-payloads.bin`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct SerializedPayload {
-    pub reference: PayloadRef,
-    pub preview: String,
-    pub text_bytes: Option<usize>,
-}
-
-/// A [`crate::protocol::ModelEvent`] correlated with optional task scope, step
-/// identity, protocol identifier, and optional tool binding. Provides the single
-/// canonical JSONL serialization point for model trajectory events.
+/// A [`crate::protocol::ModelEvent`] correlated with its [`EventContext`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundModelEvent {
-    pub scope: Option<Scope>,
-    pub protocol: Option<String>,
-    pub step_id: String,
-    pub step_kind: StepKind,
-    pub tool_call_id: Option<String>,
-    pub captured_unix_ns: u128,
-    pub message_started_unix_ns: Option<u128>,
+    pub context: EventContext,
     pub event: crate::protocol::ModelEvent,
 }
 
@@ -330,285 +228,6 @@ impl BoundModelEvent {
 
     pub fn take_payload(&mut self) -> Option<Value> {
         self.event.take_payload()
-    }
-
-    /// Serialize this correlated event into its canonical `events.jsonl` JSON object.
-    pub fn into_data(
-        self,
-        transport_request_id: u64,
-        request_started_unix_ns: u128,
-        payload_meta: Option<SerializedPayload>,
-    ) -> Value {
-        use crate::protocol::ModelEvent;
-
-        let event_kind = self.event.kind();
-        let mut data = match self.event {
-            ModelEvent::Request {
-                model,
-                stream,
-                parallel_tool_calls,
-                generate,
-                ..
-            } => {
-                let mut map = serde_json::Map::new();
-                if let Some(model) = model {
-                    map.insert("model".into(), model.into());
-                }
-                if let Some(stream) = stream {
-                    map.insert("stream".into(), stream.into());
-                }
-                if let Some(parallel) = parallel_tool_calls {
-                    map.insert("parallel_tool_calls".into(), parallel.into());
-                }
-                if let Some(generate) = generate {
-                    map.insert("generate".into(), generate.into());
-                }
-                Value::Object(map)
-            }
-            ModelEvent::Started {
-                response_id,
-                model,
-                status,
-                status_code,
-                ..
-            } => {
-                let mut map = serde_json::Map::new();
-                if let Some(id) = response_id {
-                    map.insert("response_id".into(), id.into());
-                }
-                if let Some(model) = model {
-                    map.insert("model".into(), model.into());
-                }
-                if let Some(status) = status {
-                    map.insert("status".into(), status.into());
-                }
-                if let Some(code) = status_code {
-                    map.insert("status_code".into(), code.into());
-                }
-                Value::Object(map)
-            }
-            ModelEvent::MessageDelta {
-                response_id,
-                item_id,
-                role,
-                delta,
-                delta_truncated,
-            } => {
-                let mut map = serde_json::Map::new();
-                if let Some(id) = response_id {
-                    map.insert("response_id".into(), id.into());
-                }
-                map.insert("item_id".into(), item_id.into());
-                if let Some(role) = role {
-                    map.insert("role".into(), role.into());
-                }
-                map.insert("delta".into(), delta.into());
-                map.insert("delta_truncated".into(), delta_truncated.into());
-                Value::Object(map)
-            }
-            ModelEvent::Message {
-                response_id,
-                item_id,
-                role,
-                message_kind,
-                phase,
-                finish_reason,
-                ..
-            } => {
-                let mut map = serde_json::Map::new();
-                if let Some(id) = response_id {
-                    map.insert("response_id".into(), id.into());
-                }
-                map.insert("item_id".into(), item_id.into());
-                if let Some(role) = role {
-                    map.insert("role".into(), role.into());
-                }
-                map.insert(
-                    "message_kind".into(),
-                    serde_json::to_value(message_kind).unwrap(),
-                );
-                if let Some(phase) = phase {
-                    map.insert("phase".into(), phase.into());
-                }
-                if let Some(finish) = finish_reason {
-                    map.insert("finish_reason".into(), finish.into());
-                }
-                Value::Object(map)
-            }
-            ModelEvent::Reasoning {
-                response_id,
-                item_id,
-                ..
-            } => {
-                let mut map = serde_json::Map::new();
-                if let Some(id) = response_id {
-                    map.insert("response_id".into(), id.into());
-                }
-                map.insert("item_id".into(), item_id.into());
-                Value::Object(map)
-            }
-            ModelEvent::ToolStarted {
-                response_id,
-                external_call_id,
-                item_id,
-                name,
-                tool_type,
-                execution,
-                visibility,
-            }
-            | ModelEvent::ToolCall {
-                response_id,
-                external_call_id,
-                item_id,
-                name,
-                tool_type,
-                execution,
-                visibility,
-                ..
-            } => {
-                let mut map = serde_json::Map::new();
-                if let Some(id) = response_id {
-                    map.insert("response_id".into(), id.into());
-                }
-                if let Some(external) = external_call_id {
-                    map.insert("external_call_id".into(), external.into());
-                }
-                if let Some(item_id) = item_id {
-                    map.insert("item_id".into(), item_id.into());
-                }
-                map.insert("name".into(), name.into());
-                map.insert("tool_type".into(), tool_type.into());
-                map.insert("execution".into(), serde_json::to_value(execution).unwrap());
-                map.insert(
-                    "visibility".into(),
-                    serde_json::to_value(visibility).unwrap(),
-                );
-                Value::Object(map)
-            }
-            ModelEvent::ToolResult {
-                response_id,
-                external_call_id,
-                item_id,
-                name,
-                tool_type,
-                execution,
-                visibility,
-                ..
-            } => {
-                let mut map = serde_json::Map::new();
-                if let Some(id) = response_id {
-                    map.insert("response_id".into(), id.into());
-                }
-                if let Some(external) = external_call_id {
-                    map.insert("external_call_id".into(), external.into());
-                }
-                if let Some(item_id) = item_id {
-                    map.insert("item_id".into(), item_id.into());
-                }
-                if let Some(name) = name {
-                    map.insert("name".into(), name.into());
-                }
-                if let Some(tool_type) = tool_type {
-                    map.insert("tool_type".into(), tool_type.into());
-                }
-                if let Some(execution) = execution {
-                    map.insert("execution".into(), serde_json::to_value(execution).unwrap());
-                }
-                map.insert(
-                    "visibility".into(),
-                    serde_json::to_value(visibility).unwrap(),
-                );
-                Value::Object(map)
-            }
-            ModelEvent::Complete {
-                response_id,
-                status,
-                usage,
-                error,
-                status_code,
-                ..
-            } => {
-                let mut map = serde_json::Map::new();
-                if let Some(id) = response_id {
-                    map.insert("response_id".into(), id.into());
-                }
-                map.insert("status".into(), serde_json::to_value(status).unwrap());
-                if let Some(usage) = usage {
-                    map.insert("usage".into(), serde_json::to_value(usage).unwrap());
-                }
-                if let Some(error) = error {
-                    map.insert("error".into(), error.into());
-                }
-                if let Some(code) = status_code {
-                    map.insert("status_code".into(), code.into());
-                }
-                Value::Object(map)
-            }
-            ModelEvent::CaptureError {
-                response_id,
-                error,
-                status_code,
-            } => {
-                let mut map = serde_json::Map::new();
-                if let Some(id) = response_id {
-                    map.insert("response_id".into(), id.into());
-                }
-                map.insert("error".into(), error.into());
-                if let Some(code) = status_code {
-                    map.insert("status_code".into(), code.into());
-                }
-                Value::Object(map)
-            }
-        };
-
-        let obj = data.as_object_mut().expect("event data is a JSON object");
-        if let Some(tool_call_id) = self.tool_call_id {
-            obj.insert("tool_call_id".into(), tool_call_id.into());
-        }
-        if let Some(protocol) = self.protocol {
-            obj.insert("protocol".into(), protocol.into());
-        }
-        obj.insert("step_id".into(), self.step_id.into());
-        obj.insert(
-            "step_kind".into(),
-            serde_json::to_value(self.step_kind).unwrap(),
-        );
-        if let Some(scope) = self.scope {
-            obj.insert("task_id".into(), scope.task_id.into());
-            obj.insert("session_id".into(), scope.session_id.into());
-        }
-        obj.insert(
-            "captured_unix_ns".into(),
-            serde_json::json!(self.captured_unix_ns),
-        );
-        obj.insert("transport_request_id".into(), transport_request_id.into());
-        if let Some(message_started) = self.message_started_unix_ns {
-            obj.insert(
-                "message_started_unix_ns".into(),
-                serde_json::json!(message_started),
-            );
-            obj.insert("started_unix_ns".into(), serde_json::json!(message_started));
-            obj.insert("start_source".into(), "proxy_frame_header".into());
-        } else {
-            let started = if event_kind == kind::MODEL_REQUEST {
-                request_started_unix_ns
-            } else {
-                self.captured_unix_ns
-            };
-            obj.insert("started_unix_ns".into(), serde_json::json!(started));
-            obj.insert("start_source".into(), "model_protocol".into());
-        }
-        if let Some(meta) = payload_meta {
-            if let Some(text_bytes) = meta.text_bytes {
-                obj.insert("text_bytes".into(), text_bytes.into());
-            }
-            obj.insert("preview".into(), meta.preview.into());
-            obj.insert(
-                "payload".into(),
-                serde_json::to_value(meta.reference).unwrap(),
-            );
-        }
-        data
     }
 }
 
@@ -640,24 +259,19 @@ mod tests {
 
     #[test]
     fn task_finished_serializes_canonical_status_and_scope() {
-        let obs = TaskFinished {
+        let value = serde_json::to_value(TaskFinished {
             scope: Scope {
                 session_id: "sess-1".into(),
                 task_id: "task-1".into(),
             },
             status: TaskStatus::Completed,
-            exit_code: Some(0),
             error: None,
-            context_reset: None,
-            captured_unix_ns: 42,
-        }
-        .into_observation("agent_launcher");
-        assert_eq!(obs.kind, kind::TASK_FINISHED);
-        assert_eq!(obs.data["session_id"], "sess-1");
-        assert_eq!(obs.data["task_id"], "task-1");
-        assert_eq!(obs.data["status"], "completed");
-        assert_eq!(obs.data["exit_code"], 0);
-        assert!(obs.data.get("error").is_none());
+        })
+        .unwrap();
+        assert_eq!(value["session_id"], "sess-1");
+        assert_eq!(value["task_id"], "task-1");
+        assert_eq!(value["status"], "completed");
+        assert!(value.get("error").is_none());
     }
 
     #[test]
@@ -677,130 +291,5 @@ mod tests {
             unavailable,
             json!({"status":"unavailable","error":"budget"})
         );
-    }
-
-    #[test]
-    fn binding_uses_session_id_and_tool_call_id() {
-        let binding = Binding {
-            scope: Scope {
-                session_id: "s1".into(),
-                task_id: "t1".into(),
-            },
-            tool_call_id: Some("tool-1".into()),
-            association: Association::InferredActiveCall,
-        };
-        let value = serde_json::to_value(&binding).unwrap();
-        assert_eq!(
-            value,
-            json!({
-                "session_id": "s1",
-                "task_id": "t1",
-                "tool_call_id": "tool-1",
-                "association": "inferred_active_call"
-            })
-        );
-    }
-
-    #[test]
-    fn bound_model_event_into_data_emits_canonical_fields_for_http_and_websocket() {
-        use crate::protocol::ModelEvent;
-
-        let scope = Scope {
-            session_id: "sess-1".into(),
-            task_id: "task-1".into(),
-        };
-
-        let request = BoundModelEvent {
-            scope: Some(scope.clone()),
-            protocol: Some("openai.responses".into()),
-            step_id: "step-7".into(),
-            step_kind: StepKind::Llm,
-            tool_call_id: None,
-            captured_unix_ns: 200,
-            message_started_unix_ns: None,
-            event: ModelEvent::Request {
-                model: Some("gpt-5".into()),
-                stream: Some(true),
-                parallel_tool_calls: Some(false),
-                generate: None,
-                body: json!({"model": "gpt-5"}),
-            },
-        };
-        let req_data = request.into_data(7, 100, None);
-        assert_eq!(req_data["session_id"], "sess-1");
-        assert_eq!(req_data["task_id"], "task-1");
-        assert_eq!(req_data["protocol"], "openai.responses");
-        assert_eq!(req_data["step_id"], "step-7");
-        assert_eq!(req_data["step_kind"], "llm");
-        assert_eq!(req_data["transport_request_id"], 7);
-        assert_eq!(req_data["started_unix_ns"], 100);
-        assert_eq!(req_data["captured_unix_ns"], 200);
-        assert_eq!(req_data["start_source"], "model_protocol");
-        assert_eq!(req_data["model"], "gpt-5");
-        assert_eq!(req_data["stream"], true);
-        assert_eq!(req_data["parallel_tool_calls"], false);
-        assert!(req_data.get("generate").is_none());
-
-        let ws_message = BoundModelEvent {
-            scope: Some(scope),
-            protocol: Some("openai.responses".into()),
-            step_id: "step-7-1".into(),
-            step_kind: StepKind::Llm,
-            tool_call_id: Some("tool-9".into()),
-            captured_unix_ns: 500,
-            message_started_unix_ns: Some(450),
-            event: ModelEvent::Message {
-                response_id: Some("resp-1".into()),
-                item_id: "item-1".into(),
-                role: Some("assistant".into()),
-                message_kind: MessageKind::Final,
-                phase: Some("final_answer".into()),
-                finish_reason: Some("stop".into()),
-                text: "hello world".into(),
-            },
-        };
-        let ws_data = ws_message.into_data(
-            7,
-            100,
-            Some(SerializedPayload {
-                reference: PayloadRef::complete_json(64, 12),
-                preview: "hello world".into(),
-                text_bytes: Some(11),
-            }),
-        );
-        assert_eq!(ws_data["tool_call_id"], "tool-9");
-        assert_eq!(ws_data["message_started_unix_ns"], 450);
-        assert_eq!(ws_data["started_unix_ns"], 450);
-        assert_eq!(ws_data["start_source"], "proxy_frame_header");
-        assert_eq!(ws_data["message_kind"], "final");
-        assert_eq!(ws_data["preview"], "hello world");
-        assert_eq!(ws_data["text_bytes"], 11);
-        assert_eq!(
-            ws_data["payload"],
-            json!({"status":"complete","offset":64,"captured_bytes":12,"encoding":"json"})
-        );
-
-        let unscoped = BoundModelEvent {
-            scope: None,
-            protocol: Some("openai.chat_completions".into()),
-            step_id: "step-9".into(),
-            step_kind: StepKind::Llm,
-            tool_call_id: None,
-            captured_unix_ns: 600,
-            message_started_unix_ns: None,
-            event: ModelEvent::Complete {
-                response_id: Some("chatcmpl-1".into()),
-                status: ModelStatus::Completed,
-                usage: None,
-                error: None,
-                status_code: Some(200),
-                detail: None,
-            },
-        }
-        .into_data(9, 550, None);
-        assert!(unscoped.get("session_id").is_none());
-        assert!(unscoped.get("task_id").is_none());
-        assert_eq!(unscoped["protocol"], "openai.chat_completions");
-        assert_eq!(unscoped["status"], "completed");
     }
 }

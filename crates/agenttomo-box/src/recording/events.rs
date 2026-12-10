@@ -1,10 +1,8 @@
 //! Ordered event persistence, with file preview I/O outside the collector loop.
 use super::{Observation, file_preview};
 use crate::collectors::file::Opened;
-use std::{
-    io,
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
+use agenttomo_core::fact::{EventRecord, now_unix_ms};
+use std::io;
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
     sync::mpsc,
@@ -17,22 +15,13 @@ pub(super) enum Content {
 }
 
 struct Pending {
-    observed: u128,
-    elapsed: u128,
+    timestamp: u64,
     content: Content,
 }
 
 pub(super) struct Writer {
     sender: Option<mpsc::Sender<Pending>>,
     task: Option<JoinHandle<io::Result<()>>>,
-    started: Instant,
-}
-
-fn unix_ns() -> io::Result<u128> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .map_err(io::Error::other)
 }
 
 impl Writer {
@@ -44,15 +33,13 @@ impl Writer {
         Self {
             sender: Some(sender),
             task: Some(tokio::spawn(write(receiver, output, previews))),
-            started: Instant::now(),
         }
     }
 
     pub async fn send(&mut self, content: Content) -> io::Result<()> {
         let pending = Pending {
             content,
-            observed: unix_ns()?,
-            elapsed: self.started.elapsed().as_nanos(),
+            timestamp: now_unix_ms(),
         };
         let sender = self
             .sender
@@ -108,13 +95,8 @@ async fn write(
             }
         };
         sequence += 1;
-        let record = agenttomo_core::fact::FactRecord::from_observation(
-            Observation { source, kind, data },
-            sequence,
-            pending.observed,
-            pending.elapsed,
-            unix_ns()?,
-        );
+        let record =
+            EventRecord::custom(sequence, source, kind.into_owned(), pending.timestamp, data);
         let mut bytes = serde_json::to_vec(&record)?;
         bytes.push(b'\n');
         output.write_all(&bytes).await?;
@@ -203,15 +185,13 @@ mod tests {
         for (index, row) in rows.iter().enumerate() {
             assert_eq!(row["sequence"], index + 1);
             assert_eq!(row["data"]["n"], index);
-            assert!(
-                row["recorded_unix_ns"].as_u64().unwrap()
-                    >= row["observed_unix_ns"].as_u64().unwrap()
-            );
+            assert!(row["timestamp"].as_u64().unwrap() > 0);
+            assert!(row.get("observed_unix_ns").is_none());
         }
         assert!(
             rows.windows(2)
-                .all(|pair| pair[0]["monotonic_ns"].as_u64().unwrap()
-                    <= pair[1]["monotonic_ns"].as_u64().unwrap())
+                .all(|pair| pair[0]["timestamp"].as_u64().unwrap()
+                    <= pair[1]["timestamp"].as_u64().unwrap())
         );
         drop(recording);
         std::fs::remove_dir_all(directory).unwrap();

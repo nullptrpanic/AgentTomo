@@ -13,10 +13,10 @@ use agenttomo_core::{
         MessageKind, ModelEvent, ModelProtocol, ModelStatus, StepKind, StreamEnd, StreamEvent,
         ToolExecution, ToolVisibility, Usage,
     },
-    trajectory::{BoundModelEvent, Scope, TaskStatus, kind},
+    trajectory::{BoundModelEvent, Scope, TaskFinished, TaskStarted, TaskStatus},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
@@ -384,24 +384,16 @@ pub fn build_task_started_event(
     scope: &Scope,
     prompt: &str,
     turn_index: Option<u32>,
-    conversation_id: Option<&str>,
 ) -> EventRecord {
-    let mut data = Map::new();
-    data.insert("session_id".into(), scope.session_id.clone().into());
-    data.insert("task_id".into(), scope.task_id.clone().into());
-    data.insert("prompt".into(), prompt.into());
-    if let Some(idx) = turn_index {
-        data.insert("turn_index".into(), idx.into());
-    }
-    if let Some(cid) = conversation_id {
-        data.insert("conversation_id".into(), cid.into());
-    }
-    EventRecord::new(
+    EventRecord::task_started(
         sequence,
         HTTP_SOURCE,
-        kind::TASK_STARTED,
         now_unix_ms(),
-        Value::Object(data),
+        TaskStarted {
+            scope: scope.clone(),
+            prompt: prompt.to_owned(),
+            turn_index,
+        },
     )
 }
 
@@ -412,22 +404,15 @@ pub fn build_task_finished_event(
     status: TaskStatus,
     error: Option<&str>,
 ) -> EventRecord {
-    let mut data = Map::new();
-    data.insert("session_id".into(), scope.session_id.clone().into());
-    data.insert("task_id".into(), scope.task_id.clone().into());
-    data.insert(
-        "status".into(),
-        serde_json::to_value(status).expect("TaskStatus serialization cannot fail"),
-    );
-    if let Some(err) = error {
-        data.insert("error".into(), err.into());
-    }
-    EventRecord::new(
+    EventRecord::task_finished(
         sequence,
         HTTP_SOURCE,
-        kind::TASK_FINISHED,
         now_unix_ms(),
-        Value::Object(data),
+        TaskFinished {
+            scope: scope.clone(),
+            status,
+            error: error.map(str::to_owned),
+        },
     )
 }
 
@@ -546,209 +531,12 @@ fn flush_deltas(
 }
 
 fn bound_event_to_record(bound: BoundModelEvent, sequence: u64) -> EventRecord {
-    let event_kind = bound.kind();
-    let mut map = Map::new();
-
-    if let Some(scope) = bound.scope {
-        map.insert("session_id".into(), scope.session_id.into());
-        map.insert("task_id".into(), scope.task_id.into());
-    }
-    map.insert("step_id".into(), bound.step_id.into());
-    map.insert(
-        "step_kind".into(),
-        serde_json::to_value(bound.step_kind).expect("StepKind serialization cannot fail"),
-    );
-    if let Some(protocol) = bound.protocol {
-        map.insert("protocol".into(), protocol.into());
-    }
-    if let Some(tool_call_id) = bound.tool_call_id {
-        map.insert("tool_call_id".into(), tool_call_id.into());
-    }
-
-    match bound.event {
-        ModelEvent::Request {
-            model,
-            stream,
-            parallel_tool_calls,
-            generate,
-            body,
-        } => {
-            if let Some(model) = model {
-                map.insert("model".into(), model.into());
-            }
-            if let Some(stream) = stream {
-                map.insert("stream".into(), stream.into());
-            }
-            if let Some(parallel) = parallel_tool_calls {
-                map.insert("parallel_tool_calls".into(), parallel.into());
-            }
-            if let Some(generate) = generate {
-                map.insert("generate".into(), generate.into());
-            }
-            map.insert("body".into(), body);
-        }
-        ModelEvent::Message {
-            response_id,
-            item_id,
-            role,
-            message_kind,
-            phase,
-            finish_reason,
-            text,
-        } => {
-            if let Some(id) = response_id {
-                map.insert("response_id".into(), id.into());
-            }
-            map.insert("item_id".into(), item_id.into());
-            if let Some(role) = role {
-                map.insert("role".into(), role.into());
-            }
-            map.insert(
-                "message_kind".into(),
-                serde_json::to_value(message_kind).expect("MessageKind serialization cannot fail"),
-            );
-            if let Some(phase) = phase {
-                map.insert("phase".into(), phase.into());
-            }
-            if let Some(finish) = finish_reason {
-                map.insert("finish_reason".into(), finish.into());
-            }
-            map.insert("text".into(), text.into());
-        }
-        ModelEvent::Reasoning {
-            response_id,
-            item_id,
-            text,
-        } => {
-            if let Some(id) = response_id {
-                map.insert("response_id".into(), id.into());
-            }
-            map.insert("item_id".into(), item_id.into());
-            map.insert("text".into(), text.into());
-        }
-        ModelEvent::ToolCall {
-            response_id,
-            external_call_id,
-            item_id,
-            name,
-            tool_type,
-            execution,
-            visibility,
-            arguments,
-        } => {
-            if let Some(id) = response_id {
-                map.insert("response_id".into(), id.into());
-            }
-            if let Some(ext) = external_call_id {
-                map.insert("external_call_id".into(), ext.into());
-            }
-            if let Some(item_id) = item_id {
-                map.insert("item_id".into(), item_id.into());
-            }
-            map.insert("name".into(), name.into());
-            map.insert("tool_type".into(), tool_type.into());
-            map.insert(
-                "execution".into(),
-                serde_json::to_value(execution).expect("ToolExecution serialization cannot fail"),
-            );
-            map.insert(
-                "visibility".into(),
-                serde_json::to_value(visibility).expect("ToolVisibility serialization cannot fail"),
-            );
-            map.insert("arguments".into(), arguments);
-        }
-        ModelEvent::ToolResult {
-            response_id,
-            external_call_id,
-            item_id,
-            name,
-            tool_type,
-            execution,
-            visibility,
-            output,
-        } => {
-            if let Some(id) = response_id {
-                map.insert("response_id".into(), id.into());
-            }
-            if let Some(ext) = external_call_id {
-                map.insert("external_call_id".into(), ext.into());
-            }
-            if let Some(item_id) = item_id {
-                map.insert("item_id".into(), item_id.into());
-            }
-            if let Some(name) = name {
-                map.insert("name".into(), name.into());
-            }
-            if let Some(tool_type) = tool_type {
-                map.insert("tool_type".into(), tool_type.into());
-            }
-            if let Some(execution) = execution {
-                map.insert(
-                    "execution".into(),
-                    serde_json::to_value(execution)
-                        .expect("ToolExecution serialization cannot fail"),
-                );
-            }
-            map.insert(
-                "visibility".into(),
-                serde_json::to_value(visibility).expect("ToolVisibility serialization cannot fail"),
-            );
-            map.insert("output".into(), output);
-        }
-        ModelEvent::Complete {
-            response_id,
-            status,
-            usage,
-            error,
-            status_code,
-            ..
-        } => {
-            if let Some(id) = response_id {
-                map.insert("response_id".into(), id.into());
-            }
-            map.insert(
-                "status".into(),
-                serde_json::to_value(status).expect("ModelStatus serialization cannot fail"),
-            );
-            if let Some(usage) = usage {
-                map.insert(
-                    "usage".into(),
-                    serde_json::to_value(usage).expect("Usage serialization cannot fail"),
-                );
-            }
-            if let Some(error) = error {
-                map.insert("error".into(), error.into());
-            }
-            if let Some(code) = status_code {
-                map.insert("status_code".into(), code.into());
-            }
-        }
-        ModelEvent::CaptureError {
-            response_id,
-            error,
-            status_code,
-        } => {
-            if let Some(id) = response_id {
-                map.insert("response_id".into(), id.into());
-            }
-            map.insert("error".into(), error.into());
-            if let Some(code) = status_code {
-                map.insert("status_code".into(), code.into());
-            }
-        }
-        ModelEvent::Started { .. }
-        | ModelEvent::MessageDelta { .. }
-        | ModelEvent::ToolStarted { .. } => {
-            unreachable!("filtered out by is_core_agent_event_kind")
-        }
-    }
-
-    EventRecord::new(
+    EventRecord::model(
         sequence,
         HTTP_SOURCE,
-        event_kind,
         now_unix_ms(),
-        Value::Object(map),
+        bound.context,
+        bound.event,
     )
 }
 
@@ -1014,11 +802,28 @@ mod tests {
             Arc::new(MemoryToolTracker::default()),
             events,
         );
-        assert!(records.iter().all(|r| is_core_agent_event_kind(&r.kind)));
-        assert!(!records.iter().any(|r| r.kind == kind::MESSAGE_DELTA));
-        assert!(!records.iter().any(|r| r.kind == kind::MODEL_STARTED));
-        let msg = records.iter().find(|r| r.kind == kind::MESSAGE).unwrap();
-        assert_eq!(msg.data["text"], "half leaked");
+        assert!(records.iter().all(|r| is_core_agent_event_kind(r.kind())));
+        assert!(
+            !records
+                .iter()
+                .any(|r| r.kind() == agenttomo_core::trajectory::kind::MESSAGE_DELTA)
+        );
+        assert!(
+            !records
+                .iter()
+                .any(|r| r.kind() == agenttomo_core::trajectory::kind::MODEL_STARTED)
+        );
+        let msg = records
+            .iter()
+            .find(|r| r.kind() == agenttomo_core::trajectory::kind::MESSAGE)
+            .unwrap();
+        assert!(matches!(
+            &msg.data,
+            agenttomo_core::fact::EventData::Model {
+                event: ModelEvent::Message { text, .. },
+                ..
+            } if text == "half leaked"
+        ));
         assert!(msg.timestamp > 0);
     }
 
@@ -1048,13 +853,7 @@ mod tests {
 
         let mut seq = 1;
         recorder
-            .record(build_task_started_event(
-                seq,
-                &scope,
-                "hello",
-                Some(1),
-                None,
-            ))
+            .record(build_task_started_event(seq, &scope, "hello", Some(1)))
             .await
             .unwrap();
         for rec in build_core_turn_events(
@@ -1084,12 +883,13 @@ mod tests {
             .unwrap();
 
         let loaded = load_run(&dir.0).unwrap();
-        let turns = loaded.materialize_turns();
+        let turns = loaded.turns();
         assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].turn_index, Some(1));
-        assert_eq!(turns[0].messages.len(), 2);
-        assert_eq!(turns[0].messages[0].text, "intermediate AGENT_CANARY_123");
-        assert_eq!(turns[0].messages[1].text, "final AGENT_CANARY_123");
-        assert_eq!(turns[0].tool_calls.len(), 1);
+        assert_eq!(turns[0].turn_index(), Some(1));
+        let msgs = turns[0].messages();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].text, "intermediate AGENT_CANARY_123");
+        assert_eq!(msgs[1].text, "final AGENT_CANARY_123");
+        assert_eq!(turns[0].tool_calls().len(), 1);
     }
 }

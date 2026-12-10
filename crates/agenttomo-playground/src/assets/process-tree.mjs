@@ -49,7 +49,9 @@ export class ProcessTree {
 
   add(event) {
     const data = event.data || {};
-    const time = Number.isFinite(event.monotonic_ns) && event.monotonic_ns >= 0 ? event.monotonic_ns : null;
+    const time = Number.isFinite(event.monotonic_ns) && event.monotonic_ns >= 0
+      ? event.monotonic_ns
+      : (Number.isFinite(event.timestamp) && event.timestamp >= 0 ? event.timestamp * 1e6 : null);
     const node = this.process(data.pid, data.process_instance_id, !String(event.kind).startsWith("network."));
     let description;
     if (creationKinds.has(event.kind) && valid(data.child_pid)) {
