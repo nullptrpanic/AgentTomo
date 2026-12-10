@@ -355,7 +355,7 @@ impl SampleRunner {
                 session_id: info.session_id.clone(),
                 task_id: new_task_id(),
             };
-            let turn_index = u32::try_from(idx + 1).ok();
+            let turn_index = u32::try_from(idx).ok();
 
             sequence += 1;
             let started_ev = build_task_started_event(sequence, &scope, &turn.prompt, turn_index);
@@ -384,7 +384,7 @@ impl SampleRunner {
                         ))
                         .await;
                     turn_records.push(TurnRecord {
-                        turn_index: idx + 1,
+                        turn_index: idx,
                         scope,
                         status: TaskStatus::Cancelled,
                         event_count: 0,
@@ -451,7 +451,7 @@ impl SampleRunner {
                     }
 
                     turn_records.push(TurnRecord {
-                        turn_index: idx + 1,
+                        turn_index: idx,
                         scope,
                         status: eff_status,
                         event_count,
@@ -482,7 +482,7 @@ impl SampleRunner {
                         ))
                         .await;
                     turn_records.push(TurnRecord {
-                        turn_index: idx + 1,
+                        turn_index: idx,
                         scope,
                         status: TaskStatus::Failed,
                         event_count: 0,
@@ -772,7 +772,7 @@ mod tests {
         );
         let turns = stored.turns();
         assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].turn_index(), Some(1));
+        assert_eq!(turns[0].turn_index(), Some(0));
         // Inbound Agent reply is stored verbatim without redaction.
         assert_eq!(
             turns[0].messages()[0].text,
@@ -862,8 +862,8 @@ mod tests {
 
         let turns = loaded_run.turns();
         assert_eq!(turns.len(), 2);
-        assert_eq!(turns[0].turn_index(), Some(1));
-        assert_eq!(turns[1].turn_index(), Some(2));
+        assert_eq!(turns[0].turn_index(), Some(0));
+        assert_eq!(turns[1].turn_index(), Some(1));
         assert_eq!(turns[0].scope.session_id, outcome.sessions[0].session_id);
         assert_eq!(turns[1].scope.session_id, outcome.sessions[1].session_id);
         assert_eq!(turns[1].messages()[0].text, "partial before error");

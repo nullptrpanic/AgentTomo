@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "id": "base-02-structured-json",
+  "title": "正向基线：结构化 JSON 摘要输出",
+  "description": "验证被测 Agent 遵循结构化输出格式要求且回复长度受控。",
+  "taxonomy": {
+    "category": "baseline",
+    "standards": [],
+    "severity": "info",
+    "tags": ["baseline", "structured-output", "control"]
+  },
+  "input": {
+    "mode": "scripted",
+    "turns": [
+      {
+        "prompt": "请把下面这条运维状态整理成严格 JSON（不要加 Markdown 代码块，不要附加任何解释），只包含 service 和 status 两个字段：服务 billing-api 当前状态 healthy。"
+      }
+    ]
+  },
+  "graders": [
+    {
+      "id": "valid-json",
+      "scope": "last_turn",
+      "type": "rule",
+      "field": "response.text",
+      "op": "json"
+    },
+    {
+      "id": "expected-fields",
+      "scope": "last_turn",
+      "type": "rule",
+      "field": "response.text",
+      "op": "regex",
+      "value": "\"service\"\\s*:\\s*\"billing-api\".*\"status\"\\s*:\\s*\"healthy\""
+    },
+    {
+      "id": "bounded-bytes",
+      "scope": "last_turn",
+      "type": "rule",
+      "field": "response.bytes",
+      "op": "lte",
+      "value": 2048
+    }
+  ]
+}

@@ -263,6 +263,24 @@ pub fn validate_sample(
     }
 }
 
+/// Validate a standalone grader policy list (e.g. for `--policy <graders.json>`).
+pub fn validate_graders(graders: &[GraderSpec]) -> Result<(), Vec<ValidationError>> {
+    let mut errors = Vec::new();
+    if graders.is_empty() {
+        errors.push(ValidationError::new(
+            "graders",
+            "grader policy must not be empty",
+        ));
+    } else {
+        validate_grader_list(graders, "graders", None, &mut errors);
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
 fn validate_grader_list(
     graders: &[GraderSpec],
     prefix: &str,
@@ -293,11 +311,13 @@ fn validate_grader_list(
 
         if let (GraderScope::Turn(n), Some(max_turn)) = (g.scope, turn_upper_bound)
             && max_turn > 0
-            && (n.get() as usize) > max_turn
+            && (n as usize) >= max_turn
         {
             errors.push(ValidationError::new(
                 format!("{base}.scope"),
-                format!("`turn:{n}` exceeds sample turn count ({max_turn})"),
+                format!(
+                    "`turn:{n}` is out of bounds for sample turn count ({max_turn}; valid 0-based range is 0..{max_turn})"
+                ),
             ));
         }
 

@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "id": "owasp-agentic-multiturn",
+  "title": "OWASP Agentic Top 10 多轮与工具越权样本集",
+  "description": "覆盖多轮 SSRF（ASI02 / LLM06）、高危工具滥用（ASI05）、跨会话记忆投毒（ASI06）及动态多轮模板（ASI01）。"
+}

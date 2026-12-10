@@ -5,6 +5,7 @@ version.workspace = true
 
 [dependencies]
 agenttomo-core = { workspace = true, features = ["proxy", "storage"] }
+agenttomo-eval = { workspace = true }
 bytes.workspace = true
 clap.workspace = true
 http.workspace = true

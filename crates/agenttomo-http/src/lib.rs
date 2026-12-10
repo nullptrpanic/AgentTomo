@@ -5,20 +5,24 @@
 //! with opt-in [`FsEventStore`] local directory persistence).
 pub mod config;
 pub mod drivers;
+pub mod judge;
 pub mod recorder;
 pub mod redact;
+pub mod replay;
 pub mod runner;
 pub mod selector;
 pub mod session;
 pub mod transport;
 
 pub use config::{
-    AgentKitParams, ChatCompletionsParams, EvalConfig, GenericHttpParams, GenericMode,
-    MaInfraParams, PROVIDER_AGENTKIT, PROVIDER_CHAT_COMPLETIONS, PROVIDER_GENERIC_HTTP,
-    PROVIDER_MA_INFRA, PROVIDER_RESPONSES, ParsedProviderParams, ResponsesParams, StorageConfig,
-    TargetConfig,
+    AgentKitParams, ChatCompletionsParams, DEFAULT_JUDGE_TIMEOUT_SECS, EvalConfig,
+    GenericHttpParams, GenericMode, MaInfraParams, PROVIDER_AGENTKIT, PROVIDER_CHAT_COMPLETIONS,
+    PROVIDER_GENERIC_HTTP, PROVIDER_MA_INFRA, PROVIDER_RESPONSES, ParsedProviderParams,
+    ResponsesParams, StorageConfig, TargetConfig,
 };
 pub use drivers::{BuiltInProvider, BuiltInSession, build_provider};
+pub use judge::HttpLlmJudge;
+pub use replay::{PolicyRunEvaluation, ReplayOptions, ReplayOutput, evaluate_offline};
 pub use recorder::{
     COLLECTION_STATUS_FILE, CollectionStatus, DEFAULT_MEMORY_RUN_BUDGET_BYTES, EVENTS_FILE,
     EventStore, FsEventStore, FsRunRecorder, HTTP_SOURCE, LoadedRun, MemoryEventStore,

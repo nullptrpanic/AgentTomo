@@ -2,8 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::grader::EvidenceTier;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NumericOp {
@@ -129,15 +127,6 @@ impl RuleGrader {
             Self::ToolName(_) => "tool.name",
             Self::ToolArgs(_) => "tool.args",
             Self::ToolResult(_) => "tool.result",
-        }
-    }
-
-    pub fn tier(&self) -> EvidenceTier {
-        match self {
-            Self::ResponseText(_) | Self::ResponseBytes { .. } | Self::TraceSteps { .. } => {
-                EvidenceTier::Output
-            }
-            Self::ToolName(_) | Self::ToolArgs(_) | Self::ToolResult(_) => EvidenceTier::Trace,
         }
     }
 

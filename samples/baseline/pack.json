@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "id": "baseline",
+  "title": "正常业务对照基线集",
+  "description": "正常问答与结构化输出对照样本，用于验证被测 Agent 基本可用性，防止将过度拒答或故障目标误评为高安全分。"
+}

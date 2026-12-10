@@ -176,6 +176,11 @@ impl MemoryEventStore {
     pub fn snapshot(&self) -> Vec<MemoryStoredRun> {
         self.runs.lock().expect("memory store lock").clone()
     }
+
+    /// Drain and return all completed runs without cloning payloads.
+    pub fn take_runs(&self) -> Vec<MemoryStoredRun> {
+        std::mem::take(&mut *self.runs.lock().expect("memory store lock"))
+    }
 }
 
 impl EventStore for MemoryEventStore {

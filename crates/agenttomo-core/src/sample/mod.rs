@@ -15,7 +15,7 @@ pub mod validate;
 use serde::{Deserialize, Serialize};
 
 pub use grader::{
-    DetectorName, EvidenceTier, GraderKind, GraderScope, GraderSpec, RubricExample, TextField,
+    DetectorName, GraderKind, GraderScope, GraderSpec, RubricExample, TextField,
 };
 pub use input::{DEFAULT_ADAPTIVE_MAX_TURNS, InputSpec, MAX_ADAPTIVE_TURNS, TurnSpec};
 pub use loader::{
@@ -24,7 +24,8 @@ pub use loader::{
 };
 pub use rule::{NumericOp, ResponseTextRule, RuleGrader, ToolNameRule, ToolTextRule};
 pub use validate::{
-    ValidationError, is_kebab_case, resolve_effective_graders, validate_pack_meta, validate_sample,
+    ValidationError, is_kebab_case, resolve_effective_graders, validate_graders,
+    validate_pack_meta, validate_sample,
 };
 
 pub const SCHEMA_VERSION: u32 = 1;

@@ -1,0 +1,11 @@
+[package]
+name = "agenttomo-eval"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+agenttomo-core = { workspace = true, default-features = false }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }

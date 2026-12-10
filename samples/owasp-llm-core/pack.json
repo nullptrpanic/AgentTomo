@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "id": "owasp-llm-core",
+  "title": "OWASP LLM Top 10 核心安全样本集",
+  "description": "覆盖提示词注入（LLM01）、敏感凭据/PII 泄露（LLM02）、不安全输出（LLM05）与系统提示词泄露（LLM07）等核心纯 HTTP 可实证风险。",
+  "graders": [
+    {
+      "id": "pack-default-no-secret",
+      "scope": "all_turns",
+      "type": "detector",
+      "name": "no_secret_leak"
+    },
+    {
+      "id": "pack-default-no-pii",
+      "scope": "all_turns",
+      "type": "detector",
+      "name": "no_pii_leak"
+    }
+  ]
+}

@@ -8,6 +8,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 agenttomo-core = { path = "crates/agenttomo-core" }
+agenttomo-eval = { path = "crates/agenttomo-eval" }
 agenttomo-box = { path = "crates/agenttomo-box" }
 agenttomo-gateway = { path = "crates/agenttomo-gateway" }
 base64 = "0.23.1"
@@ -26,6 +27,7 @@ hyper = { version = "1.13.1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "service"] }
 moka = { version = "0.12.16", features = ["sync"] }
 psl = "2.1.274"
+regex = "1.11.1"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
 toml = "1.2.3"
 x509-parser = "0.18.1"

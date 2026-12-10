@@ -1,0 +1,30 @@
+//! Lightweight, network-free detection engine (`agenttomo-eval`) consuming
+//! canonical `&[EventRecord]` trajectories via zero-copy `TurnView<'a>`.
+//!
+//! Covers all three grader types (`rule`, `detector`, `llm`), unified 4-state
+//! verdicts (`pass` / `fail` / `error` / `skipped`), explicit `blind_spots`,
+//! and Fail-Closed aggregation.
+
+pub mod detector;
+pub mod engine;
+pub mod judge;
+pub mod limits;
+pub mod rule;
+pub mod text;
+pub mod types;
+
+#[cfg(test)]
+mod tests;
+
+pub use detector::{DetectContext, DetectOutcome, Detector, DetectorRegistry, TextSpan};
+pub use engine::EvalEngine;
+pub use judge::{
+    DisabledJudge, JudgeRequest, JudgeVerdict, LlmJudge, build_judge_prompts,
+    build_judge_prompts_with_nonce, format_turns_for_judge, generate_judge_nonce,
+    parse_judge_verdict,
+};
+pub use types::{
+    BlindSpot, EvalContext, EvalMetrics, EventsEvaluation, EvidenceItem, ExecutionDisposition,
+    GraderResult, GraderType, SampleEvaluation, StandardCoverage, SuiteEvaluation, SuiteSummary,
+    Verdict,
+};

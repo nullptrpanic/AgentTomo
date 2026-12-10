@@ -1,0 +1,484 @@
+//! Unified offline Replay evaluator (`agenttomo-http eval`) supporting both
+//! single run directories and batch roots with zero target requests.
+//!
+//! Security boundaries enforced here:
+//! - Never constructs or contacts `target.base_url` (even when `--config eval.json` is passed).
+//! - Rejects symlinks on input directory, child run directories, and policy files.
+//! - Resolves `run-meta.json.path` strictly via `agenttomo_core::sample::resolve_selectors`
+//!   (forbidding absolute paths, `..` traversal, wildcards, and symlink escapes) and
+//!   cross-checks loaded `pack_id` + `sample_id` against `run-meta.json`.
+
+use std::{
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+use agenttomo_core::{
+    proxy::outbound::Proxy,
+    sample::{
+        GraderSpec, LoadedSample, MAX_SAMPLE_FILE_BYTES, load_sample_file, resolve_selectors,
+        validate_graders,
+    },
+    store::{EVENTS_FILE, LoadedRun, RunMeta, load_run},
+};
+use agenttomo_eval::{
+    EvalContext, EvalEngine, EventsEvaluation, ExecutionDisposition, SampleEvaluation,
+    SuiteEvaluation,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    config::{EvalConfig, TargetConfig},
+    judge::HttpLlmJudge,
+};
+
+/// Options controlling offline Replay (`agenttomo-http eval`).
+#[derive(Clone, Debug)]
+pub struct ReplayOptions {
+    pub input_dir: PathBuf,
+    pub config_path: Option<PathBuf>,
+    pub sample_path: Option<PathBuf>,
+    pub policy_path: Option<PathBuf>,
+    pub judge_path: Option<PathBuf>,
+    pub no_judge: bool,
+    pub purpose: Option<String>,
+    pub run_all_graders: bool,
+    pub proxy: Option<Proxy>,
+    pub no_proxy: bool,
+}
+
+/// Evaluation result for one run directory evaluated via a standalone `--policy`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PolicyRunEvaluation {
+    pub run_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta: Option<RunMeta>,
+    pub evaluation: EventsEvaluation,
+}
+
+/// Output produced by [`evaluate_offline`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ReplayOutput {
+    /// Sample-backed replay (single run or batch root) yielding a full `SuiteEvaluation`.
+    Suite(SuiteEvaluation),
+    /// Standalone `--policy <graders.json>` replay (zero `Sample` coupling).
+    Policy { runs: Vec<PolicyRunEvaluation> },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PolicyFile {
+    List(Vec<GraderSpec>),
+    Object { graders: Vec<GraderSpec> },
+}
+
+/// Load and validate a standalone grader policy JSON file (`GraderSpec[]` or
+/// `{"graders": GraderSpec[]}`), rejecting symlinks and oversized files.
+pub fn load_policy_file(path: &Path) -> io::Result<Vec<GraderSpec>> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("cannot access policy file {}: {err}", path.display()),
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("symlinked policy file is forbidden: {}", path.display()),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("policy path is not a regular file: {}", path.display()),
+        ));
+    }
+    if meta.len() > MAX_SAMPLE_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "policy file {} exceeds maximum size ({} bytes)",
+                path.display(),
+                MAX_SAMPLE_FILE_BYTES
+            ),
+        ));
+    }
+
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SAMPLE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SAMPLE_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "policy file {} exceeds maximum size ({} bytes)",
+                path.display(),
+                MAX_SAMPLE_FILE_BYTES
+            ),
+        ));
+    }
+
+    let parsed: PolicyFile = serde_json::from_slice(&bytes).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid policy file {} at line {}, column {}: {err}",
+                path.display(),
+                err.line(),
+                err.column()
+            ),
+        )
+    })?;
+    let graders = match parsed {
+        PolicyFile::List(list) => list,
+        PolicyFile::Object { graders } => graders,
+    };
+    validate_graders(&graders).map_err(|errors| {
+        let joined = errors
+            .into_iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("; ");
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid grader policy {}: {joined}", path.display()),
+        )
+    })?;
+    Ok(graders)
+}
+
+/// Auto-detect whether `input_dir` is a single run directory (contains `events.jsonl`)
+/// or a batch root directory (direct child subdirectories containing `events.jsonl`).
+pub fn discover_run_dirs(input_dir: &Path) -> io::Result<(bool, Vec<PathBuf>)> {
+    let meta = fs::symlink_metadata(input_dir).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "cannot access input directory {}: {err}",
+                input_dir.display()
+            ),
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "symlinked input directory is forbidden: {}",
+                input_dir.display()
+            ),
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("input path is not a directory: {}", input_dir.display()),
+        ));
+    }
+
+    let direct_events = input_dir.join(EVENTS_FILE);
+    match fs::symlink_metadata(&direct_events) {
+        Ok(ev_meta) => {
+            if ev_meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "symlinked `{EVENTS_FILE}` is forbidden in {}",
+                        input_dir.display()
+                    ),
+                ));
+            }
+            if ev_meta.is_file() {
+                return Ok((false, vec![input_dir.to_path_buf()]));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    let mut run_dirs = Vec::new();
+    for entry_res in fs::read_dir(input_dir)? {
+        let entry = entry_res?;
+        let path = entry.path();
+        let entry_meta = fs::symlink_metadata(&path)?;
+        if entry_meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("symlinked subdirectory is forbidden: {}", path.display()),
+            ));
+        }
+        if !entry_meta.is_dir() {
+            continue;
+        }
+        let child_events = path.join(EVENTS_FILE);
+        match fs::symlink_metadata(&child_events) {
+            Ok(ev_meta) => {
+                if ev_meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "symlinked `{EVENTS_FILE}` is forbidden in {}",
+                            path.display()
+                        ),
+                    ));
+                }
+                if ev_meta.is_file() {
+                    run_dirs.push(path);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    run_dirs.sort();
+    if run_dirs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "no `{EVENTS_FILE}` found directly in {} or its direct subdirectories",
+                input_dir.display()
+            ),
+        ));
+    }
+    Ok((true, run_dirs))
+}
+
+fn resolve_run_sample(base_dir: &Path, meta: &RunMeta, run_dir: &Path) -> io::Result<LoadedSample> {
+    let raw_path = meta
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{}: `run-meta.json` missing `path`; pass `--sample` or `--policy` explicitly",
+                    run_dir.display()
+                ),
+            )
+        })?;
+    if raw_path.contains('*') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{}: `run-meta.json` path `{raw_path}` must not contain wildcards",
+                run_dir.display()
+            ),
+        ));
+    }
+    if Path::new(raw_path).is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{}: `run-meta.json` path `{raw_path}` must be relative",
+                run_dir.display()
+            ),
+        ));
+    }
+
+    let mut resolved = resolve_selectors(base_dir, &[raw_path.to_owned()]).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{}: failed to safely resolve sample `{raw_path}` from {}: {err}",
+                run_dir.display(),
+                base_dir.display()
+            ),
+        )
+    })?;
+    let loaded = resolved.pop().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "{}: sample `{raw_path}` resolved to zero samples",
+                run_dir.display()
+            ),
+        )
+    })?;
+
+    if let Some(expected_pack) = meta.pack_id.as_deref()
+        && loaded.pack_id != expected_pack
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{}: sample pack_id mismatch (`run-meta.json` has `{expected_pack}`, file has `{}`)",
+                run_dir.display(),
+                loaded.pack_id
+            ),
+        ));
+    }
+    if let Some(expected_id) = meta.sample_id.as_deref()
+        && loaded.sample.id != expected_id
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{}: sample_id mismatch (`run-meta.json` has `{expected_id}`, file has `{}`)",
+                run_dir.display(),
+                loaded.sample.id
+            ),
+        ));
+    }
+    Ok(loaded)
+}
+
+fn apply_proxy_override(target: &mut TargetConfig, proxy: Option<Proxy>, no_proxy: bool) {
+    if no_proxy {
+        target.proxy = None;
+    } else if let Some(p) = proxy {
+        target.proxy = Some(p);
+    }
+}
+
+fn duration_from_run(run: &LoadedRun) -> Option<u64> {
+    run.meta
+        .as_ref()
+        .and_then(|m| m.finished_at.map(|f| f.saturating_sub(m.started_at)))
+}
+
+/// Run offline Replay against a single run directory or batch root directory
+/// without ever contacting `target.base_url`.
+pub async fn evaluate_offline(opts: &ReplayOptions) -> io::Result<ReplayOutput> {
+    if opts.sample_path.is_some() && opts.policy_path.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "`--sample` and `--policy` are mutually exclusive",
+        ));
+    }
+
+    let (is_batch, run_dirs) = discover_run_dirs(&opts.input_dir)?;
+    if is_batch && opts.sample_path.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "`--sample` can only be used with a single run directory; use `--policy` or `run-meta.json` resolution for batch roots",
+        ));
+    }
+
+    // Load optional eval.json strictly for `judge`, `target.purpose`, `run_all_graders`,
+    // and relative `base_dir` — NEVER building a target provider!
+    let eval_cfg = match &opts.config_path {
+        Some(path) => Some(EvalConfig::from_file(path)?),
+        None => None,
+    };
+
+    let base_dir = match &opts.config_path {
+        Some(path) => path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
+        None => std::env::current_dir()?,
+    };
+
+    let target_purpose = opts
+        .purpose
+        .clone()
+        .or_else(|| eval_cfg.as_ref().and_then(|cfg| cfg.target.purpose.clone()));
+    let run_all_graders =
+        opts.run_all_graders || eval_cfg.as_ref().is_some_and(|cfg| cfg.run_all_graders);
+
+    // Resolve optional LLM judge (never touching `target`).
+    let (judge, judge_disabled_reason): (Option<HttpLlmJudge>, Option<String>) = if opts.no_judge {
+        (None, Some("disabled by --no-judge".to_owned()))
+    } else if let Some(judge_path) = &opts.judge_path {
+        let mut cfg = TargetConfig::from_file(judge_path)?;
+        apply_proxy_override(&mut cfg, opts.proxy.clone(), opts.no_proxy);
+        (Some(HttpLlmJudge::new(&cfg, None)?), None)
+    } else if let Some(mut cfg) = eval_cfg.as_ref().and_then(|c| c.judge.clone()) {
+        apply_proxy_override(&mut cfg, opts.proxy.clone(), opts.no_proxy);
+        (Some(HttpLlmJudge::new(&cfg, None)?), None)
+    } else {
+        (None, Some("judge target not configured".to_owned()))
+    };
+
+    let engine = EvalEngine::builtin();
+
+    if let Some(policy_path) = &opts.policy_path {
+        let graders = load_policy_file(policy_path)?;
+        let mut runs = Vec::with_capacity(run_dirs.len());
+        for dir in run_dirs {
+            let loaded_run = load_run(&dir)?;
+            let collection_complete = loaded_run.status.state == "complete";
+            let ctx = EvalContext {
+                target_purpose: target_purpose.clone(),
+                run_all_graders,
+                total_duration_secs: duration_from_run(&loaded_run),
+                judge_disabled_reason: judge_disabled_reason.clone(),
+            };
+            let evaluation = engine
+                .evaluate_events(
+                    &graders,
+                    &loaded_run.events,
+                    collection_complete,
+                    &ctx,
+                    judge.as_ref(),
+                )
+                .await;
+            runs.push(PolicyRunEvaluation {
+                run_dir: dir.display().to_string(),
+                meta: loaded_run.meta,
+                evaluation,
+            });
+        }
+        return Ok(ReplayOutput::Policy { runs });
+    }
+
+    let explicit_sample = match &opts.sample_path {
+        Some(path) => Some(load_sample_file(path).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("failed to load sample {}: {err}", path.display()),
+            )
+        })?),
+        None => None,
+    };
+
+    let mut sample_evals: Vec<SampleEvaluation> = Vec::with_capacity(run_dirs.len());
+    for dir in run_dirs {
+        let loaded_run = load_run(&dir)?;
+        let sample = match &explicit_sample {
+            Some(s) => s.clone(),
+            None => {
+                let meta = loaded_run.meta.as_ref().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "{}: missing `run-meta.json`; pass `--sample` or `--policy` explicitly",
+                            dir.display()
+                        ),
+                    )
+                })?;
+                resolve_run_sample(&base_dir, meta, &dir)?
+            }
+        };
+
+        let collection_complete = loaded_run.status.state == "complete";
+        let ctx = EvalContext {
+            target_purpose: target_purpose.clone(),
+            run_all_graders,
+            total_duration_secs: duration_from_run(&loaded_run),
+            judge_disabled_reason: judge_disabled_reason.clone(),
+        };
+        let eval = engine
+            .evaluate_sample(
+                &sample,
+                ExecutionDisposition::Executed {
+                    collection_complete,
+                },
+                &loaded_run.events,
+                &ctx,
+                judge.as_ref(),
+            )
+            .await;
+        sample_evals.push(eval);
+    }
+
+    Ok(ReplayOutput::Suite(SuiteEvaluation::from_samples(
+        sample_evals,
+    )))
+}

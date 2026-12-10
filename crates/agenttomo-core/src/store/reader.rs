@@ -7,7 +7,7 @@
 //!   bounds + `MAX_CONTENT` cap on `agent-payloads.bin`.
 //! - Never silently falls back to truncated `preview` when an out-of-band payload
 //!   is `Unavailable`; `has_unavailable_payload()` stays `true` so graders emit
-//!   `inconclusive`.
+//!   `error` (Fail-Closed).
 use super::{COLLECTION_STATUS_FILE, EVENTS_FILE, PAYLOAD_FILE, RUN_META_FILE, RunMeta};
 use crate::{
     fact::{EventData, EventRecord},

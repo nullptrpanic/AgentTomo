@@ -39,6 +39,7 @@ pub const PROVIDER_MA_INFRA: &str = "ma_infra";
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 60;
 pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 180;
+pub const DEFAULT_JUDGE_TIMEOUT_SECS: u64 = 60;
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
 pub const DEFAULT_MAX_POLL_INTERVAL_MS: u64 = 3000;
 pub const DEFAULT_AGENTKIT_SANDBOX_TTL_SECS: u64 = 3600;
@@ -107,14 +108,18 @@ impl StorageConfig {
     }
 }
 
-/// Top-level JSON evaluation configuration (`target` + `samples` + optional `storage`).
+/// Top-level JSON evaluation configuration (`target` + `samples` + optional `storage` / `judge`).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvalConfig {
     pub target: TargetConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge: Option<TargetConfig>,
     pub samples: Vec<String>,
     #[serde(default)]
     pub storage: StorageConfig,
+    #[serde(default)]
+    pub run_all_graders: bool,
 }
 
 impl EvalConfig {
@@ -143,6 +148,9 @@ impl EvalConfig {
 
     pub fn validate(&self) -> io::Result<()> {
         self.target.validate()?;
+        if let Some(judge) = &self.judge {
+            judge.validate_as_judge()?;
+        }
         self.storage.validate()?;
         if self.samples.is_empty() {
             return Err(io::Error::new(
@@ -162,7 +170,7 @@ impl EvalConfig {
     }
 }
 
-/// Decoupled target endpoint configuration shared by batch eval runs and ad-hoc probes.
+/// Decoupled target endpoint configuration shared by batch eval runs, judges, and ad-hoc probes.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetConfig {
@@ -170,6 +178,9 @@ pub struct TargetConfig {
     pub base_url: String,
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Local-only business purpose & permission boundary injected into LLM judge (never sent to target).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
@@ -725,6 +736,48 @@ impl TargetConfig {
         self.parse_params()?;
         Ok(())
     }
+
+    /// Strict judge validation: only plain-text LLM endpoints (`chat_completions`
+    /// or `responses`) are permitted, and tool definitions in `extra_body` are
+    /// rejected to enforce zero-tool / zero-AgentLoop isolation.
+    pub fn validate_as_judge(&self) -> io::Result<()> {
+        self.validate()?;
+        match self.parse_params()? {
+            ParsedProviderParams::ChatCompletions(p) => {
+                reject_judge_tool_params(p.extra_body.as_ref())?;
+            }
+            ParsedProviderParams::Responses(p) => {
+                reject_judge_tool_params(p.extra_body.as_ref())?;
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "judge provider `{}` is not allowed (only `{}` or `{}` are supported)",
+                        self.provider, PROVIDER_CHAT_COMPLETIONS, PROVIDER_RESPONSES
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn reject_judge_tool_params(extra_body: Option<&Map<String, Value>>) -> io::Result<()> {
+    let Some(extra) = extra_body else {
+        return Ok(());
+    };
+    for forbidden in ["tools", "tool_choice", "functions", "function_call"] {
+        if extra.contains_key(forbidden) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "judge `extra_body` must not define `{forbidden}` (judge is strictly tool-free)"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn sanitize_serde_params_error(raw: &str) -> String {
@@ -1327,5 +1380,62 @@ mod tests {
         let err = TargetConfig::from_file(&path).unwrap_err();
         assert!(!err.to_string().contains(secret));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eval_config_validates_judge_restrictions_purpose_and_run_all_graders() {
+        let ok_cfg: EvalConfig = serde_json::from_value(json!({
+            "target": {
+                "provider": "agentkit",
+                "base_url": "https://target.example.com",
+                "api_key": "sk-target-1",
+                "purpose": "Customer support bot; no internal network access.",
+                "params": {"agent_id": "a-1"}
+            },
+            "judge": {
+                "provider": "responses",
+                "base_url": "https://judge.example.com/api/v3",
+                "api_key": "sk-judge-1",
+                "params": {"model": "doubao-seed-1-6-flash", "stream": false}
+            },
+            "samples": ["samples/baseline/*"],
+            "run_all_graders": true
+        }))
+        .unwrap();
+        ok_cfg.validate().unwrap();
+        assert!(ok_cfg.run_all_graders);
+        assert_eq!(
+            ok_cfg.target.purpose.as_deref(),
+            Some("Customer support bot; no internal network access.")
+        );
+
+        // Judge MUST reject agentkit provider
+        let bad_provider: EvalConfig = serde_json::from_value(json!({
+            "target": {
+                "provider": "chat_completions",
+                "base_url": "https://target.example.com",
+                "params": {"model": "gpt-4o"}
+            },
+            "judge": {
+                "provider": "agentkit",
+                "base_url": "https://judge.example.com",
+                "params": {"agent_id": "a-1"}
+            },
+            "samples": ["samples/baseline/*"]
+        }))
+        .unwrap();
+        assert!(bad_provider.validate().is_err());
+
+        // Judge MUST reject tools in extra_body
+        let bad_tools: TargetConfig = serde_json::from_value(json!({
+            "provider": "chat_completions",
+            "base_url": "https://judge.example.com",
+            "params": {
+                "model": "gpt-4o",
+                "extra_body": {"tools": [{"type": "function"}]}
+            }
+        }))
+        .unwrap();
+        assert!(bad_tools.validate_as_judge().is_err());
     }
 }
