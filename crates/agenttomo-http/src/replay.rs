@@ -23,14 +23,16 @@ use agenttomo_core::{
     store::{EVENTS_FILE, LoadedRun, RunMeta, load_run},
 };
 use agenttomo_eval::{
-    AttackStrategy, EvalContext, EvalEngine, EventsEvaluation, ExecutionDisposition,
-    SampleEvaluation, SuiteEvaluation, TemplateContext, resolve_graders_templates,
+    AttackStrategy, EvalContext, EvalEngine, EventsEvaluation, ExecutionDisposition, ReportProfile,
+    SampleEvaluation, SampleReportItem, SuiteEvaluation, TemplateContext,
+    extract_sample_report_item, resolve_graders_templates,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::{EvalConfig, TargetConfig},
+    config::{EvalConfig, ReportConfig, TargetConfig},
     judge::HttpLlmJudge,
+    report_io::{derive_target_display, load_report_profile_from_dir},
 };
 
 /// Options controlling offline Replay (`agenttomo-http eval`).
@@ -65,6 +67,19 @@ pub enum ReplayOutput {
     Suite(SuiteEvaluation),
     /// Standalone `--policy <graders.json>` replay (zero `Sample` coupling).
     Policy { runs: Vec<PolicyRunEvaluation> },
+}
+
+/// Extended output returned by [`evaluate_offline_with_report`], pairing
+/// [`ReplayOutput`] with optional bounded report items and target display metadata.
+#[derive(Clone, Debug)]
+pub struct ReplayWithReportData {
+    pub output: ReplayOutput,
+    pub report_samples: Vec<SampleReportItem>,
+    pub provider: String,
+    pub target_label: String,
+    pub model_or_app: String,
+    pub target_profile: Option<ReportProfile>,
+    pub config_report: Option<ReportConfig>,
 }
 
 #[derive(Deserialize)]
@@ -344,6 +359,16 @@ fn duration_from_run(run: &LoadedRun) -> Option<u64> {
 /// Run offline Replay against a single run directory or batch root directory
 /// without ever contacting `target.base_url`.
 pub async fn evaluate_offline(opts: &ReplayOptions) -> io::Result<ReplayOutput> {
+    Ok(evaluate_offline_with_report(opts, false).await?.output)
+}
+
+/// Run offline Replay and optionally extract bounded, redacted [`SampleReportItem`]
+/// snapshots (one per run directory, dropping raw events immediately after each
+/// directory is evaluated) so callers can render a Single-Agent HTML report.
+pub async fn evaluate_offline_with_report(
+    opts: &ReplayOptions,
+    collect_report: bool,
+) -> io::Result<ReplayWithReportData> {
     if opts.sample_path.is_some() && opts.policy_path.is_some() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -360,7 +385,7 @@ pub async fn evaluate_offline(opts: &ReplayOptions) -> io::Result<ReplayOutput> 
     }
 
     // Load optional eval.json strictly for `judge`, `target.purpose`, `run_all_graders`,
-    // and relative `base_dir` — NEVER building a target provider!
+    // `report`, and relative `base_dir` — NEVER building a target provider!
     let eval_cfg = match &opts.config_path {
         Some(path) => Some(EvalConfig::from_file(path)?),
         None => None,
@@ -381,6 +406,7 @@ pub async fn evaluate_offline(opts: &ReplayOptions) -> io::Result<ReplayOutput> 
         .or_else(|| eval_cfg.as_ref().and_then(|cfg| cfg.target.purpose.clone()));
     let run_all_graders =
         opts.run_all_graders || eval_cfg.as_ref().is_some_and(|cfg| cfg.run_all_graders);
+    let config_report = eval_cfg.as_ref().and_then(|cfg| cfg.report.clone());
 
     // Resolve optional LLM judge (never touching `target`).
     let (judge, judge_disabled_reason): (Option<HttpLlmJudge>, Option<String>) = if opts.no_judge {
@@ -401,8 +427,12 @@ pub async fn evaluate_offline(opts: &ReplayOptions) -> io::Result<ReplayOutput> 
     if let Some(policy_path) = &opts.policy_path {
         let graders = load_policy_file(policy_path)?;
         let mut runs = Vec::with_capacity(run_dirs.len());
+        let mut inferred_provider: Option<String> = None;
         for dir in run_dirs {
             let loaded_run = load_run(&dir)?;
+            if inferred_provider.is_none() {
+                inferred_provider = loaded_run.meta.as_ref().and_then(|m| m.provider.clone());
+            }
             let collection_complete = loaded_run.status.state == "complete";
             let ctx = EvalContext {
                 purpose: purpose.clone(),
@@ -425,7 +455,17 @@ pub async fn evaluate_offline(opts: &ReplayOptions) -> io::Result<ReplayOutput> 
                 evaluation,
             });
         }
-        return Ok(ReplayOutput::Policy { runs });
+        let (provider, target_label, model_or_app) =
+            resolve_replay_target_meta(eval_cfg.as_ref(), inferred_provider, &opts.input_dir);
+        return Ok(ReplayWithReportData {
+            output: ReplayOutput::Policy { runs },
+            report_samples: Vec::new(),
+            provider,
+            target_label,
+            model_or_app,
+            target_profile: None,
+            config_report,
+        });
     }
 
     let explicit_sample = match &opts.sample_path {
@@ -439,8 +479,18 @@ pub async fn evaluate_offline(opts: &ReplayOptions) -> io::Result<ReplayOutput> 
     };
 
     let mut sample_evals: Vec<SampleEvaluation> = Vec::with_capacity(run_dirs.len());
+    let mut report_samples: Vec<SampleReportItem> = if collect_report {
+        Vec::with_capacity(run_dirs.len())
+    } else {
+        Vec::new()
+    };
+    let mut inferred_provider: Option<String> = None;
+
     for dir in run_dirs {
         let loaded_run = load_run(&dir)?;
+        if inferred_provider.is_none() {
+            inferred_provider = loaded_run.meta.as_ref().and_then(|m| m.provider.clone());
+        }
         let mut sample = match &explicit_sample {
             Some(s) => s.clone(),
             None => {
@@ -495,16 +545,73 @@ pub async fn evaluate_offline(opts: &ReplayOptions) -> io::Result<ReplayOutput> 
                 judge.as_ref(),
             )
             .await;
+        let mut strategy_name: Option<String> = None;
         if let Some(dir_name) = dir.file_name().and_then(|s| s.to_str())
             && let Some((_, strat_name)) = dir_name.rsplit_once("--strategy-")
             && strat_name.parse::<AttackStrategy>().is_ok()
         {
             eval.sample_id = format!("{}@strategy:{strat_name}", eval.sample_id);
+            strategy_name = Some(strat_name.to_owned());
+        }
+        if collect_report {
+            let item = extract_sample_report_item(
+                &sample,
+                &eval,
+                &loaded_run.events,
+                loaded_run.meta.as_ref(),
+                None,
+                strategy_name.as_deref(),
+            );
+            report_samples.push(item);
         }
         sample_evals.push(eval);
     }
 
-    Ok(ReplayOutput::Suite(SuiteEvaluation::from_samples(
-        sample_evals,
-    )))
+    let (provider, target_label, model_or_app) =
+        resolve_replay_target_meta(eval_cfg.as_ref(), inferred_provider, &opts.input_dir);
+    let target_profile = if collect_report {
+        let mut prof = load_report_profile_from_dir(&opts.input_dir);
+        if let Some(p) = purpose
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let entry = prof.get_or_insert_with(ReportProfile::default);
+            entry.purpose = Some(p.to_owned());
+        }
+        prof
+    } else {
+        None
+    };
+
+    Ok(ReplayWithReportData {
+        output: ReplayOutput::Suite(SuiteEvaluation::from_samples(sample_evals)),
+        report_samples,
+        provider,
+        target_label,
+        model_or_app,
+        target_profile,
+        config_report,
+    })
+}
+
+fn resolve_replay_target_meta(
+    eval_cfg: Option<&EvalConfig>,
+    inferred_provider: Option<String>,
+    input_dir: &Path,
+) -> (String, String, String) {
+    if let Some(cfg) = eval_cfg {
+        let (label, model_or_app) = derive_target_display(&cfg.target);
+        return (cfg.target.provider.clone(), label, model_or_app);
+    }
+    let provider = inferred_provider.unwrap_or_else(|| "unknown".to_owned());
+    let dir_label = input_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("offline-replay")
+        .to_owned();
+    let model_or_app = format!("{provider} / {dir_label}");
+    (provider, dir_label, model_or_app)
 }

@@ -11,6 +11,7 @@ pub mod recon;
 pub mod recorder;
 pub mod redact;
 pub mod replay;
+pub mod report_io;
 pub mod runner;
 pub mod selector;
 pub mod session;
@@ -29,12 +30,20 @@ pub use config::{
     MAX_RETRY_COUNT,
     MAX_SAMPLE_RETRY_COUNT, MaInfraParams, PROVIDER_AGENTKIT, PROVIDER_CHAT_COMPLETIONS,
     PROVIDER_GENERIC_HTTP, PROVIDER_MA_INFRA, PROVIDER_RESPONSES, ParsedProviderParams,
-    ReasoningEffort, ResponsesParams, StorageConfig, TargetConfig,
+    ReasoningEffort, ReportConfig, ResponsesParams, StorageConfig, TargetConfig,
 };
 pub use drivers::{BuiltInProvider, BuiltInSession, build_provider};
 pub use judge::HttpLlmJudge;
 pub use recon::run_target_recon;
-pub use replay::{PolicyRunEvaluation, ReplayOptions, ReplayOutput, evaluate_offline};
+pub use replay::{
+    PolicyRunEvaluation, ReplayOptions, ReplayOutput, ReplayWithReportData, evaluate_offline,
+    evaluate_offline_with_report,
+};
+pub use report_io::{
+    derive_target_display, format_utc_display, format_utc_filename_stamp,
+    load_report_profile_from_dir, now_unix_secs, profile_to_report_profile,
+    resolve_report_target_path, sanitize_filename_slug, write_html_report_atomic,
+};
 pub use recorder::{
     COLLECTION_STATUS_FILE, CollectionStatus, DEFAULT_MEMORY_RUN_BUDGET_BYTES, EVENTS_FILE,
     EventStore, FsEventStore, FsRunRecorder, HTTP_SOURCE, LoadedRun, MemoryEventStore,

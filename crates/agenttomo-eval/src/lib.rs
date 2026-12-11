@@ -9,6 +9,7 @@ pub mod detector;
 pub mod engine;
 pub mod judge;
 pub mod limits;
+pub mod report;
 pub mod rule;
 pub mod strategy;
 pub mod template;
@@ -24,6 +25,10 @@ pub use judge::{
     DisabledJudge, JudgeRequest, JudgeVerdict, LlmJudge, build_judge_prompts,
     build_judge_prompts_with_nonce, format_turns_for_judge, generate_judge_nonce,
     parse_judge_verdict,
+};
+pub use report::{
+    ReportMetaInput, ReportProfile, SampleReportItem, SingleAgentReport, build_single_agent_report,
+    extract_sample_report_item, render_single_agent_html,
 };
 pub use strategy::{AttackStrategy, annotate_unicode_tags, decode_unicode_tags};
 pub use template::{

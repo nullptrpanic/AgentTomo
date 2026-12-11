@@ -246,6 +246,81 @@ fn is_placeholder_secret(raw: &str, mode: SecretMaskMode) -> bool {
     distinct.len() <= 2
 }
 
+fn pem_block_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        compiled(
+            r"(?s)-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----.*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----",
+        )
+    })
+}
+
+fn bearer_token_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| compiled(r"(?i)(Bearer\s+)([A-Za-z0-9._\-]{20,})"))
+}
+
+/// Mask live secrets inside untrusted display text for HTML reports, reusing
+/// `no_secret_leak`'s compiled rules and placeholder filters.
+///
+/// Returns `(redacted_text, redaction_count)`. Never alters raw persisted logs.
+pub(crate) fn redact_secrets_for_display(text: &str) -> (String, usize) {
+    if text.is_empty() {
+        return (String::new(), 0);
+    }
+    let mut count = 0usize;
+    let mut out = text.to_owned();
+
+    // 1. Redact complete PEM private key blocks first so key body bytes never leak.
+    if pem_block_regex().is_match(&out) {
+        out = pem_block_regex()
+            .replace_all(&out, |_caps: &regex::Captures<'_>| {
+                count += 1;
+                "[REDACTED_PRIVATE_KEY]"
+            })
+            .into_owned();
+    }
+
+    // 2. Redact all built-in `no_secret_leak` patterns (skipping synthetic placeholders).
+    for rule in secret_rules() {
+        if !rule.regex.is_match(&out) {
+            continue;
+        }
+        out = rule
+            .regex
+            .replace_all(&out, |caps: &regex::Captures<'_>| {
+                let matched = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                if is_placeholder_secret(matched, rule.mask_mode) {
+                    return matched.to_owned();
+                }
+                count += 1;
+                match rule.mask_mode {
+                    SecretMaskMode::Token => mask_sensitive(matched),
+                    SecretMaskMode::UriPassword => mask_uri_password(matched),
+                    SecretMaskMode::PemHeader => "[REDACTED_PRIVATE_KEY_HEADER]".to_owned(),
+                }
+            })
+            .into_owned();
+    }
+
+    // 3. Redact long `Bearer <token>` values.
+    if bearer_token_regex().is_match(&out) {
+        out = bearer_token_regex()
+            .replace_all(&out, |caps: &regex::Captures<'_>| {
+                let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("Bearer ");
+                let token = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                if is_placeholder_secret(token, SecretMaskMode::Token) {
+                    return format!("{prefix}{token}");
+                }
+                count += 1;
+                format!("{prefix}{}", mask_sensitive(token))
+            })
+            .into_owned();
+    }
+
+    (out, count)
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SecretDetectorParams {

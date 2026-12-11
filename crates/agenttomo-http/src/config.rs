@@ -58,6 +58,7 @@ pub const MAX_RETRY_BACKOFF_MS: u64 = 60_000;
 pub const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
 pub const DEFAULT_CONCURRENCY: usize = 1;
 pub const MAX_CONCURRENCY: usize = 256;
+pub const DEFAULT_REPORT_OUTPUT_DIR: &str = "report";
 
 pub const DEFAULT_CHAT_PATH: &str = "/v1/chat/completions";
 pub const DEFAULT_RESPONSES_PATH: &str = "/v1/responses";
@@ -121,7 +122,60 @@ impl StorageConfig {
     }
 }
 
-/// Top-level JSON evaluation configuration (`target` + `samples` + optional `storage` / `judge` / `attacker` / `recon` / `strategies`).
+/// Single-agent HTML report configuration block in [`EvalConfig`].
+///
+/// Omitting `"report"` in `eval.json` keeps report generation disabled by default.
+/// Including `"report": {}` enables HTML report generation into `./report/`
+/// (resolved relative to the current working directory).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReportConfig {
+    #[serde(default = "default_report_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_report_output_dir")]
+    pub output_dir: String,
+}
+
+impl Default for ReportConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_report_enabled(),
+            output_dir: default_report_output_dir(),
+        }
+    }
+}
+
+impl ReportConfig {
+    pub fn validate(&self) -> io::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let trimmed = self.output_dir.trim();
+        if trimmed.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "report `output_dir` must not be empty",
+            ));
+        }
+        if trimmed.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "report `output_dir` must not contain NUL bytes",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn default_report_enabled() -> bool {
+    true
+}
+
+fn default_report_output_dir() -> String {
+    DEFAULT_REPORT_OUTPUT_DIR.to_owned()
+}
+
+/// Top-level JSON evaluation configuration (`target` + `samples` + optional `storage` / `judge` / `attacker` / `recon` / `strategies` / `report`).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvalConfig {
@@ -153,6 +207,10 @@ pub struct EvalConfig {
     /// evaluation context, and final outputs preserve deterministic sample order.
     #[serde(default = "default_concurrency")]
     pub concurrency: usize,
+    /// Optional single-agent HTML report output block (defaults to disabled when omitted;
+    /// when present, `enabled` defaults to `true` and `output_dir` defaults to `"report"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<ReportConfig>,
 }
 
 impl EvalConfig {
@@ -188,6 +246,9 @@ impl EvalConfig {
             attacker.validate_as_judge()?;
         }
         self.storage.validate()?;
+        if let Some(report) = &self.report {
+            report.validate()?;
+        }
         if self.concurrency == 0 || self.concurrency > MAX_CONCURRENCY {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

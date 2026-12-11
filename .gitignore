@@ -17,3 +17,6 @@ Cargo.lock
 /samples/*
 !/samples/README.md
 !/samples/baseline/
+
+# Default generated HTML report output directory.
+/report/

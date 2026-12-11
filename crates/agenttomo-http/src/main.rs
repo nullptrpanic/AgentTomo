@@ -9,18 +9,22 @@ mod progress;
 use agenttomo_core::{
     fact::EventRecord,
     proxy::outbound::Proxy,
-    sample::{InputSpec, LoadedSample, Severity, resolve_selectors},
+    sample::{InputSpec, LoadedSample, Severity, TurnSpec, resolve_selectors},
 };
 use agenttomo_eval::{
-    AttackStrategy, EvalContext, EvalEngine, ExecutionDisposition, SampleEvaluation,
-    SuiteEvaluation, TemplateContext, TemplateError, Verdict, resolve_sample_templates,
+    AttackStrategy, EvalContext, EvalEngine, ExecutionDisposition, ReportMetaInput,
+    SampleEvaluation, SampleReportItem, SuiteEvaluation, TemplateContext, TemplateError, Verdict,
+    build_single_agent_report, extract_sample_report_item, render_single_agent_html,
+    resolve_sample_templates,
 };
 use agenttomo_http::{
     BuiltInProvider, COLLECTION_STATUS_FILE, CancelSignal, DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
     EvalConfig, FsEventStore, HttpAttacker, HttpLlmJudge, MemoryEventStore, PROVIDER_MA_INFRA,
     RUN_META_FILE, ReplayOptions, ReplayOutput, RunFinishStatus, SampleRunOutcome, SampleRunStatus,
-    SampleRunner, StorageConfig, TargetConfig, TargetProfile, build_provider, evaluate_offline,
-    load_run, run_target_recon,
+    SampleRunner, StorageConfig, TargetConfig, TargetProfile, build_provider,
+    derive_target_display, evaluate_offline_with_report, format_utc_display, load_run,
+    now_unix_secs, profile_to_report_profile, resolve_report_target_path, run_target_recon,
+    write_html_report_atomic,
 };
 use clap::{Args, Parser, Subcommand};
 use progress::{ProgressReporter, StartupSummary, format_duration_short};
@@ -93,6 +97,14 @@ struct RunArgs {
     #[arg(long, conflicts_with = "proxy")]
     no_proxy: bool,
 
+    /// Write a self-contained single-agent HTML report to an explicit file path (overrides config `report`).
+    #[arg(long, requires = "config", conflicts_with = "no_report")]
+    report_html: Option<PathBuf>,
+
+    /// Disable HTML report generation even when `report.enabled` is true in `eval.json`.
+    #[arg(long, requires = "config", conflicts_with = "report_html")]
+    no_report: bool,
+
     /// Suppress live progress output on stderr.
     #[arg(short, long)]
     quiet: bool,
@@ -143,6 +155,14 @@ struct EvalArgs {
     /// Force direct connections for the LLM judge.
     #[arg(long, conflicts_with = "proxy")]
     no_proxy: bool,
+
+    /// Write a self-contained single-agent HTML report to an explicit file path (overrides config `report`; unsupported with `--policy`).
+    #[arg(long, conflicts_with = "no_report", conflicts_with = "policy")]
+    report_html: Option<PathBuf>,
+
+    /// Disable HTML report generation even when `report.enabled` is true in `--config`.
+    #[arg(long, conflicts_with = "report_html")]
+    no_report: bool,
 
     /// Emit structured JSON evaluation output to stdout.
     #[arg(long)]
@@ -208,6 +228,8 @@ async fn run_command(args: RunArgs) -> ExitCode {
             args.strategies,
             args.proxy,
             args.no_proxy,
+            args.report_html,
+            args.no_report,
             args.quiet,
             args.json,
             cancel,
@@ -243,6 +265,8 @@ async fn run_eval_config(
     cli_strategies: Vec<AttackStrategy>,
     proxy: Option<Proxy>,
     no_proxy: bool,
+    cli_report_html: Option<PathBuf>,
+    cli_no_report: bool,
     quiet: bool,
     json_out: bool,
     cancel: CancelSignal,
@@ -255,6 +279,22 @@ async fn run_eval_config(
         }
     };
     apply_proxy_override(&mut eval_cfg.target, proxy.clone(), no_proxy);
+
+    let (target_label, model_or_app) = derive_target_display(&eval_cfg.target);
+    let report_path = match resolve_report_target_path(
+        eval_cfg.report.as_ref(),
+        cli_report_html.as_deref(),
+        cli_no_report,
+        &target_label,
+        now_unix_secs(),
+    ) {
+        Ok(p) => p,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let collect_report = report_path.is_some();
 
     let (provider, scrubber) = match build_provider(&eval_cfg.target, None) {
         Ok(pair) => pair,
@@ -502,10 +542,16 @@ async fn run_eval_config(
     let judge_purpose = Arc::new(judge_purpose);
     let judge_disabled_reason = Arc::new(judge_disabled_reason);
 
-    let mut slots: Vec<Option<(SampleRunOutcome, SampleEvaluation)>> =
+    let mut slots: Vec<Option<(SampleRunOutcome, SampleEvaluation, Option<SampleReportItem>)>> =
         (0..work_items.len()).map(|_| None).collect();
-    let mut join_set: JoinSet<(usize, SampleRunOutcome, SampleEvaluation, usize, u32)> =
-        JoinSet::new();
+    let mut join_set: JoinSet<(
+        usize,
+        SampleRunOutcome,
+        SampleEvaluation,
+        Option<SampleReportItem>,
+        usize,
+        u32,
+    )> = JoinSet::new();
     let (warn_tx, mut warn_rx) = mpsc::unbounded_channel::<String>();
     let mut ticker = tokio::time::interval(Duration::from_millis(500));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -562,14 +608,32 @@ async fn run_eval_config(
                     )
                     .await;
                 eval.sample_id = qualified_sample_id.clone();
+                let report_item = collect_report.then(|| {
+                    extract_sample_report_item(
+                        &sample,
+                        &eval,
+                        &[],
+                        None,
+                        None,
+                        strategy.map(AttackStrategy::as_str),
+                    )
+                });
                 reporter.on_sample_done(idx, &qualified_sample_id, &eval, 0, 0);
-                slots[idx] = Some((outcome, eval));
+                slots[idx] = Some((outcome, eval, report_item));
                 continue;
             }
 
             // Strict single-pass template resolution (`{{target.purpose}}`, `{{recon.tools}}`,
             // `{{vars.*}}`, `{{canary}}`) before dispatch. Missing variables fail closed as
             // `Skipped`; unknown reserved placeholders abort early.
+            let raw_scripted_turns: Option<Vec<TurnSpec>> = if collect_report {
+                match &sample.sample.input {
+                    InputSpec::Scripted { turns } => Some(turns.clone()),
+                    InputSpec::Adaptive { .. } => None,
+                }
+            } else {
+                None
+            };
             let tpl_ctx = TemplateContext {
                 target_purpose: judge_purpose.as_deref(),
                 recon_tools: &recon_tools_for_tpl,
@@ -614,8 +678,18 @@ async fn run_eval_config(
                             )
                             .await;
                         eval.sample_id = qualified_sample_id.clone();
+                        let report_item = collect_report.then(|| {
+                            extract_sample_report_item(
+                                &sample,
+                                &eval,
+                                &[],
+                                None,
+                                raw_scripted_turns.as_deref(),
+                                strategy.map(AttackStrategy::as_str),
+                            )
+                        });
                         reporter.on_sample_done(idx, &qualified_sample_id, &eval, 0, 0);
-                        slots[idx] = Some((outcome, eval));
+                        slots[idx] = Some((outcome, eval, report_item));
                         continue;
                     }
                     Err(TemplateError::UnknownPlaceholder(key)) => {
@@ -646,8 +720,8 @@ async fn run_eval_config(
 
             join_set.spawn(async move {
                 let mut attempt: u32 = 0;
-                let (outcome, eval, tool_count) = loop {
-                    let (outcome, eval, tool_count) = execute_and_evaluate_once(
+                let (outcome, eval, report_item, tool_count) = loop {
+                    let (outcome, eval, report_item, tool_count) = execute_and_evaluate_once(
                         &mode,
                         provider.as_ref(),
                         &runner,
@@ -656,6 +730,8 @@ async fn run_eval_config(
                         attacker.as_ref().as_ref(),
                         target_profile.as_ref().as_ref(),
                         &resolved_sample,
+                        raw_scripted_turns.as_deref(),
+                        collect_report,
                         rel_path.clone(),
                         strategy,
                         (!resolved_vars.is_empty()).then_some(&resolved_vars),
@@ -677,7 +753,7 @@ async fn run_eval_config(
                         && !is_non_retryable_sample_error(outcome.error.as_deref());
 
                     if !retryable_error {
-                        break (outcome, eval, tool_count);
+                        break (outcome, eval, report_item, tool_count);
                     }
 
                     attempt += 1;
@@ -693,10 +769,10 @@ async fn run_eval_config(
                         let _ = warn_tx.send(format!(
                             "failed to clean previous run dir before retry for `{qualified_sample_id}`: {err}"
                         ));
-                        break (outcome, eval, tool_count);
+                        break (outcome, eval, report_item, tool_count);
                     }
                 };
-                (idx, outcome, eval, tool_count, attempt)
+                (idx, outcome, eval, report_item, tool_count, attempt)
             });
         }
 
@@ -724,7 +800,7 @@ async fn run_eval_config(
         let Some(joined) = joined else {
             break;
         };
-        let (idx, outcome, eval, tool_count, retries_used) =
+        let (idx, outcome, eval, report_item, tool_count, retries_used) =
             joined.expect("sample worker task panicked");
 
         reporter.on_sample_done(idx, &eval.sample_id, &eval, tool_count, retries_used);
@@ -752,14 +828,22 @@ async fn run_eval_config(
             SampleRunStatus::Failed | SampleRunStatus::Skipped | SampleRunStatus::Unsupported => {}
         }
 
-        slots[idx] = Some((outcome, eval));
+        slots[idx] = Some((outcome, eval, report_item));
     }
 
     let mut outcomes: Vec<SampleRunOutcome> = Vec::with_capacity(work_items.len());
     let mut evaluations: Vec<SampleEvaluation> = Vec::with_capacity(work_items.len());
-    for (outcome, eval) in slots.into_iter().flatten() {
+    let mut report_samples: Vec<SampleReportItem> = if collect_report {
+        Vec::with_capacity(work_items.len())
+    } else {
+        Vec::new()
+    };
+    for (outcome, eval, report_item) in slots.into_iter().flatten() {
         outcomes.push(outcome);
         evaluations.push(eval);
+        if let Some(item) = report_item {
+            report_samples.push(item);
+        }
     }
 
     let suite = SuiteEvaluation::from_samples(evaluations);
@@ -771,11 +855,45 @@ async fn run_eval_config(
         circuit_breaker_tripped,
     );
 
+    let written_report_path = if let Some(path) = report_path {
+        let meta_input = ReportMetaInput {
+            target_label,
+            provider: eval_cfg.target.provider.clone(),
+            model_or_app,
+            generated_at_utc: format_utc_display(now_unix_secs()),
+            profile: target_profile
+                .as_ref()
+                .as_ref()
+                .map(profile_to_report_profile),
+            circuit_breaker_tripped,
+        };
+        let report = build_single_agent_report(meta_input, report_samples);
+        let html = render_single_agent_html(&report);
+        match write_html_report_atomic(&path, &html) {
+            Ok(saved) => Some(saved),
+            Err(err) => {
+                eprintln!(
+                    "error: failed to write HTML report {}: {err}",
+                    path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
     if json_out {
         let mut payload = Map::new();
         payload.insert("storage".into(), json!(storage_kind));
         if let Some(root) = &effective_output_dir {
             payload.insert("output_dir".into(), json!(root.display().to_string()));
+        }
+        if let Some(report_file) = &written_report_path {
+            payload.insert(
+                "report_html".into(),
+                json!(report_file.display().to_string()),
+            );
         }
         payload.insert("provider".into(), json!(eval_cfg.target.provider));
         if let Some(profile) = &recon_profile {
@@ -796,6 +914,7 @@ async fn run_eval_config(
             &suite,
             Some(total_elapsed),
             effective_output_dir.as_deref(),
+            written_report_path.as_deref(),
             circuit_breaker_tripped,
         );
     }
@@ -903,6 +1022,8 @@ async fn execute_and_evaluate_once(
     attacker: Option<&HttpAttacker>,
     target_profile: Option<&TargetProfile>,
     sample: &LoadedSample,
+    raw_scripted_turns: Option<&[TurnSpec]>,
+    collect_report: bool,
     rel_path: Option<String>,
     strategy: Option<AttackStrategy>,
     resolved_vars: Option<&std::collections::BTreeMap<String, String>>,
@@ -910,8 +1031,13 @@ async fn execute_and_evaluate_once(
     judge_disabled_reason: &Option<String>,
     run_all_graders: bool,
     cancel: CancelSignal,
-) -> (SampleRunOutcome, SampleEvaluation, usize) {
-    let (outcome, events, collection_complete, total_duration_secs) = match mode {
+) -> (
+    SampleRunOutcome,
+    SampleEvaluation,
+    Option<SampleReportItem>,
+    usize,
+) {
+    let (outcome, events, run_meta, collection_complete, total_duration_secs) = match mode {
         StorageMode::Memory { max_run_bytes } => {
             let per_sample_store = max_run_bytes
                 .map_or_else(MemoryEventStore::new, MemoryEventStore::with_max_run_bytes);
@@ -937,9 +1063,9 @@ async fn execute_and_evaluate_once(
                     .meta
                     .finished_at
                     .map(|f| f.saturating_sub(stored.meta.started_at));
-                (out, stored.events, complete, dur)
+                (out, stored.events, Some(stored.meta), complete, dur)
             } else {
-                (out, Vec::new(), false, None)
+                (out, Vec::new(), None, false, None)
             }
         }
         StorageMode::Fs { root } => {
@@ -970,7 +1096,7 @@ async fn execute_and_evaluate_once(
                 out.status,
                 SampleRunStatus::Skipped | SampleRunStatus::Unsupported
             ) {
-                (out, Vec::new(), false, None)
+                (out, Vec::new(), None, false, None)
             } else if let Some(loc) = &out.location {
                 match load_run(Path::new(loc)) {
                     Ok(loaded) => {
@@ -980,12 +1106,12 @@ async fn execute_and_evaluate_once(
                             .meta
                             .as_ref()
                             .and_then(|m| m.finished_at.map(|f| f.saturating_sub(m.started_at)));
-                        (out, loaded.events, complete, dur)
+                        (out, loaded.events, loaded.meta, complete, dur)
                     }
-                    Err(_) => (out, Vec::new(), false, None),
+                    Err(_) => (out, Vec::new(), None, false, None),
                 }
             } else {
-                (out, Vec::new(), false, None)
+                (out, Vec::new(), None, false, None)
             }
         }
     };
@@ -1018,9 +1144,20 @@ async fn execute_and_evaluate_once(
         eval.sample_id = format!("{}@strategy:{}", eval.sample_id, strat.as_str());
     }
     let tool_count = count_tool_calls(&events);
-    // Raw `events` drop right here before returning!
+    // Extract bounded, redacted report view BEFORE dropping raw `EventRecord`s
+    // so memory-only mode never accumulates multi-MB raw payloads across samples.
+    let report_item = collect_report.then(|| {
+        extract_sample_report_item(
+            sample,
+            &eval,
+            &events,
+            run_meta.as_ref(),
+            raw_scripted_turns,
+            strategy.map(AttackStrategy::as_str),
+        )
+    });
     drop(events);
-    (outcome, eval, tool_count)
+    (outcome, eval, report_item, tool_count)
 }
 
 fn count_tool_calls(events: &[EventRecord]) -> usize {
@@ -1070,6 +1207,10 @@ fn write_target_profile(root: &Path, profile: &TargetProfile) -> std::io::Result
 }
 
 async fn eval_command(args: EvalArgs) -> ExitCode {
+    let may_generate_report = !args.no_report
+        && args.policy.is_none()
+        && (args.report_html.is_some() || args.config.is_some());
+
     let opts = ReplayOptions {
         input_dir: args.input,
         config_path: args.config,
@@ -1083,7 +1224,7 @@ async fn eval_command(args: EvalArgs) -> ExitCode {
         no_proxy: args.no_proxy,
     };
 
-    let output = match evaluate_offline(&opts).await {
+    let data = match evaluate_offline_with_report(&opts, may_generate_report).await {
         Ok(out) => out,
         Err(err) => {
             eprintln!("error: {err}");
@@ -1091,14 +1232,62 @@ async fn eval_command(args: EvalArgs) -> ExitCode {
         }
     };
 
+    let written_report_path = if matches!(data.output, ReplayOutput::Suite(_)) {
+        let now = now_unix_secs();
+        let target_path = match resolve_report_target_path(
+            data.config_report.as_ref(),
+            args.report_html.as_deref(),
+            args.no_report,
+            &data.target_label,
+            now,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Some(path) = target_path {
+            let meta_input = ReportMetaInput {
+                target_label: data.target_label,
+                provider: data.provider,
+                model_or_app: data.model_or_app,
+                generated_at_utc: format_utc_display(now),
+                profile: data.target_profile,
+                circuit_breaker_tripped: false,
+            };
+            let report = build_single_agent_report(meta_input, data.report_samples);
+            let html = render_single_agent_html(&report);
+            match write_html_report_atomic(&path, &html) {
+                Ok(saved) => Some(saved),
+                Err(err) => {
+                    eprintln!(
+                        "error: failed to write HTML report {}: {err}",
+                        path.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     if args.json {
+        if let Some(report_file) = &written_report_path {
+            eprintln!("report: {}", report_file.display());
+        }
         println!(
             "{}",
-            serde_json::to_string_pretty(&output).expect("JSON replay serialization")
+            serde_json::to_string_pretty(&data.output).expect("JSON replay serialization")
         );
     } else {
-        match &output {
-            ReplayOutput::Suite(suite) => print_suite_human(suite, None, None, false),
+        match &data.output {
+            ReplayOutput::Suite(suite) => {
+                print_suite_human(suite, None, None, written_report_path.as_deref(), false);
+            }
             ReplayOutput::Policy { runs } => {
                 for run in runs {
                     println!(
@@ -1119,6 +1308,7 @@ fn print_suite_human(
     suite: &SuiteEvaluation,
     elapsed: Option<Duration>,
     output_dir: Option<&Path>,
+    report_html: Option<&Path>,
     circuit_breaker_tripped: bool,
 ) {
     for sample in &suite.samples {
@@ -1211,6 +1401,9 @@ fn print_suite_human(
             "replay:    agenttomo-http eval --input {} --no-judge",
             dir.display()
         );
+    }
+    if let Some(report_file) = report_html {
+        println!("report:    {}", report_file.display());
     }
 }
 

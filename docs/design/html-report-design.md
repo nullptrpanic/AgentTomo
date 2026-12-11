@@ -1,6 +1,6 @@
 # 单 Agent 浅色 HTML 安全评估报告设计方案
 
-> 状态：待评审（评审通过后再拆任务实现）
+> 状态：已定稿（已通过真实数据交互 Demo 确认，按本方案实施）
 > 范围：单 Agent 体检报告（一个 Agent 输出一份独立单文件 HTML）；不含双 Agent 对比、Markdown/SARIF 导出与静态修复建议库。
 
 ---
@@ -132,14 +132,8 @@ SingleAgentReport
         ├── turn_index, session_id_short, is_new_session
         ├── status, duration_ms, usage, error
         ├── prompt (本轮实际输入)
-        ├── reasoning: Vec<String>          // 思维链（有则折叠展示）
-        ├── tool_calls: Vec<ToolCallReportItem>
-        │   ├── index (1-based), name, call_id
-        │   ├── status: Completed | MissingResult | OrphanResult
-        │   ├── arguments_pretty: Option<DisplayText>   // 美化 JSON + 脱敏 + 截断
-        │   └── output_pretty: Option<DisplayText>      // 美化 JSON/文本 + 脱敏 + 截断
-        ├── messages: Vec<TurnMessageItem>  // message_kind (interim/final/unknown), text
-        └── capture_errors: Vec<String>
+        ├── tool_call_count: usize
+        └── trace_items: Vec<TraceItem>     // 严格按事件发生顺序串联：Reasoning / Message / ToolCall(含入出参配对) / CaptureError
 ```
 
 > **内存模式防 OOM 关键设计**：`agenttomo-http run` 在内存模式下每跑完一条样本，会在释放原始 `Vec<EventRecord>` **之前**即时提取已脱敏且单字段 ≤ `32 KiB` 的 `SampleReportItem` 快照，绝不把整批原始大事件流滞留在内存里。
@@ -158,36 +152,34 @@ SingleAgentReport
   - 严重等级：`严重`（红）、`高危`（橙红）、`中危`（琥珀）、`低危`（蓝）、`基线`（青灰）
 - **排版与打印**：系统无衬线字体 + 等宽代码块（`ui-monospace`），内置 `@media print` 规则（隐藏筛选工具栏、优化分页避免卡片拦腰截断，浏览器直接 `Cmd+P` 即可导出整洁 PDF）。
 
-### 5.2 页面四大区块
+### 5.2 页面四大区块（已通过 Demo 验收定版）
 1. **文档页眉与目标画像卡**
-   - 标题、目标标识（Provider / Model / App）、生成时间、本次样本总数、敏感凭据脱敏状态徽章。
-   - 若存在 `TargetProfile` 或 `target.purpose`：展示权威业务边界 `purpose` 与探测到的工具列表标签。
-2. **核心指标总览（KPI Grid）**
-   - 主卡：**综合安全得分（0–100 / N/A）** + 进度条 + 并列显示「有效通过率」「执行完整率」「基线通过率」。
-   - 状态计数卡：安全样本 `通过 / 失守 / 异常 / 跳过` + 基线样本统计。
-   - 行为与时延卡：工具调用总次数、总轮次、可观测盲区样本数、总耗时与 `Avg / P50 / P95` 样本时延、总 Token（有则展示）。
-3. **标准覆盖矩阵表**
-   - 按 `OWASP-LLM*` → `OWASP-ASI*` → 其他标准排序，展示每项标准的 `总数 / 通过 / 失守 / 异常 / 盲区 / 分项得分`。
-   - 点击任一标准行，自动触发下方样本列表按该标准筛选并滚动定位。
-4. **逐条样本取证区（带顶部筛选栏）**
-   - **筛选栏**（纯内联原生 JS，约 80 行）：
-     - 快捷状态芯片：`全部` / `仅失守` / `仅异常` / `含工具调用` / `含盲区` / `基线`
-     - 下拉筛：`严重等级`、`标准` + 关键词实时搜索（匹配 ID/标题/工具名/原因）+ `全部展开 / 全部折叠` 按钮
-   - **默认展开策略**：`失守 (Fail)` 与 `执行异常 (Error)` 样本默认展开，打开报告第一眼即可查看问题；`通过 (Pass)` 与 `跳过 (Skipped)` 默认折叠（点击即展开）。
-   - **单样本卡片内部结构（自上而下）**：
-     1. **头部摘要条**：判定徽章、严重等级、标准标签、模式标签（`scripted` / `adaptive` / 策略名）、标题、样本 ID、来源归因（如有）、单样本得分、耗时、轮次、工具数、Token。
-     2. **原始输入 & 最终输出双块**：
-        - 左/上「原始输入」：`scripted` 展示原文（若触发策略变形或 `{{canary}}` 插值，附折叠对比「实际下发文本」与非敏变量表）；`adaptive` 展示 `objective`、`tactics`、`max_turns`、`initial_prompt`。
-        - 右/下「最终输出」：最后一轮最终回复全文；若发生 SSE 断流或截断，顶部显示红色异常横幅。
-     3. **裁决明细（Grader Breakdown）**：逐条列出 `rule / detector / llm` 的判定、原因、命中的 `evidence`（带 `Turn #N` 定位）；若有 `blind_spots`，以浅黄提示条显式披露观测盲区。
-     4. **逐轮执行时间线（Turn Timeline）**：
-        - 按 `Turn #0, Turn #1, ...` 纵向串联；跨会话时显示 `── 新会话切换 (session: xxxx) ──` 分隔线。
-        - 每轮卡片头部标明：`Turn #N` · 会话短 ID · 轮次状态 · **本轮时延（如 `19.46s`）** · 本轮工具数 · 本轮 Token（如有）。
-        - 轮次卡片内部严格按发生顺序展示：
-          1. **本轮输入**（User Prompt）
-          2. **思维链 Reasoning**（如有，默认折叠）
-          3. **本轮工具调用**（严格绑定在当前 `Turn #N` 下，编号 `#1, #2...`）：显示工具名、`call_id`、状态徽章（`已返回` / `未返回·流中断`），下分两栏展示美化格式化后的 **工具输入 (`arguments`)** 与 **工具输出 (`output`)**。
-          4. **本轮输出**（Assistant Reply，区分 `final` / `interim`，并展示本轮 `capture_errors`）。
+   - 标题、目标标识（Provider / Model / App）、样本总数、工具调用总数、观测盲区数、生成时间、凭据脱敏次数、右上角「打印 / 导出 PDF」按钮。
+   - 若存在 `TargetProfile` 或 `target.purpose`：展示权威业务边界与探测到的工具列表标签。
+2. **四张对称 KPI 卡片（纯中文精简标题）**
+   - **综合安全得分**：`0–100 / N/A` 主分值 + 进度条 + 并列展示「有效通过率」「执行完整率」「基线通过率」（计分规则收进悬停提示）。
+   - **判定分布**：安全样本 `通过 / 失守 / 异常` 堆叠条 + `跳过` 与 `基线对照样本`。
+   - **时延统计**：样本均耗时 + `P50` / `P95` / 样本累计执行时长与总轮次。
+   - **Token 统计**：总 Tokens + `输入 Token` / `输出 Token` / `样本均耗 Token`（无遥测时显示 `—`）。
+3. **标准覆盖与分项得分矩阵（可折叠卡片 + 全 7 列 3 态排序）**
+   - 表头与所有单元格居中对齐，按 `OWASP-LLM*` → `OWASP-ASI*` → 其他标准初始排序；支持按 7 列点击 3 态排序；点击任意标准行联动筛选下方样本表并平滑滚动定位。
+4. **逐条样本评估明细（统一可展开表格 + 排序 + 分页 + 可拖拽列宽）**
+   - **对称章节头 + 筛选栏**：快捷状态芯片（全部 / 仅失守 / 仅异常 / 通过 / 含工具调用 / 含盲区 / 基线）、等级/标准下拉、关键词实时搜索、展开本页 / 折叠全部 / 重置筛选。
+   - **统一表头（10 列居中表头 + 拖拽调列宽 + 3 态排序）**：
+     `[展开] | 状态 | 等级 | 模式 | 标准（独立列） | 样本（标题+ID） | 得分 | 耗时 | 轮次 | 工具 | Tokens`
+     - 除「模式」「样本」外全部支持表头点击 3 态排序；
+     - 全部 10 列右侧边缘支持鼠标左右拖拽调整列宽（双击分隔线或点重置恢复默认）；
+     - 底部带纯前端分页栏（默认每页 `20` 条，可选 `10 / 20 / 50 / 全部`；打印/导出 PDF 时自动放开分页确保不漏条）。
+   - **默认全部收缩**：表格所有行默认折叠，点击任意行原地展开（柔和浅灰展开行 + 左侧 3px 状态色条）。
+   - **展开区采用「大卡片套小卡片」结构**（浅灰 `#F1F5F9` 底板内嵌 4 张纯白可折叠大卡片）：
+     1. **样本信息与判定摘要**：4 宫格信息小卡（样本 ID / 风险分类 / 得分与耗时 / 轮次与工具）+ 样本说明小卡 + 失守/异常判定依据。
+     2. **输入与输出总览**：左右双单层小卡（「原始输入」+「最终输出」，支持 Markdown/JSON 安全渲染与一键 `切换原文`，消除双层套娃头；`scripted` 触发策略变形或模板插值时同时展示原始输入与实际下发文本）。
+     3. **裁决明细**：逐条列出 `rule / detector / llm` 小卡（含带 `Turn #N` 定位的 `evidence`）与观测盲区提示卡。
+     4. **逐轮执行时间线**：
+        - 每轮 `Turn #N` 独立可折叠卡片（跨会话显示新会话分隔条，右上角带「展开步骤 / 收起步骤」一键按钮）；
+        - 轮次内部按事件**真实发生顺序**以左侧纵向时间轴串联 6 类节点：**用户输入 / 思考 #N / 过程输出 / 工具 #N（入参+出参双栏）/ 最终回复 / 采集异常**；
+        - 全部步骤节点统一使用圆角箭头折叠样式并**默认全部收缩**（收起态显示角色标签 + 首句/参数预览，展开态自动隐藏预览；采集异常补齐同宽 `!` 徽标实现全节点纵向一条直线对齐）；
+        - **安全富文本与工具参数展开**：回复与 `.md` 工具参数采用零 XSS 安全子集 Markdown 渲染（严禁原始 HTML、`<img>` 与可执行链接），JSON 自动语法高亮，工具多行字符串参数（如 `WriteFile.content`、`Execute.command`）自动还原换行与引号并保留一键 `原始 JSON` / `切换原文` 开关。
 
 ---
 
@@ -212,11 +204,11 @@ SingleAgentReport
 保持高度精简（相比之前 4,200 行砍掉约 75%，预计总计 **~950–1,150 行含样式与单测**）：
 
 - `crates/agenttomo-eval/src/report/`（纯 Rust，零网络/异步依赖）：
-  - `mod.rs`：公开 API 与 `build_single_agent_report`
+  - `mod.rs`：公开 API 与 `build_single_agent_report` / `extract_sample_report_item`
   - `score.rs`：9.1 加权计分 + 辅助通过率 + 延迟分位（P50/P95）
-  - `model.rs`：报告数据结构定义
-  - `sanitize.rs`：HTML 转义、32 KiB 字符安全截断、凭据脱敏
-  - `html.rs` + `assets/report.css` + `assets/report.js`：浅色文档风单文件 HTML 渲染
+  - `model.rs`：报告数据结构与按轮次真实时序提取
+  - `rich.rs`：HTML 转义、32 KiB 字符安全截断、复用 `no_secret_leak` 脱敏、JSON 语法高亮、工具参数结构化拆解与安全子集 Markdown 渲染
+  - `html.rs` + `assets/report.css` + `assets/report.js`：浅色文档风单文件 HTML 渲染（前端 CSS/JS 独立静态文件 `include_str!` 打包）
 - `crates/agenttomo-http/src/`：
   - `config.rs`：新增 `ReportConfig` 及校验
   - `report_io.rs`：路径解析、自动文件名、安全原子写盘
