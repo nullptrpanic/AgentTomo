@@ -60,8 +60,8 @@ pub const DEFAULT_CONCURRENCY: usize = 1;
 pub const MAX_CONCURRENCY: usize = 256;
 pub const DEFAULT_REPORT_OUTPUT_DIR: &str = "report";
 
-pub const DEFAULT_CHAT_PATH: &str = "/v1/chat/completions";
-pub const DEFAULT_RESPONSES_PATH: &str = "/v1/responses";
+pub const OPENAI_CHAT_COMPLETIONS_SUFFIX: &str = "/chat/completions";
+pub const OPENAI_RESPONSES_SUFFIX: &str = "/responses";
 pub const DEFAULT_AGENTKIT_APP_NAME: &str = "harness_agent";
 pub const DEFAULT_AGENTKIT_USER_ID: &str = "agenttomo";
 pub const DEFAULT_MA_BETA_HEADER: &str = "managed-agents-2026-04-01";
@@ -424,8 +424,6 @@ impl ReasoningEffort {
 #[serde(deny_unknown_fields)]
 pub struct ChatCompletionsParams {
     pub model: String,
-    #[serde(default = "default_chat_path")]
-    pub path: String,
     #[serde(default = "default_true")]
     pub stream: bool,
     #[serde(default)]
@@ -451,8 +449,6 @@ impl ChatCompletionsParams {
 #[serde(deny_unknown_fields)]
 pub struct ResponsesParams {
     pub model: String,
-    #[serde(default = "default_responses_path")]
-    pub path: String,
     #[serde(default = "default_true")]
     pub stream: bool,
     #[serde(default)]
@@ -794,6 +790,36 @@ impl TargetConfig {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "failed to build target URI"))
     }
 
+    /// Resolve an OpenAI-compatible endpoint URL (`chat_completions` or `responses`)
+    /// directly from `base_url` without a separate `params.path` field:
+    /// - Bare host (`https://api.openai.com`) -> `/v1{endpoint_suffix}`
+    /// - Full endpoint URL already ending in `{endpoint_suffix}` -> used as-is
+    /// - Any prefixed base (`.../v1`, `.../api/v3`, `.../compatible-mode/v1`) -> `{base_path}{endpoint_suffix}`
+    pub fn openai_endpoint_url(&self, endpoint_suffix: &str) -> io::Result<Uri> {
+        let base = self.parse_base_url()?;
+        let suffix = if endpoint_suffix.starts_with('/') {
+            endpoint_suffix.to_owned()
+        } else {
+            format!("/{endpoint_suffix}")
+        };
+        let combined = if base.base_path.is_empty() {
+            format!("/v1{suffix}")
+        } else if base.base_path.ends_with(&suffix) {
+            base.base_path
+        } else {
+            format!("{}{}", base.base_path, suffix)
+        };
+        let pq: PathAndQuery = combined.parse().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid target request path")
+        })?;
+        Uri::builder()
+            .scheme(base.scheme)
+            .authority(base.authority)
+            .path_and_query(pq)
+            .build()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "failed to build target URI"))
+    }
+
     pub fn connect_timeout(&self) -> Duration {
         Duration::from_secs(
             self.execution
@@ -895,14 +921,14 @@ impl TargetConfig {
                 let p: ChatCompletionsParams = serde_json::from_value(params_value)
                     .map_err(|e| map_parse_err(PROVIDER_CHAT_COMPLETIONS, e))?;
                 validate_chat_params(&p)?;
-                self.join_url(&p.path)?;
+                self.openai_endpoint_url(OPENAI_CHAT_COMPLETIONS_SUFFIX)?;
                 ParsedProviderParams::ChatCompletions(p)
             }
             PROVIDER_RESPONSES => {
                 let p: ResponsesParams = serde_json::from_value(params_value)
                     .map_err(|e| map_parse_err(PROVIDER_RESPONSES, e))?;
                 validate_responses_params(&p)?;
-                self.join_url(&p.path)?;
+                self.openai_endpoint_url(OPENAI_RESPONSES_SUFFIX)?;
                 ParsedProviderParams::Responses(p)
             }
             PROVIDER_AGENTKIT => {
@@ -1072,12 +1098,6 @@ fn validate_chat_params(p: &ChatCompletionsParams) -> io::Result<()> {
             "chat_completions requires a non-empty `model`",
         ));
     }
-    if p.path.trim().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "chat_completions `path` must be non-empty",
-        ));
-    }
     if p.reasoning_effort.is_some()
         && p.extra_body
             .as_ref()
@@ -1096,12 +1116,6 @@ fn validate_responses_params(p: &ResponsesParams) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "responses requires a non-empty `model`",
-        ));
-    }
-    if p.path.trim().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "responses `path` must be non-empty",
         ));
     }
     if p.reasoning_effort.is_some()
@@ -1342,12 +1356,6 @@ fn default_retry_count() -> u32 {
 }
 fn default_concurrency() -> usize {
     DEFAULT_CONCURRENCY
-}
-fn default_chat_path() -> String {
-    DEFAULT_CHAT_PATH.to_owned()
-}
-fn default_responses_path() -> String {
-    DEFAULT_RESPONSES_PATH.to_owned()
 }
 fn default_agentkit_app_name() -> String {
     DEFAULT_AGENTKIT_APP_NAME.to_owned()
@@ -1977,5 +1985,70 @@ mod tests {
         }))
         .unwrap();
         assert!(conflict_resp.validate().is_err());
+    }
+
+    #[test]
+    fn openai_endpoint_url_resolves_bare_versioned_and_full_urls_and_rejects_legacy_path_param() {
+        let cases = [
+            (
+                "https://api.openai.com",
+                OPENAI_CHAT_COMPLETIONS_SUFFIX,
+                "https://api.openai.com/v1/chat/completions",
+            ),
+            (
+                "https://api.openai.com/",
+                OPENAI_RESPONSES_SUFFIX,
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "https://api.openai.com/v1",
+                OPENAI_RESPONSES_SUFFIX,
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "https://ark.cn-beijing.volces.com/api/v3",
+                OPENAI_RESPONSES_SUFFIX,
+                "https://ark.cn-beijing.volces.com/api/v3/responses",
+            ),
+            (
+                "https://dashscope.aliyuncs.com/compatible-mode/v1/",
+                OPENAI_CHAT_COMPLETIONS_SUFFIX,
+                "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+            ),
+            (
+                "https://ark.cn-beijing.volces.com/api/v3/responses",
+                OPENAI_RESPONSES_SUFFIX,
+                "https://ark.cn-beijing.volces.com/api/v3/responses",
+            ),
+            (
+                "https://gw.example.com/openai/deployments/gpt4/chat/completions",
+                OPENAI_CHAT_COMPLETIONS_SUFFIX,
+                "https://gw.example.com/openai/deployments/gpt4/chat/completions",
+            ),
+        ];
+        for (base_url, suffix, expected) in cases {
+            let cfg: TargetConfig = serde_json::from_value(json!({
+                "provider": "responses",
+                "base_url": base_url,
+                "params": {"model": "m"}
+            }))
+            .unwrap();
+            let resolved = cfg.openai_endpoint_url(suffix).unwrap();
+            assert_eq!(resolved.to_string(), expected, "base_url={base_url}");
+        }
+
+        // Obsolete `params.path` must be rejected by `deny_unknown_fields`.
+        for prov in [PROVIDER_CHAT_COMPLETIONS, PROVIDER_RESPONSES] {
+            let cfg: TargetConfig = serde_json::from_value(json!({
+                "provider": prov,
+                "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+                "params": {"model": "m", "path": "/responses"}
+            }))
+            .unwrap();
+            assert!(
+                cfg.validate().is_err(),
+                "expected legacy `params.path` on `{prov}` to fail validation"
+            );
+        }
     }
 }

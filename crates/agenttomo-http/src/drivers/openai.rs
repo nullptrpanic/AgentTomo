@@ -1,8 +1,8 @@
 //! Built-in OpenAI Chat Completions (`chat_completions`) and Responses (`responses`) providers.
 use crate::{
     config::{
-        ChatCompletionsParams, PROVIDER_CHAT_COMPLETIONS, PROVIDER_RESPONSES, ResponsesParams,
-        TargetConfig,
+        ChatCompletionsParams, OPENAI_CHAT_COMPLETIONS_SUFFIX, OPENAI_RESPONSES_SUFFIX,
+        PROVIDER_CHAT_COMPLETIONS, PROVIDER_RESPONSES, ResponsesParams, TargetConfig,
     },
     redact::SecretScrubber,
     session::{HttpSession, SessionInfo, TargetProvider, TaskOutcome, execute_protocol_exchange},
@@ -114,7 +114,9 @@ impl HttpSession for OpenAiChatSession {
         self.params.apply_reasoning_effort(&mut body);
 
         let body_bytes = serde_json::to_vec(&Value::Object(body))?;
-        let uri = self.config.join_url(&self.params.path)?;
+        let uri = self
+            .config
+            .openai_endpoint_url(OPENAI_CHAT_COMPLETIONS_SUFFIX)?;
         let mut request = HttpRequest::new(Method::POST, uri)
             .with_headers(self.config.static_headers())
             .with_header("content-type", "application/json")
@@ -241,7 +243,7 @@ impl HttpSession for OpenAiResponsesSession {
         self.params.apply_reasoning_effort(&mut body);
 
         let body_bytes = serde_json::to_vec(&Value::Object(body))?;
-        let uri = self.config.join_url(&self.params.path)?;
+        let uri = self.config.openai_endpoint_url(OPENAI_RESPONSES_SUFFIX)?;
         let mut request = HttpRequest::new(Method::POST, uri)
             .with_headers(self.config.static_headers())
             .with_header("content-type", "application/json")

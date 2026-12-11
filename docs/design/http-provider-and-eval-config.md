@@ -64,14 +64,14 @@
 
 1. **`chat_completions`**：
    - `model: String`（必填，非空）
-   - `path: String`（默认 `"/v1/chat/completions"`）
+   - 端点 URL 由 `base_url` 自动推导（不设 `params.path`）：裸域名拼 `/v1/chat/completions`，带路径前缀（如 `/v1`、`/api/v3`、`/compatible-mode/v1`）拼 `/chat/completions`，已以 `/chat/completions` 结尾时原样直发
    - `stream: bool`（默认 `true`）
    - `system_prompt: Option<String>`
    - `reasoning_effort: Option<"none"|"minimal"|"low"|"medium"|"high">`（可选，自动映射为请求体 `reasoning_effort`；与 `extra_body.reasoning_effort` 冲突时 Fail-Closed 拒绝）
    - `extra_body: Option<Map<String, Value>>`（核心字段 `model`/`messages`/`stream` 始终覆盖 `extra_body`）
 2. **`responses`**：
    - `model: String`（必填，非空）
-   - `path: String`（默认 `"/v1/responses"`）
+   - 端点 URL 由 `base_url` 自动推导（不设 `params.path`）：裸域名拼 `/v1/responses`，带路径前缀（如 `/v1`、`/api/v3`）拼 `/responses`，已以 `/responses` 结尾时原样直发
    - `stream: bool`（默认 `true`）
    - `instructions: Option<String>`
    - `reasoning_effort: Option<"none"|"minimal"|"low"|"medium"|"high">`（可选，自动合并为请求体 `reasoning.effort`；与 `extra_body.reasoning.effort` 冲突时 Fail-Closed 拒绝）

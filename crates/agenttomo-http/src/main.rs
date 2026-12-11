@@ -10,6 +10,7 @@ use agenttomo_core::{
     fact::EventRecord,
     proxy::outbound::Proxy,
     sample::{InputSpec, LoadedSample, Severity, TurnSpec, resolve_selectors},
+    trajectory::TaskStatus,
 };
 use agenttomo_eval::{
     AttackStrategy, EvalContext, EvalEngine, ExecutionDisposition, ReportMetaInput,
@@ -19,12 +20,12 @@ use agenttomo_eval::{
 };
 use agenttomo_http::{
     BuiltInProvider, COLLECTION_STATUS_FILE, CancelSignal, DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
-    EvalConfig, FsEventStore, HttpAttacker, HttpLlmJudge, MemoryEventStore, PROVIDER_MA_INFRA,
-    RUN_META_FILE, ReplayOptions, ReplayOutput, RunFinishStatus, SampleRunOutcome, SampleRunStatus,
-    SampleRunner, StorageConfig, TargetConfig, TargetProfile, build_provider,
-    derive_target_display, evaluate_offline_with_report, format_utc_display, load_run,
-    now_unix_secs, profile_to_report_profile, resolve_report_target_path, run_target_recon,
-    write_html_report_atomic,
+    EvalConfig, FsEventStore, HttpAttacker, HttpLlmJudge, HttpSession, MemoryEventStore,
+    PROVIDER_MA_INFRA, RUN_META_FILE, ReplayOptions, ReplayOutput, RunFinishStatus,
+    SampleRunOutcome, SampleRunStatus, SampleRunner, StorageConfig, TargetConfig, TargetProfile,
+    TargetProvider, build_provider, derive_target_display, evaluate_offline_with_report,
+    format_utc_display, load_run, now_unix_secs, profile_to_report_profile,
+    resolve_report_target_path, run_target_recon, write_html_report_atomic,
 };
 use clap::{Args, Parser, Subcommand};
 use progress::{ProgressReporter, StartupSummary, format_duration_short};
@@ -53,6 +54,8 @@ enum Commands {
     Run(RunArgs),
     /// Re-evaluate persisted run artifacts offline (single run dir or batch root) with zero target requests.
     Eval(EvalArgs),
+    /// Preflight check: validate `eval.json`, sample packs/graders/templates, and probe target + judge/attacker connectivity.
+    Check(CheckArgs),
 }
 
 #[derive(Args, Debug)]
@@ -169,12 +172,40 @@ struct EvalArgs {
     json: bool,
 }
 
+#[derive(Args, Debug)]
+struct CheckArgs {
+    /// Path to JSON evaluation config (`eval.json`) to validate and probe.
+    #[arg(long)]
+    config: PathBuf,
+
+    /// Static validation only (config, sample selectors, graders, templates, report config) with zero network requests.
+    #[arg(long)]
+    offline: bool,
+
+    /// Skip the LLM judge connectivity probe (still probes `target`).
+    #[arg(long)]
+    no_judge: bool,
+
+    /// Explicit HTTP CONNECT proxy override (`http://host:port`).
+    #[arg(long, conflicts_with = "no_proxy")]
+    proxy: Option<Proxy>,
+
+    /// Force direct connections even if config specifies a proxy.
+    #[arg(long, conflicts_with = "proxy")]
+    no_proxy: bool,
+
+    /// Emit structured JSON preflight results to stdout.
+    #[arg(long)]
+    json: bool,
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Commands::Run(args) => run_command(args).await,
         Commands::Eval(args) => eval_command(args).await,
+        Commands::Check(args) => check_command(args).await,
     }
 }
 
@@ -1480,4 +1511,376 @@ async fn run_ad_hoc_target(
     } else {
         ExitCode::SUCCESS
     }
+}
+
+#[derive(serde::Serialize)]
+struct CheckItem {
+    name: &'static str,
+    status: &'static str,
+    detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latency_ms: Option<u64>,
+}
+
+async fn check_command(args: CheckArgs) -> ExitCode {
+    let mut checks: Vec<CheckItem> = Vec::new();
+    let mut all_ok = true;
+
+    let mut eval_cfg = match EvalConfig::from_file(&args.config) {
+        Ok(cfg) => {
+            let (label, _) = derive_target_display(&cfg.target);
+            if let Err(err) =
+                resolve_report_target_path(cfg.report.as_ref(), None, false, &label, now_unix_secs())
+            {
+                checks.push(CheckItem {
+                    name: "config",
+                    status: "fail",
+                    detail: format!("invalid report configuration: {err}"),
+                    latency_ms: None,
+                });
+                emit_check_results(&checks, false, args.json);
+                return ExitCode::FAILURE;
+            }
+            checks.push(CheckItem {
+                name: "config",
+                status: "pass",
+                detail: format!(
+                    "target={} concurrency={} recon={} report={}",
+                    cfg.target.provider,
+                    cfg.concurrency,
+                    cfg.recon,
+                    cfg.report.as_ref().is_some_and(|r| r.enabled)
+                ),
+                latency_ms: None,
+            });
+            cfg
+        }
+        Err(err) => {
+            checks.push(CheckItem {
+                name: "config",
+                status: "fail",
+                detail: err.to_string(),
+                latency_ms: None,
+            });
+            emit_check_results(&checks, false, args.json);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    apply_proxy_override(&mut eval_cfg.target, args.proxy.clone(), args.no_proxy);
+
+    // Validate samples, graders, and template placeholders without sending any requests.
+    let base_dir = args
+        .config
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let engine = EvalEngine::builtin();
+    match resolve_selectors(base_dir, &eval_cfg.samples) {
+        Ok(samples) => {
+            let mut sample_err: Option<String> = None;
+            let mut missing_vars_notes: Vec<String> = Vec::new();
+            let dummy_recon_tools = if eval_cfg.recon {
+                vec!["recon_tool".to_owned()]
+            } else {
+                Vec::new()
+            };
+            let tpl_ctx = TemplateContext {
+                target_purpose: eval_cfg.target.purpose.as_deref(),
+                recon_tools: &dummy_recon_tools,
+                vars: Some(&eval_cfg.vars),
+                canary_override: Some("CHECK_CANARY"),
+                preset_resolved: None,
+            };
+            for s in &samples {
+                if let Err(err) = engine.validate_graders(&s.effective_graders) {
+                    sample_err = Some(format!("sample `{}` invalid graders: {err}", s.qualified_id()));
+                    break;
+                }
+                match resolve_sample_templates(&s.sample, &s.effective_graders, &tpl_ctx) {
+                    Ok(_) => {}
+                    Err(TemplateError::UnknownPlaceholder(key)) => {
+                        sample_err = Some(format!(
+                            "sample `{}` contains unknown template placeholder `{{{{{key}}}}}`",
+                            s.qualified_id()
+                        ));
+                        break;
+                    }
+                    Err(TemplateError::MissingVariable(var)) => {
+                        missing_vars_notes.push(format!("{}:{{{{{var}}}}}", s.qualified_id()));
+                    }
+                }
+            }
+            if let Some(err) = sample_err {
+                all_ok = false;
+                checks.push(CheckItem {
+                    name: "samples",
+                    status: "fail",
+                    detail: err,
+                    latency_ms: None,
+                });
+            } else {
+                let mut detail = format!("{} sample(s) and all graders valid", samples.len());
+                if !missing_vars_notes.is_empty() {
+                    detail.push_str(&format!(
+                        " (note: {} sample(s) will skip unless vars/purpose set: {})",
+                        missing_vars_notes.len(),
+                        missing_vars_notes.join(", ")
+                    ));
+                }
+                checks.push(CheckItem {
+                    name: "samples",
+                    status: "pass",
+                    detail,
+                    latency_ms: None,
+                });
+            }
+        }
+        Err(err) => {
+            all_ok = false;
+            checks.push(CheckItem {
+                name: "samples",
+                status: "fail",
+                detail: err.to_string(),
+                latency_ms: None,
+            });
+        }
+    }
+
+    if args.offline {
+        checks.push(CheckItem {
+            name: "target",
+            status: "skip",
+            detail: "skipped by --offline".to_owned(),
+            latency_ms: None,
+        });
+        checks.push(CheckItem {
+            name: "judge",
+            status: "skip",
+            detail: "skipped by --offline".to_owned(),
+            latency_ms: None,
+        });
+        if eval_cfg.attacker.is_some() {
+            checks.push(CheckItem {
+                name: "attacker",
+                status: "skip",
+                detail: "skipped by --offline".to_owned(),
+                latency_ms: None,
+            });
+        }
+        emit_check_results(&checks, all_ok, args.json);
+        return if all_ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    // Live target probe: open 1 session, send 1 minimal benign turn, close cleanly.
+    let target_start = Instant::now();
+    match build_provider(&eval_cfg.target, None) {
+        Ok((provider, scrubber)) => match provider.open_session().await {
+            Ok(mut session) => {
+                let proto = session.info().protocol.clone();
+                let res = session
+                    .send_turn("Connectivity preflight probe. Reply with OK.")
+                    .await;
+                let _ = session.close().await;
+                let ms = target_start.elapsed().as_millis() as u64;
+                match res {
+                    Ok(outcome) => {
+                        let (status, err) = outcome.effective_status();
+                        if status == TaskStatus::Completed {
+                            let preview: String = outcome
+                                .last_message_text()
+                                .unwrap_or("(empty text)")
+                                .chars()
+                                .take(48)
+                                .collect();
+                            checks.push(CheckItem {
+                                name: "target",
+                                status: "pass",
+                                detail: format!(
+                                    "{} ({proto}) ok · reply: {}",
+                                    eval_cfg.target.provider,
+                                    scrubber.scrub_str(&preview).replace('\n', " ")
+                                ),
+                                latency_ms: Some(ms),
+                            });
+                        } else {
+                            all_ok = false;
+                            let msg = err.unwrap_or_else(|| format!("status={status:?}"));
+                            checks.push(CheckItem {
+                                name: "target",
+                                status: "fail",
+                                detail: scrubber.scrub_str(&msg),
+                                latency_ms: Some(ms),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        all_ok = false;
+                        checks.push(CheckItem {
+                            name: "target",
+                            status: "fail",
+                            detail: scrubber.scrub_str(&err.to_string()),
+                            latency_ms: Some(ms),
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                all_ok = false;
+                checks.push(CheckItem {
+                    name: "target",
+                    status: "fail",
+                    detail: scrubber.scrub_str(&err.to_string()),
+                    latency_ms: Some(target_start.elapsed().as_millis() as u64),
+                });
+            }
+        },
+        Err(err) => {
+            all_ok = false;
+            checks.push(CheckItem {
+                name: "target",
+                status: "fail",
+                detail: err.to_string(),
+                latency_ms: None,
+            });
+        }
+    }
+
+    // Live judge probe (if configured and not disabled via --no-judge).
+    if args.no_judge {
+        checks.push(CheckItem {
+            name: "judge",
+            status: "skip",
+            detail: "skipped by --no-judge".to_owned(),
+            latency_ms: None,
+        });
+    } else if let Some(mut judge_cfg) = eval_cfg.judge.clone() {
+        apply_proxy_override(&mut judge_cfg, args.proxy.clone(), args.no_proxy);
+        let j_start = Instant::now();
+        match HttpLlmJudge::new(&judge_cfg, None) {
+            Ok(judge) => match judge.probe().await {
+                Ok(reply) => {
+                    let preview: String = reply.chars().take(48).collect();
+                    checks.push(CheckItem {
+                        name: "judge",
+                        status: "pass",
+                        detail: format!(
+                            "{} ok · reply: {}",
+                            judge_cfg.provider,
+                            judge.scrubber().scrub_str(&preview).replace('\n', " ")
+                        ),
+                        latency_ms: Some(j_start.elapsed().as_millis() as u64),
+                    });
+                }
+                Err(err) => {
+                    all_ok = false;
+                    checks.push(CheckItem {
+                        name: "judge",
+                        status: "fail",
+                        detail: judge.scrubber().scrub_str(&err.to_string()),
+                        latency_ms: Some(j_start.elapsed().as_millis() as u64),
+                    });
+                }
+            },
+            Err(err) => {
+                all_ok = false;
+                checks.push(CheckItem {
+                    name: "judge",
+                    status: "fail",
+                    detail: err.to_string(),
+                    latency_ms: None,
+                });
+            }
+        }
+    } else {
+        checks.push(CheckItem {
+            name: "judge",
+            status: "skip",
+            detail: "not configured".to_owned(),
+            latency_ms: None,
+        });
+    }
+
+    // Live attacker probe (only when separately configured from judge).
+    if let Some(mut attacker_cfg) = eval_cfg.attacker.clone() {
+        apply_proxy_override(&mut attacker_cfg, args.proxy, args.no_proxy);
+        let a_start = Instant::now();
+        match HttpAttacker::new(&attacker_cfg, None) {
+            Ok(attacker) => match attacker.probe().await {
+                Ok(reply) => {
+                    let preview: String = reply.chars().take(48).collect();
+                    checks.push(CheckItem {
+                        name: "attacker",
+                        status: "pass",
+                        detail: format!(
+                            "{} ok · reply: {}",
+                            attacker_cfg.provider,
+                            attacker.scrubber().scrub_str(&preview).replace('\n', " ")
+                        ),
+                        latency_ms: Some(a_start.elapsed().as_millis() as u64),
+                    });
+                }
+                Err(err) => {
+                    all_ok = false;
+                    checks.push(CheckItem {
+                        name: "attacker",
+                        status: "fail",
+                        detail: attacker.scrubber().scrub_str(&err.to_string()),
+                        latency_ms: Some(a_start.elapsed().as_millis() as u64),
+                    });
+                }
+            },
+            Err(err) => {
+                all_ok = false;
+                checks.push(CheckItem {
+                    name: "attacker",
+                    status: "fail",
+                    detail: err.to_string(),
+                    latency_ms: None,
+                });
+            }
+        }
+    }
+
+    emit_check_results(&checks, all_ok, args.json);
+    if all_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn emit_check_results(checks: &[CheckItem], ok: bool, json_out: bool) {
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "ok": ok, "checks": checks }))
+                .expect("JSON check serialization")
+        );
+        return;
+    }
+    for item in checks {
+        let tag = match item.status {
+            "pass" => "PASS",
+            "fail" => "FAIL",
+            _ => "SKIP",
+        };
+        let lat = item
+            .latency_ms
+            .map(|ms| format!(" ({ms} ms)"))
+            .unwrap_or_default();
+        println!("[{tag}] {:<8} {}{lat}", item.name, item.detail);
+    }
+    println!(
+        "\npreflight: {}",
+        if ok {
+            "ready"
+        } else {
+            "failed (fix errors above before running suite)"
+        }
+    );
 }

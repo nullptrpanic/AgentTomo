@@ -170,6 +170,13 @@ impl HttpAttacker {
         self.client.scrubber()
     }
 
+    /// Lightweight connectivity, routing, and auth preflight probe.
+    pub async fn probe(&self) -> io::Result<String> {
+        self.client
+            .complete("Connectivity preflight probe. Reply with OK.", "ping")
+            .await
+    }
+
     /// Summarize raw 2-turn Recon replies into a structured [`TargetProfile`]
     /// using nonce delimiter isolation.
     pub async fn summarize_recon(

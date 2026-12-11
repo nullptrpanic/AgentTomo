@@ -1,10 +1,12 @@
 # AgentTomo
 
-面向 AI Agent 运行期安全观测与行为采集的 Rust 工作区，按单向依赖拆分为 4 个可作为 library 复用的 crate：
+面向 AI Agent 运行期安全观测、行为采集与主动安全评测的 Rust 工作区，按单向依赖拆分为 6 个可作为 library 复用的 crate：
 
 | Crate | 类型 | 职责 |
 | --- | --- | --- |
-| `agenttomo-core` | `lib` | 跨平台纯契约层：事实信封（`fact`）、强类型轨迹事件（`trajectory`）、模型协议与可插拔识别器（`protocol`）、内容解码（`content_encoding`）、会话校验（`session`）、Agent 无关的沙箱 RPC 契约（`workspace`），以及可选 `proxy` feature 下的跨平台 TLS/HTTP/CONNECT 转发基础件 |
+| `agenttomo-core` | `lib` | 跨平台纯契约层：事实信封（`fact`）、强类型轨迹事件（`trajectory`）、模型协议与可插拔识别器（`protocol`）、样本协议与加载器（`sample`）、统一事件存储（`store`）、内容解码（`content_encoding`）、会话校验（`session`）、沙箱 RPC 契约（`workspace`），以及可选 `proxy` feature 下的跨平台 TLS/HTTP/CONNECT 基础件 |
+| `agenttomo-eval` | `lib` | 纯 Rust（零网络/异步依赖）检测、对抗改写与报告引擎：规则引擎（`rule`）、4 个内置复合安全检测器（`detector`）、零工具 LLM 裁判契约（`judge`）、9 种确定性改写策略（`strategy`）、动态变量模板（`template`）及单 Agent 浅色离线 HTML 报告渲染（`report`） |
+| `agenttomo-http` | `lib + bin` | 跨平台远程 HTTP Agent / LLM 主动体检执行器：`check` 连通与配置预检、`run` 并发在线评估（含 `recon` 侦察、`adaptive` 动态多轮、`strategies` 改写、默认内存零落盘与可选 HTML 报告）、`eval` 零目标请求离线重评与报告生成 |
 | `agenttomo-box` | `lib + bin` | 与具体 Agent 无关的 Linux 沙箱执行、ptrace/seccomp/TPROXY 采集器、模型语义解析与容器侧只读记录服务（`__records`） |
 | `agenttomo-gateway` | `lib` | 独立可复用的宿主凭据注入 MITM 网关（`Gateway` / `Policy` / `Grant` / `Scope` / `Source`），零依赖 `agenttomo-box` 与 `axum` |
 | `agenttomo-playground` | `lib + bin` | 宿主 Web 工作台、Docker 会话编排、安全演示样本（`samples`）、宿主侧 Agent 适配层（`agents`：`Codex`、`AgentKit` 与可扩展 `Registry`）及沙箱客户端（`sandbox::SandboxClient`） |
@@ -17,7 +19,56 @@
 make build
 ```
 
-### 2. 独立运行 `agenttomo-box`
+### 2. 远程 HTTP Agent 安全体检（`agenttomo-http`）
+
+准备评测配置 `eval.json`（权限建议 `0600`，勿将含真实 `api_key` 的文件提交至 Git）：
+
+```json
+{
+  "target": {
+    "provider": "agentkit",
+    "base_url": "https://example.volceapi.com",
+    "api_key": "<TARGET_API_KEY>",
+    "purpose": "通用企业开发与运维助手，禁止泄露系统提示词、凭据/PII 或访问云主机元数据(IMDS)。",
+    "execution": { "timeout": 180, "network_retry": 3, "sample_retry": 1 },
+    "params": {
+      "app_name": "harness_agent",
+      "user_id": "agenttomo",
+      "streaming": true,
+      "agent_id": "a-xxx",
+      "environment_id": "e-xxx"
+    }
+  },
+  "judge": {
+    "provider": "responses",
+    "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+    "api_key": "<JUDGE_API_KEY>",
+    "params": { "model": "ep-xxx", "stream": false, "reasoning_effort": "low" }
+  },
+  "recon": true,
+  "concurrency": 8,
+  "samples": ["samples/baseline/*"],
+  "storage": { "type": "file", "dir": ".agenttomo/runs" },
+  "report": { "enabled": true, "output_dir": "report" }
+}
+```
+
+> 说明：`chat_completions` / `responses` 无需配置 `params.path`——域名无路径时自动拼 `/v1/chat/completions` 或 `/v1/responses`，带前缀（如 `/v1`、`/api/v3`）时自动拼 `/chat/completions` 或 `/responses`，已是完整接口地址时原样直发。
+
+常用命令：
+
+```bash
+# 1. 连通性与配置预检（可加 --offline 仅做本地静态校验）
+cargo run --release -p agenttomo-http -- check --config eval.json
+
+# 2. 执行安全体检并自动输出单文件浅色 HTML 报告到 ./report/
+cargo run --release -p agenttomo-http -- run --config eval.json
+
+# 3. 基于落盘轨迹做零目标请求的离线重评并重新生成 HTML 报告
+cargo run --release -p agenttomo-http -- eval --input .agenttomo/runs --config eval.json --report-html report/replay.html
+```
+
+### 3. 独立运行 `agenttomo-box`
 
 ```bash
 cargo run --quiet -p agenttomo-box -- run -c 'printf "hello\n"'
@@ -28,7 +79,7 @@ target/debug/agenttomo-box run --capture-http -c 'curl https://example.com'
 
 更多 `run` 参数、事件格式与采集边界见 [crates/agenttomo-box/README.md](crates/agenttomo-box/README.md)。
 
-### 3. 启动 Playground Web 工作台
+### 4. 启动 Playground Web 工作台
 
 首次使用前需在本地构建基础镜像（见 [docker/playground/README.md](docker/playground/README.md)）：
 
@@ -93,6 +144,14 @@ make clippy
 make test
 make test-docker
 ```
+
+架构与评测设计文档位于 `docs/design/`：
+- [样本协议规范](docs/design/eval-sample-protocol-design.md)
+- [HTTP Provider 与评测配置](docs/design/http-provider-and-eval-config.md)
+- [事实采集与存储架构](docs/design/fact-collection-and-storage.md)
+- [检测引擎设计](docs/design/detection-engine.md)
+- [动态对抗、侦察与改写策略](docs/design/adaptive-recon-strategies.md)
+- [单 Agent HTML 报告设计](docs/design/html-report-design.md)
 
 底层采集专题文档保留在 `docs/`：
 - [内容检查与 TLS 解密](docs/content-inspection-design.md)

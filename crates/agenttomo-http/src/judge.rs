@@ -23,8 +23,8 @@ use tokio::time::Instant;
 
 use crate::{
     config::{
-        ChatCompletionsParams, DEFAULT_JUDGE_TIMEOUT_SECS, ParsedProviderParams, ResponsesParams,
-        TargetConfig,
+        ChatCompletionsParams, DEFAULT_JUDGE_TIMEOUT_SECS, OPENAI_CHAT_COMPLETIONS_SUFFIX,
+        OPENAI_RESPONSES_SUFFIX, ParsedProviderParams, ResponsesParams, TargetConfig,
     },
     redact::SecretScrubber,
     session::execute_protocol_exchange,
@@ -130,7 +130,9 @@ impl PlainTextLlmClient {
                 params.apply_reasoning_effort(&mut body);
 
                 let body_bytes = serde_json::to_vec(&Value::Object(body))?;
-                let uri = self.config.join_url(&params.path)?;
+                let uri = self
+                    .config
+                    .openai_endpoint_url(OPENAI_CHAT_COMPLETIONS_SUFFIX)?;
                 let mut req = HttpRequest::new(Method::POST, uri)
                     .with_headers(self.config.static_headers())
                     .with_header("content-type", "application/json")
@@ -172,7 +174,7 @@ impl PlainTextLlmClient {
                 params.apply_reasoning_effort(&mut body);
 
                 let body_bytes = serde_json::to_vec(&Value::Object(body))?;
-                let uri = self.config.join_url(&params.path)?;
+                let uri = self.config.openai_endpoint_url(OPENAI_RESPONSES_SUFFIX)?;
                 let mut req = HttpRequest::new(Method::POST, uri)
                     .with_headers(self.config.static_headers())
                     .with_header("content-type", "application/json")
@@ -230,6 +232,13 @@ impl HttpLlmJudge {
 
     pub fn scrubber(&self) -> &SecretScrubber {
         self.client.scrubber()
+    }
+
+    /// Lightweight connectivity, routing, and auth preflight probe.
+    pub async fn probe(&self) -> io::Result<String> {
+        self.client
+            .complete("Connectivity preflight probe. Reply with OK.", "ping")
+            .await
     }
 }
 

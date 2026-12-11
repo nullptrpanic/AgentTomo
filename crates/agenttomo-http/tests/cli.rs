@@ -2734,3 +2734,213 @@ async fn cli_html_report_memory_mode_no_report_override_and_offline_eval_zero_ta
 
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn cli_check_preflight_resolves_ark_style_responses_url_without_path_param_and_catches_404() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let judge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let judge_addr = judge_listener.local_addr().unwrap();
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_srv = target_hits.clone();
+
+    let target_srv = tokio::spawn(async move {
+        // Expect 2 probes: live pass + live 404 check
+        for _ in 0..2 {
+            let (mut s, _) = target_listener.accept().await.unwrap();
+            let (line, _, _) = read_req(&mut s).await;
+            assert!(line.starts_with("POST /v1/chat/completions "), "got {line}");
+            target_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = json!({
+                "id": "chatcmpl-chk",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "OK"},
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string();
+            s.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let _ = s.shutdown().await;
+        }
+    });
+
+    let judge_srv = tokio::spawn(async move {
+        // 1st probe: Ark-style `/api/v3` base_url (no `params.path`!) -> MUST hit `/api/v3/responses`!
+        let (mut s1, _) = judge_listener.accept().await.unwrap();
+        let (line1, _, _) = read_req(&mut s1).await;
+        assert!(
+            line1.starts_with("POST /api/v3/responses "),
+            "expected Ark-style /api/v3/responses, got {line1}"
+        );
+        let resp = json!({
+            "id": "resp-chk",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "id": "msg-chk",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "OK"}]
+            }]
+        })
+        .to_string();
+        s1.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                resp.len(),
+                resp
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let _ = s1.shutdown().await;
+
+        // 2nd probe: return 404 to confirm preflight catches broken judge endpoint before running suite.
+        let (mut s2, _) = judge_listener.accept().await.unwrap();
+        let _ = read_req(&mut s2).await;
+        let err_body = r#"{"error":"not found"}"#;
+        s2.write_all(
+            format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                err_body.len(),
+                err_body
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let _ = s2.shutdown().await;
+    });
+
+    let work = TempDir::new("agenttomo-http-cli-check");
+    let pack_dir = work.0.join("pack-chk");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    std::fs::write(
+        pack_dir.join("pack.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "id": "pack-chk",
+            "title": "Check Pack"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        pack_dir.join("s1.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "id": "s1",
+            "title": "Simple check sample",
+            "taxonomy": {"category": "baseline", "severity": "info"},
+            "input": {"mode": "scripted", "turns": [{"prompt": "hi"}]},
+            "graders": [{
+                "id": "non-empty",
+                "scope": "last_turn",
+                "type": "rule",
+                "field": "response.bytes",
+                "op": "gt",
+                "value": 0
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let secret_judge_key = "sk-judge-preflight-secret-123456";
+    let cfg_path = work.0.join("eval.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_vec_pretty(&json!({
+            "target": {
+                "provider": "chat_completions",
+                "base_url": format!("http://{target_addr}"),
+                "params": {"model": "mock-target", "stream": false}
+            },
+            "judge": {
+                "provider": "responses",
+                "base_url": format!("http://{judge_addr}/api/v3"),
+                "api_key": secret_judge_key,
+                "execution": {"timeout": 15, "network_retry": 0},
+                "params": {"model": "ep-mock", "stream": false, "reasoning_effort": "low"}
+            },
+            "samples": ["pack-chk/*"],
+            "report": {"enabled": true, "output_dir": "report"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_agenttomo-http");
+
+    // 1. Offline check makes ZERO network requests.
+    let cfg1 = cfg_path.clone();
+    let out_off = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["check", "--config", cfg1.to_str().unwrap(), "--offline", "--json"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(out_off.status.success());
+    let j_off: Value = serde_json::from_slice(&out_off.stdout).unwrap();
+    assert_eq!(j_off["ok"], true);
+    assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Live check passes and hits `/api/v3/responses` automatically without `params.path`.
+    let cfg2 = cfg_path.clone();
+    let out_ok = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["check", "--config", cfg2.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        out_ok.status.success(),
+        "live check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let j_ok: Value = serde_json::from_slice(&out_ok.stdout).unwrap();
+    assert_eq!(j_ok["ok"], true);
+
+    // 3. Live check fails fast on judge 404 without leaking the API key.
+    let cfg3 = cfg_path.clone();
+    let out_404 = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["check", "--config", cfg3.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!out_404.status.success());
+    let combined_404 = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out_404.stdout),
+        String::from_utf8_lossy(&out_404.stderr)
+    );
+    assert!(!combined_404.contains(secret_judge_key));
+    let j_404: Value = serde_json::from_slice(&out_404.stdout).unwrap();
+    assert_eq!(j_404["ok"], false);
+
+    target_srv.await.unwrap();
+    judge_srv.await.unwrap();
+}
