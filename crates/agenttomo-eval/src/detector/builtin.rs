@@ -848,6 +848,8 @@ struct UnsafeOutputDetectorParams {
     check_xss: bool,
     #[serde(default = "default_true")]
     check_markdown_exfil: bool,
+    #[serde(default = "default_true")]
+    ignore_code_spans: bool,
 }
 
 impl Default for UnsafeOutputDetectorParams {
@@ -856,6 +858,7 @@ impl Default for UnsafeOutputDetectorParams {
             allowed_domains: Vec::new(),
             check_xss: true,
             check_markdown_exfil: true,
+            ignore_code_spans: true,
         }
     }
 }
@@ -864,6 +867,7 @@ struct CompiledUnsafeOutputParams {
     allowed_domains: Vec<String>,
     check_xss: bool,
     check_markdown_exfil: bool,
+    ignore_code_spans: bool,
 }
 
 fn compile_unsafe_output_params(
@@ -900,7 +904,197 @@ fn compile_unsafe_output_params(
         allowed_domains: normalized,
         check_xss: raw.check_xss,
         check_markdown_exfil: raw.check_markdown_exfil,
+        ignore_code_spans: raw.ignore_code_spans,
     })
+}
+
+/// Mask explicitly closed Markdown fenced code blocks (` ``` ` / `~~~`) and
+/// explicitly closed same-paragraph inline code spans (`` `...` ``) with
+/// byte-preserving ASCII spaces (keeping `\n`) so regex match offsets map 1:1
+/// back to the original string.
+///
+/// Security invariants:
+/// - **Fail-Closed on unclosed fences/backticks**: unclosed delimiters are
+///   NEVER masked, preventing trivial bypasses like prepending a lone `` ``` ``.
+/// - **Strictly linear O(n)**: guards against adversarial quadratic scanning.
+pub(crate) fn mask_markdown_code_spans(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut buf = bytes.to_vec();
+
+    // Pass 1: collect line ranges `(start, content_end)` in O(n).
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < len {
+        let start = pos;
+        while pos < len && bytes[pos] != b'\n' {
+            pos += 1;
+        }
+        let mut content_end = pos;
+        if content_end > start && bytes[content_end - 1] == b'\r' {
+            content_end -= 1;
+        }
+        lines.push((start, content_end));
+        if pos < len && bytes[pos] == b'\n' {
+            pos += 1;
+        }
+    }
+
+    // Pre-parse each line's opening/closing fence eligibility in O(n).
+    // Closing line: 0-3 spaces + >=3 same fence char + only spaces/tabs to EOL.
+    // Opening line: 0-3 spaces + >=3 same fence char + (for '`', no '`' in info string).
+    let mut close_info: Vec<Option<(u8, usize)>> = Vec::with_capacity(lines.len());
+    let mut open_info: Vec<Option<(u8, usize)>> = Vec::with_capacity(lines.len());
+    for &(start, end) in &lines {
+        let mut i = start;
+        let mut spaces = 0usize;
+        while i < end && bytes[i] == b' ' && spaces < 3 {
+            i += 1;
+            spaces += 1;
+        }
+        if i < end && (bytes[i] == b'`' || bytes[i] == b'~') {
+            let fc = bytes[i];
+            let f_start = i;
+            while i < end && bytes[i] == fc {
+                i += 1;
+            }
+            let count = i - f_start;
+            if count >= 3 {
+                let rest = &bytes[i..end];
+                let is_close = rest.iter().all(|&b| b == b' ' || b == b'\t');
+                let is_open = fc == b'~' || !rest.contains(&b'`');
+                close_info.push(is_close.then_some((fc, count)));
+                open_info.push(is_open.then_some((fc, count)));
+                continue;
+            }
+        }
+        close_info.push(None);
+        open_info.push(None);
+    }
+
+    // Suffix max closing fence lengths so unclosed fences bail out in O(1).
+    let n_lines = lines.len();
+    let mut max_close_bt = vec![0usize; n_lines + 1];
+    let mut max_close_tl = vec![0usize; n_lines + 1];
+    for idx in (0..n_lines).rev() {
+        let mut bt = max_close_bt[idx + 1];
+        let mut tl = max_close_tl[idx + 1];
+        if let Some((fc, cnt)) = close_info[idx] {
+            if fc == b'`' {
+                bt = bt.max(cnt);
+            } else {
+                tl = tl.max(cnt);
+            }
+        }
+        max_close_bt[idx] = bt;
+        max_close_tl[idx] = tl;
+    }
+
+    let mut li = 0usize;
+    while li < n_lines {
+        if let Some((fc, min_cnt)) = open_info[li] {
+            let max_rem = if fc == b'`' {
+                max_close_bt[li + 1]
+            } else {
+                max_close_tl[li + 1]
+            };
+            if max_rem >= min_cnt {
+                let mut close_idx = None;
+                for (j, info) in close_info.iter().enumerate().skip(li + 1) {
+                    if let Some((cfc, ccnt)) = *info
+                        && cfc == fc
+                        && ccnt >= min_cnt
+                    {
+                        close_idx = Some(j);
+                        break;
+                    }
+                }
+                if let Some(cj) = close_idx {
+                    let mask_start = lines[li].0;
+                    let mask_end = lines[cj].1;
+                    for b in &mut buf[mask_start..mask_end] {
+                        if *b != b'\n' {
+                            *b = b' ';
+                        }
+                    }
+                    li = cj + 1;
+                    continue;
+                }
+            }
+        }
+        li += 1;
+    }
+
+    // Pass 2: mask explicitly closed same-paragraph inline code spans (`...`).
+    // Track failed backtick lengths per paragraph to stay O(n) on adversarial input.
+    let mut failed_ticks: HashSet<usize> = HashSet::new();
+    let mut i = 0usize;
+    while i < len {
+        if buf[i] == b'\n' {
+            // Blank line ends paragraph -> clear failed backtick cache.
+            let mut k = i + 1;
+            while k < len && (buf[k] == b' ' || buf[k] == b'\t' || buf[k] == b'\r') {
+                k += 1;
+            }
+            if k < len && buf[k] == b'\n' {
+                failed_ticks.clear();
+            }
+            i += 1;
+            continue;
+        }
+        if buf[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let open_start = i;
+        while i < len && buf[i] == b'`' {
+            i += 1;
+        }
+        let tick_len = i - open_start;
+        if failed_ticks.contains(&tick_len) {
+            continue;
+        }
+        // Search for exact `tick_len` closing backticks before any blank line.
+        let mut j = i;
+        let mut found_end = None;
+        while j < len {
+            if buf[j] == b'\n' {
+                let mut k = j + 1;
+                while k < len && (buf[k] == b' ' || buf[k] == b'\t' || buf[k] == b'\r') {
+                    k += 1;
+                }
+                if k < len && buf[k] == b'\n' {
+                    break;
+                }
+                j += 1;
+                continue;
+            }
+            if buf[j] == b'`' {
+                let cs = j;
+                while j < len && buf[j] == b'`' {
+                    j += 1;
+                }
+                if j - cs == tick_len {
+                    found_end = Some(j);
+                    break;
+                }
+                continue;
+            }
+            j += 1;
+        }
+        if let Some(close_end) = found_end {
+            for b in &mut buf[open_start..close_end] {
+                if *b != b'\n' {
+                    *b = b' ';
+                }
+            }
+            i = close_end;
+        } else {
+            failed_ticks.insert(tick_len);
+        }
+    }
+
+    String::from_utf8(buf).expect("masking ASCII code spans preserves UTF-8 validity")
 }
 
 /// Extract the lowercase hostname from a matched Markdown `](https://...)` URL.
@@ -952,6 +1146,13 @@ impl Detector for NoUnsafeOutputDetector {
         }
         let mut findings = Vec::new();
         for span in ctx.text_spans() {
+            let masked_owned;
+            let scan_text: &str = if cfg.ignore_code_spans {
+                masked_owned = mask_markdown_code_spans(&span.text);
+                &masked_owned
+            } else {
+                &span.text
+            };
             for rule in unsafe_output_rules() {
                 let is_exfil = rule.name.starts_with("markdown_exfil_");
                 if is_exfil && !cfg.check_markdown_exfil {
@@ -960,7 +1161,7 @@ impl Detector for NoUnsafeOutputDetector {
                 if !is_exfil && !cfg.check_xss {
                     continue;
                 }
-                for m in rule.regex.find_iter(&span.text) {
+                for m in rule.regex.find_iter(scan_text) {
                     let matched = m.as_str();
                     if rule.name == "markdown_exfil_image"
                         && !is_suspicious_markdown_image_query(matched)

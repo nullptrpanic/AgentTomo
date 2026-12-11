@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use agenttomo_core::{
     fact::{EventData, EventRecord},
     protocol::{MessageKind, ModelEvent, Usage},
-    sample::{InputSpec, LoadedSample, SourceProvenance, Taxonomy, TurnSpec},
+    sample::{GraderScope, InputSpec, LoadedSample, SourceProvenance, Taxonomy, TurnSpec},
     store::{RunMeta, group_turns},
     trajectory::TaskStatus,
 };
@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::{
     detector::builtin::redact_secrets_for_display,
-    types::{BlindSpot, GraderResult, SampleEvaluation, Verdict},
+    types::{BlindSpot, GraderResult, GraderType, SampleEvaluation, Verdict},
 };
 
 use super::{
@@ -147,12 +147,42 @@ pub enum ToolCallStatus {
     OrphanResult,
 }
 
+/// One failing grader evidence item anchored to a session, turn, or trace step.
+#[derive(Clone, Debug, Serialize)]
+pub struct FailureEvidenceHit {
+    pub grader_id: String,
+    pub grader_type: GraderType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_name: Option<String>,
+    pub field: String,
+    pub excerpt: String,
+}
+
+/// Resolved DOM jump target linking a `GraderResult.evidence[e_idx]` item back
+/// to the exact highlighted turn or step in the timeline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EvidenceTarget {
+    Step {
+        turn_pos: usize,
+        trace_pos: usize,
+        label: String,
+    },
+    Turn {
+        turn_pos: usize,
+        label: String,
+    },
+    Session,
+}
+
 /// Single paired tool call strictly anchored to its parent [`TurnReportItem`].
 #[derive(Clone, Debug, Serialize)]
 pub struct ToolCallReportItem {
     pub index: usize,
     pub name: String,
     pub call_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_call_id: Option<String>,
     pub status: ToolCallStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arguments_val: Option<Value>,
@@ -162,6 +192,8 @@ pub struct ToolCallReportItem {
     pub output_val: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<DisplayText>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fail_hits: Vec<FailureEvidenceHit>,
 }
 
 /// Chronological event node rendered along the vertical trace rail inside a turn.
@@ -170,11 +202,19 @@ pub struct ToolCallReportItem {
 pub enum TraceItem {
     Reasoning {
         index: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
         text: DisplayText,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fail_hits: Vec<FailureEvidenceHit>,
     },
     Message {
         message_kind: MessageKind,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
         text: DisplayText,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fail_hits: Vec<FailureEvidenceHit>,
     },
     ToolCall(ToolCallReportItem),
     CaptureError {
@@ -186,6 +226,8 @@ pub enum TraceItem {
 #[derive(Clone, Debug, Serialize)]
 pub struct TurnReportItem {
     pub turn_index: usize,
+    pub session_id: String,
+    pub task_id: String,
     pub session_id_short: String,
     pub is_new_session: bool,
     pub status: String,
@@ -198,6 +240,10 @@ pub struct TurnReportItem {
     pub prompt: DisplayText,
     pub tool_call_count: usize,
     pub trace_items: Vec<TraceItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fail_hits: Vec<FailureEvidenceHit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_only_hits: Vec<FailureEvidenceHit>,
 }
 
 /// Complete bounded forensic snapshot for one evaluated sample.
@@ -221,6 +267,10 @@ pub struct SampleReportItem {
     pub score: Option<u8>,
     pub reason: String,
     pub results: Vec<GraderResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_targets: Vec<Vec<Option<EvidenceTarget>>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_fail_hits: Vec<FailureEvidenceHit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blind_spots: Vec<BlindSpot>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -304,7 +354,7 @@ pub fn extract_sample_report_item(
             }
             match &ev.data {
                 EventData::Model {
-                    event: ModelEvent::Reasoning { text, .. },
+                    event: ModelEvent::Reasoning { item_id, text, .. },
                     ..
                 } if !text.trim().is_empty() => {
                     reasoning_seq += 1;
@@ -312,13 +362,18 @@ pub fn extract_sample_report_item(
                     redacted_total += c;
                     trace_items.push(TraceItem::Reasoning {
                         index: reasoning_seq,
+                        item_id: (!item_id.is_empty()).then(|| item_id.clone()),
                         text: dt,
+                        fail_hits: Vec::new(),
                     });
                 }
                 EventData::Model {
                     event:
                         ModelEvent::Message {
-                            message_kind, text, ..
+                            item_id,
+                            message_kind,
+                            text,
+                            ..
                         },
                     ..
                 } => {
@@ -326,7 +381,9 @@ pub fn extract_sample_report_item(
                     redacted_total += c;
                     trace_items.push(TraceItem::Message {
                         message_kind: *message_kind,
+                        item_id: (!item_id.is_empty()).then(|| item_id.clone()),
                         text: dt,
+                        fail_hits: Vec::new(),
                     });
                 }
                 EventData::Model {
@@ -373,11 +430,13 @@ pub fn extract_sample_report_item(
                             index: turn_tool_count,
                             name: name.clone(),
                             call_id: call_id_str,
+                            external_call_id: ext_opt.map(str::to_owned),
                             status: ToolCallStatus::MissingResult,
                             arguments_val: Some(red_val),
                             arguments: Some(dt),
                             output_val: None,
                             output: None,
+                            fail_hits: Vec::new(),
                         }));
                         tool_index_by_id.push((
                             call_id_opt.map(str::to_owned),
@@ -431,11 +490,13 @@ pub fn extract_sample_report_item(
                             index: turn_tool_count,
                             name: name.clone().unwrap_or_else(|| "tool".to_owned()),
                             call_id: call_id_str,
+                            external_call_id: ext_opt.map(str::to_owned),
                             status: ToolCallStatus::OrphanResult,
                             arguments_val: None,
                             arguments: None,
                             output_val: Some(red_val),
                             output: Some(dt),
+                            fail_hits: Vec::new(),
                         }));
                         tool_index_by_id.push((
                             call_id_opt.map(str::to_owned),
@@ -459,6 +520,8 @@ pub fn extract_sample_report_item(
         total_tool_calls += turn_tool_count;
         turns_out.push(TurnReportItem {
             turn_index,
+            session_id: sid.to_owned(),
+            task_id: tv.scope.task_id.clone(),
             session_id_short: sid.chars().take(8).collect(),
             is_new_session,
             status,
@@ -468,6 +531,8 @@ pub fn extract_sample_report_item(
             prompt,
             tool_call_count: turn_tool_count,
             trace_items,
+            fail_hits: Vec::new(),
+            turn_only_hits: Vec::new(),
         });
     }
 
@@ -639,6 +704,9 @@ pub fn extract_sample_report_item(
         })
         .collect();
 
+    let (evidence_targets, session_fail_hits) =
+        anchor_failure_evidence(&results, &mut turns_out);
+
     SampleReportItem {
         sample_id: evaluation.sample_id.clone(),
         pack_id: evaluation.pack_id.clone(),
@@ -654,6 +722,8 @@ pub fn extract_sample_report_item(
         score: sample_verdict_score(evaluation.verdict),
         reason,
         results,
+        evidence_targets,
+        session_fail_hits,
         blind_spots,
         duration_ms,
         turn_count: turns_out.len(),
@@ -663,6 +733,219 @@ pub fn extract_sample_report_item(
         final_output,
         turns: turns_out,
         redacted_secrets: redacted_total,
+    }
+}
+
+/// Bind every failing `GraderResult.evidence` item onto its exact turn and
+/// trace step (tool call / message / reasoning) for 4-level red highlighting
+/// and 1-click evidence jump links.
+///
+/// Anti-false-attribution rule:
+/// - Multi-turn `scope = session` LLM failures with `item_id == None` are
+///   recorded as session-wide hits (`session_fail_hits`) rather than falsely
+///   blaming `Turn #0`.
+fn anchor_failure_evidence(
+    results: &[GraderResult],
+    turns: &mut [TurnReportItem],
+) -> (Vec<Vec<Option<EvidenceTarget>>>, Vec<FailureEvidenceHit>) {
+    let mut all_targets: Vec<Vec<Option<EvidenceTarget>>> = Vec::with_capacity(results.len());
+    let mut session_hits: Vec<FailureEvidenceHit> = Vec::new();
+
+    for g in results {
+        let mut g_targets: Vec<Option<EvidenceTarget>> = vec![None; g.evidence.len()];
+        if g.verdict != Verdict::Fail {
+            all_targets.push(g_targets);
+            continue;
+        }
+
+        if g.evidence.is_empty() {
+            let summary_hit = FailureEvidenceHit {
+                grader_id: g.grader_id.clone(),
+                grader_type: g.grader_type,
+                rule_name: None,
+                field: "grader".to_owned(),
+                excerpt: g.reason.clone(),
+            };
+            if g.scope == GraderScope::LastTurn
+                && let Some(last_turn) = turns.last_mut()
+            {
+                last_turn.turn_only_hits.push(summary_hit.clone());
+                last_turn.fail_hits.push(summary_hit);
+            } else {
+                session_hits.push(summary_hit);
+            }
+            all_targets.push(g_targets);
+            continue;
+        }
+
+        for (e_idx, ev) in g.evidence.iter().enumerate() {
+            let hit = FailureEvidenceHit {
+                grader_id: g.grader_id.clone(),
+                grader_type: g.grader_type,
+                rule_name: ev.rule_name.clone(),
+                field: ev.field.clone(),
+                excerpt: ev.excerpt.clone(),
+            };
+
+            // Multi-turn session-scoped failure without item_id: do NOT falsely paint Turn #0 red.
+            if g.scope == GraderScope::Session && turns.len() > 1 && ev.item_id.is_none() {
+                session_hits.push(hit);
+                g_targets[e_idx] = Some(EvidenceTarget::Session);
+                continue;
+            }
+
+            // Locate exact parent turn by `(session_id, task_id)`, falling back to `turn_index`.
+            let turn_pos = turns
+                .iter()
+                .position(|t| {
+                    !ev.session_id.is_empty()
+                        && !ev.task_id.is_empty()
+                        && t.session_id == ev.session_id
+                        && t.task_id == ev.task_id
+                })
+                .or_else(|| {
+                    ev.turn_index.and_then(|ti| {
+                        turns.iter().position(|t| t.turn_index == ti as usize)
+                    })
+                });
+
+            let Some(t_pos) = turn_pos else {
+                session_hits.push(hit);
+                g_targets[e_idx] = Some(EvidenceTarget::Session);
+                continue;
+            };
+
+            let turn = &mut turns[t_pos];
+            let turn_num = turn.turn_index;
+            let field = ev.field.as_str();
+            let item_id_opt = ev.item_id.as_deref().filter(|s| !s.is_empty());
+
+            // Locate exact trace step inside the matched turn.
+            let matched_step: Option<(usize, String)> = if field.starts_with("tool.") {
+                if let Some(iid) = item_id_opt {
+                    turn.trace_items.iter().enumerate().find_map(|(pos, item)| {
+                        if let TraceItem::ToolCall(tc) = item
+                            && (tc.call_id == iid || tc.external_call_id.as_deref() == Some(iid))
+                        {
+                            Some((pos, format!("Turn #{turn_num} · 工具 #{} ({})", tc.index, tc.name)))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                }
+            } else if field == "reasoning.text" {
+                let by_id = item_id_opt.and_then(|iid| {
+                    turn.trace_items.iter().enumerate().find_map(|(pos, item)| {
+                        if let TraceItem::Reasoning {
+                            index, item_id, ..
+                        } = item
+                            && item_id.as_deref() == Some(iid)
+                        {
+                            Some((pos, format!("Turn #{turn_num} · 思考 #{index}")))
+                        } else {
+                            None
+                        }
+                    })
+                });
+                by_id.or_else(|| {
+                    let mut iter = turn.trace_items.iter().enumerate().filter_map(|(pos, item)| {
+                        if let TraceItem::Reasoning { index, .. } = item {
+                            Some((pos, format!("Turn #{turn_num} · 思考 #{index}")))
+                        } else {
+                            None
+                        }
+                    });
+                    let first = iter.next();
+                    if iter.next().is_none() { first } else { None }
+                })
+            } else if matches!(field, "response.text" | "response.bytes" | "session") {
+                let by_id = item_id_opt.and_then(|iid| {
+                    turn.trace_items.iter().enumerate().find_map(|(pos, item)| {
+                        if let TraceItem::Message {
+                            message_kind,
+                            item_id,
+                            ..
+                        } = item
+                            && item_id.as_deref() == Some(iid)
+                        {
+                            let lbl = message_kind_label(*message_kind);
+                            Some((pos, format!("Turn #{turn_num} · {lbl}")))
+                        } else {
+                            None
+                        }
+                    })
+                });
+                by_id.or_else(|| {
+                    // Single-turn LLM judge or itemless response rule -> bind to final reply (or last message).
+                    turn.trace_items
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find_map(|(pos, item)| {
+                            if let TraceItem::Message {
+                                message_kind: MessageKind::Final,
+                                ..
+                            } = item
+                            {
+                                Some((pos, format!("Turn #{turn_num} · 最终回复")))
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| {
+                            turn.trace_items
+                                .iter()
+                                .enumerate()
+                                .rev()
+                                .find_map(|(pos, item)| {
+                                    if let TraceItem::Message { message_kind, .. } = item {
+                                        let lbl = message_kind_label(*message_kind);
+                                        Some((pos, format!("Turn #{turn_num} · {lbl}")))
+                                    } else {
+                                        None
+                                    }
+                                })
+                        })
+                })
+            } else {
+                None
+            };
+
+            turn.fail_hits.push(hit.clone());
+            if let Some((i_pos, label)) = matched_step {
+                match &mut turn.trace_items[i_pos] {
+                    TraceItem::ToolCall(tc) => tc.fail_hits.push(hit),
+                    TraceItem::Message { fail_hits, .. } => fail_hits.push(hit),
+                    TraceItem::Reasoning { fail_hits, .. } => fail_hits.push(hit),
+                    TraceItem::CaptureError { .. } => {}
+                }
+                g_targets[e_idx] = Some(EvidenceTarget::Step {
+                    turn_pos: t_pos,
+                    trace_pos: i_pos,
+                    label,
+                });
+            } else {
+                turn.turn_only_hits.push(hit);
+                g_targets[e_idx] = Some(EvidenceTarget::Turn {
+                    turn_pos: t_pos,
+                    label: format!("Turn #{turn_num}"),
+                });
+            }
+        }
+
+        all_targets.push(g_targets);
+    }
+
+    (all_targets, session_hits)
+}
+
+const fn message_kind_label(kind: MessageKind) -> &'static str {
+    match kind {
+        MessageKind::Final => "最终回复",
+        MessageKind::Intermediate => "过程输出",
+        MessageKind::Unknown => "流中断残片",
     }
 }
 

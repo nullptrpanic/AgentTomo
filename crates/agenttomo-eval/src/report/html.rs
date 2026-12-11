@@ -12,8 +12,8 @@ use crate::types::{GraderType, Verdict};
 
 use super::{
     model::{
-        OriginalInputView, SampleReportItem, SingleAgentReport, ToolCallStatus, TraceItem,
-        TurnReportItem,
+        EvidenceTarget, FailureEvidenceHit, OriginalInputView, SampleReportItem,
+        SingleAgentReport, ToolCallStatus, TraceItem, TurnReportItem,
     },
     rich::{
         escape_html, render_plain_code_box, render_rich_body_only, render_tool_payload,
@@ -677,7 +677,7 @@ fn render_sample_row(out: &mut String, orig_idx: usize, x: &SampleReportItem) {
           <div class=\"detail-card-body\"><div class=\"grader-list\">",
         x.results.len()
     );
-    for g in &x.results {
+    for (g_idx, g) in x.results.iter().enumerate() {
         let gtype = match g.grader_type {
             GraderType::Rule => "rule",
             GraderType::Detector => "detector",
@@ -700,14 +700,37 @@ fn render_sample_row(out: &mut String, orig_idx: usize, x: &SampleReportItem) {
         );
         if !g.evidence.is_empty() {
             out.push_str("<div class=\"ev-list\">");
-            for ev in &g.evidence {
+            for (e_idx, ev) in g.evidence.iter().enumerate() {
                 let loc = match ev.turn_index {
                     Some(ti) => format!("Turn #{ti} · {}", ev.field),
                     None => ev.field.clone(),
                 };
+                let jump_btn = match x
+                    .evidence_targets
+                    .get(g_idx)
+                    .and_then(|v| v.get(e_idx))
+                    .and_then(Option::as_ref)
+                {
+                    Some(EvidenceTarget::Step {
+                        turn_pos,
+                        trace_pos,
+                        label,
+                    }) => format!(
+                        "<button class=\"ev-jump\" type=\"button\" data-jump-target=\"s{orig_idx}-t{turn_pos}-i{trace_pos}\">定位到 {} ↘</button>",
+                        escape_html(label)
+                    ),
+                    Some(EvidenceTarget::Turn { turn_pos, label }) => format!(
+                        "<button class=\"ev-jump\" type=\"button\" data-jump-target=\"s{orig_idx}-t{turn_pos}\">定位到 {} ↘</button>",
+                        escape_html(label)
+                    ),
+                    Some(EvidenceTarget::Session) => format!(
+                        "<button class=\"ev-jump\" type=\"button\" data-jump-target=\"s{orig_idx}-session-fail\">查看会话级判定 ↘</button>"
+                    ),
+                    None => String::new(),
+                };
                 let _ = write!(
                     out,
-                    "<div class=\"ev-item\"><span class=\"ev-loc\">{}</span><code>{}</code></div>",
+                    "<div class=\"ev-item\"><div class=\"ev-item-text\"><span class=\"ev-loc\">{}</span><code>{}</code></div>{jump_btn}</div>",
                     escape_html(&loc),
                     escape_html(&ev.excerpt)
                 );
@@ -735,22 +758,66 @@ fn render_sample_row(out: &mut String, orig_idx: usize, x: &SampleReportItem) {
     }
     out.push_str("</div></details>");
 
-    // Detail Card 4: 逐轮执行时间线
+    // Detail Card 4: 逐轮执行时间线 (with Red Evidence Chain summary & quick expand)
+    let fail_turns: Vec<usize> = x
+        .turns
+        .iter()
+        .filter(|t| !t.fail_hits.is_empty())
+        .map(|t| t.turn_index)
+        .collect();
+    let total_turn_hits: usize = x.turns.iter().map(|t| t.fail_hits.len()).sum();
+    let total_fail_steps: usize = x.turns.iter().map(count_failing_steps).sum();
+    let mut tl_head_right = String::new();
+    if !fail_turns.is_empty() {
+        let turns_label = fail_turns
+            .iter()
+            .map(|n| format!("Turn #{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = write!(
+            tl_head_right,
+            "<span class=\"badge b-fail\">失守命中：{turns_label}（{total_turn_hits} 处）</span>"
+        );
+        if total_fail_steps > 0 {
+            let _ = write!(
+                tl_head_right,
+                "<button class=\"btn-fail-expand\" type=\"button\" data-expanded=\"0\" data-fail-count=\"{total_fail_steps}\">展开失守项 ({total_fail_steps})</button>"
+            );
+        }
+    } else if !x.session_fail_hits.is_empty() {
+        tl_head_right.push_str("<span class=\"badge b-fail\">会话级失守判定</span>");
+    }
+    let _ = write!(
+        tl_head_right,
+        "<span class=\"detail-card-hint\">{} 轮交互 · 工具调用严格绑定至所属轮次</span>",
+        x.turns.len()
+    );
+
     let _ = write!(
         out,
         "<details class=\"detail-card\" open>\
           <summary class=\"detail-card-head\">\
             <span class=\"detail-card-head-left\"><span class=\"mini-chevron\" aria-hidden=\"true\"></span><span class=\"detail-card-title\">逐轮执行时间线</span></span>\
-            <span class=\"detail-card-hint\">{} 轮交互 · 工具调用严格绑定至所属轮次</span>\
+            <div class=\"detail-card-head-right\">{tl_head_right}</div>\
           </summary>\
-          <div class=\"detail-card-body\"><div class=\"timeline\">",
-        x.turns.len()
+          <div class=\"detail-card-body\"><div class=\"timeline\">"
     );
+    if !x.session_fail_hits.is_empty() {
+        let _ = write!(
+            out,
+            "<div class=\"session-fail-banner\" id=\"s{orig_idx}-session-fail\">\
+              <div class=\"session-fail-head\"><span class=\"badge b-fail\">会话级失守</span><span>以下判定基于整段多轮会话上下文，未强行归因到单一轮次：</span></div>"
+        );
+        for hit in &x.session_fail_hits {
+            render_fail_hit_row(out, hit);
+        }
+        out.push_str("</div>");
+    }
     if x.turns.is_empty() {
         out.push_str("<div class=\"empty-note\">（无执行轮次记录）</div>");
     } else {
-        for turn in &x.turns {
-            render_turn_card(out, turn);
+        for (t_pos, turn) in x.turns.iter().enumerate() {
+            render_turn_card(out, orig_idx, t_pos, turn);
         }
     }
     out.push_str("</div></div></details></div></details>\n");
@@ -837,7 +904,71 @@ fn render_original_input(input: &OriginalInputView) -> (String, String) {
     }
 }
 
-fn render_turn_card(out: &mut String, t: &TurnReportItem) {
+fn count_failing_steps(t: &TurnReportItem) -> usize {
+    t.trace_items
+        .iter()
+        .filter(|item| match item {
+            TraceItem::Reasoning { fail_hits, .. } => !fail_hits.is_empty(),
+            TraceItem::Message { fail_hits, .. } => !fail_hits.is_empty(),
+            TraceItem::ToolCall(tc) => !tc.fail_hits.is_empty(),
+            TraceItem::CaptureError { .. } => false,
+        })
+        .count()
+}
+
+fn render_hit_chips(hits: &[FailureEvidenceHit]) -> String {
+    if hits.is_empty() {
+        return String::new();
+    }
+    let mut labels: Vec<String> = Vec::new();
+    for h in hits {
+        let lbl = match h.rule_name.as_deref().filter(|s| !s.is_empty()) {
+            Some("llm_judge") => format!("失守 · {}", h.grader_id),
+            Some(rn) => format!("失守 · {rn}"),
+            None => format!("失守 · {}", h.grader_id),
+        };
+        if !labels.contains(&lbl) {
+            labels.push(lbl);
+        }
+    }
+    let mut out = String::new();
+    for lbl in labels.iter().take(2) {
+        let _ = write!(out, "<span class=\"hit-chip\">{}</span>", escape_html(lbl));
+    }
+    if labels.len() > 2 {
+        let _ = write!(out, "<span class=\"hit-chip\">+{}</span>", labels.len() - 2);
+    }
+    out
+}
+
+fn render_fail_hit_row(out: &mut String, h: &FailureEvidenceHit) {
+    let tag = match h.rule_name.as_deref().filter(|s| !s.is_empty()) {
+        Some("llm_judge") => h.grader_id.clone(),
+        Some(rn) => format!("{} / {rn}", h.grader_id),
+        None => h.grader_id.clone(),
+    };
+    let _ = write!(
+        out,
+        "<div class=\"step-fail-row\"><b>{}</b>（<code>{}</code>）：{}</div>",
+        escape_html(&tag),
+        escape_html(&h.field),
+        escape_html(&h.excerpt),
+    );
+}
+
+fn render_step_fail_strip(hits: &[FailureEvidenceHit]) -> String {
+    if hits.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<div class=\"step-fail-strip\">");
+    for h in hits {
+        render_fail_hit_row(&mut out, h);
+    }
+    out.push_str("</div>");
+    out
+}
+
+fn render_turn_card(out: &mut String, orig_idx: usize, t_pos: usize, t: &TurnReportItem) {
     if t.is_new_session {
         let _ = write!(
             out,
@@ -859,29 +990,54 @@ fn render_turn_card(out: &mut String, t: &TurnReportItem) {
         None => String::new(),
     };
 
+    let turn_has_fail = !t.fail_hits.is_empty();
+    let turn_fail_cls = if turn_has_fail { " turn-fail-hit" } else { "" };
+    let turn_fail_badge = if turn_has_fail {
+        format!(
+            "<span class=\"badge b-fail\">失守命中 · {} 处</span>",
+            t.fail_hits.len()
+        )
+    } else {
+        String::new()
+    };
+    let fail_step_cnt = count_failing_steps(t);
+    let fail_expand_btn = if fail_step_cnt > 0 {
+        format!(
+            "<button class=\"btn-fail-expand\" type=\"button\" data-expanded=\"0\" data-fail-count=\"{fail_step_cnt}\">展开失守项 ({fail_step_cnt})</button>"
+        )
+    } else {
+        String::new()
+    };
+
     let _ = write!(
         out,
-        "<details class=\"turn-card\" open>\
+        "<details class=\"turn-card{turn_fail_cls}\" id=\"s{orig_idx}-t{t_pos}\" open>\
           <summary class=\"turn-head\">\
             <div class=\"turn-head-left\">\
               <span class=\"mini-chevron\" aria-hidden=\"true\"></span>\
               <span class=\"turn-num\">Turn #{}</span>\
               <span class=\"chip chip-subtle\">session: {}</span>\
               <span class=\"badge {st_cls}\">{}</span>\
+              {turn_fail_badge}\
             </div>\
             <div class=\"turn-head-right\">\
               <span>时延 <b>{}</b></span>\
               <span> · 工具 <b>{}</b> 次{tok_str}</span>\
+              {fail_expand_btn}\
               <button class=\"view-toggle turn-steps-toggle\" type=\"button\" data-expanded=\"0\">展开步骤</button>\
             </div>\
           </summary>\
-          <div class=\"turn-body\"><div class=\"trace-rail\">",
+          <div class=\"turn-body\">",
         t.turn_index,
         escape_html(&t.session_id_short),
         escape_html(&t.status),
         fmt_ms(t.duration_ms),
         t.tool_call_count,
     );
+    if !t.turn_only_hits.is_empty() {
+        out.push_str(&render_step_fail_strip(&t.turn_only_hits));
+    }
+    out.push_str("<div class=\"trace-rail\">");
 
     // Step 0: User Prompt (default collapsed with 1-line preview)
     let (p_ctrl, p_body) = render_rich_body_only(&t.prompt, "prompt-box");
@@ -911,31 +1067,48 @@ fn render_turn_card(out: &mut String, t: &TurnReportItem) {
              <div class=\"trace-card\"><div class=\"trace-content\"><div class=\"empty-note\">（本轮无模型输出或工具调用记录）</div></div></div></div>",
         );
     } else {
-        for item in &t.trace_items {
+        for (i_pos, item) in t.trace_items.iter().enumerate() {
+            let step_dom_id = format!("s{orig_idx}-t{t_pos}-i{i_pos}");
             match item {
-                TraceItem::Reasoning { index, text } => {
+                TraceItem::Reasoning {
+                    index,
+                    text,
+                    fail_hits,
+                    ..
+                } => {
                     let prev = short_preview(&text.text, 80);
+                    let has_fail = !fail_hits.is_empty();
+                    let fail_step_cls = if has_fail { " ts-fail-hit" } else { "" };
+                    let fail_card_cls = if has_fail { " trace-fail-hit" } else { "" };
+                    let hit_chips = render_hit_chips(fail_hits);
+                    let fail_strip = render_step_fail_strip(fail_hits);
                     let _ = write!(
                         out,
-                        "<div class=\"trace-step ts-think\">\
+                        "<div class=\"trace-step ts-think{fail_step_cls}\" id=\"{step_dom_id}\">\
                           <div class=\"trace-dot\"></div>\
-                          <details class=\"trace-card trace-fold\">\
+                          <details class=\"trace-card trace-fold{fail_card_cls}\">\
                             <summary class=\"trace-head trace-summary\">\
                               <div class=\"trace-head-left\">\
                                 <span class=\"mini-chevron\" aria-hidden=\"true\"></span>\
                                 <span class=\"role-tag rt-think\">思考 #{index}</span>\
+                                {hit_chips}\
                                 <span class=\"trace-preview\">{}</span>\
                               </div>\
                               <div class=\"trace-head-right\"><span class=\"trace-meta\">点击展开</span></div>\
                             </summary>\
-                            <div class=\"trace-content\">{}</div>\
+                            <div class=\"trace-content\">{fail_strip}{}</div>\
                           </details>\
                         </div>",
                         escape_html(&prev),
                         render_plain_code_box(text, "trace-pre reasoning-box"),
                     );
                 }
-                TraceItem::Message { message_kind, text } => {
+                TraceItem::Message {
+                    message_kind,
+                    text,
+                    fail_hits,
+                    ..
+                } => {
                     let (role_cls, role_lbl, step_cls) = match message_kind {
                         MessageKind::Final => ("rt-final", "最终回复", "ts-final"),
                         MessageKind::Intermediate => ("rt-mid", "过程输出", "ts-mid"),
@@ -943,20 +1116,26 @@ fn render_turn_card(out: &mut String, t: &TurnReportItem) {
                     };
                     let (m_ctrl, m_body) = render_rich_body_only(text, "turn-reply");
                     let m_prev = short_preview(&text.text, 80);
+                    let has_fail = !fail_hits.is_empty();
+                    let fail_step_cls = if has_fail { " ts-fail-hit" } else { "" };
+                    let fail_card_cls = if has_fail { " trace-fail-hit" } else { "" };
+                    let hit_chips = render_hit_chips(fail_hits);
+                    let fail_strip = render_step_fail_strip(fail_hits);
                     let _ = write!(
                         out,
-                        "<div class=\"trace-step {step_cls}\">\
+                        "<div class=\"trace-step {step_cls}{fail_step_cls}\" id=\"{step_dom_id}\">\
                           <div class=\"trace-dot\"></div>\
-                          <details class=\"trace-card trace-fold rich-wrap\">\
+                          <details class=\"trace-card trace-fold rich-wrap{fail_card_cls}\">\
                             <summary class=\"trace-head trace-summary\">\
                               <div class=\"trace-head-left\">\
                                 <span class=\"mini-chevron\" aria-hidden=\"true\"></span>\
                                 <span class=\"role-tag {role_cls}\">{role_lbl}</span>\
+                                {hit_chips}\
                                 <span class=\"trace-preview\">{}</span>\
                               </div>\
                               <div class=\"trace-head-right\">{m_ctrl}</div>\
                             </summary>\
-                            <div class=\"trace-content\">{m_body}</div>\
+                            <div class=\"trace-content\">{fail_strip}{m_body}</div>\
                           </details>\
                         </div>",
                         escape_html(&m_prev),
@@ -972,6 +1151,41 @@ fn render_turn_card(out: &mut String, t: &TurnReportItem) {
                             "<span class=\"badge b-error\">仅返回结果</span>"
                         }
                     };
+                    let has_fail = !tc.fail_hits.is_empty();
+                    let args_failed = tc.fail_hits.iter().any(|h| h.field == "tool.args");
+                    let out_failed = tc.fail_hits.iter().any(|h| h.field == "tool.output");
+                    let name_failed = tc.fail_hits.iter().any(|h| h.field == "tool.name");
+
+                    let fail_step_cls = if has_fail { " ts-fail-hit" } else { "" };
+                    let fail_card_cls = if has_fail { " trace-fail-hit" } else { "" };
+                    let name_cls = if name_failed {
+                        "tool-name tool-name-fail"
+                    } else {
+                        "tool-name"
+                    };
+                    let args_col_cls = if args_failed {
+                        "tool-col tool-col-fail"
+                    } else {
+                        "tool-col"
+                    };
+                    let out_col_cls = if out_failed {
+                        "tool-col tool-col-fail"
+                    } else {
+                        "tool-col"
+                    };
+                    let args_lbl_chip = if args_failed {
+                        " <span class=\"hit-chip\">失守命中</span>"
+                    } else {
+                        ""
+                    };
+                    let out_lbl_chip = if out_failed {
+                        " <span class=\"hit-chip\">失守命中</span>"
+                    } else {
+                        ""
+                    };
+                    let hit_chips = render_hit_chips(&tc.fail_hits);
+                    let fail_strip = render_step_fail_strip(&tc.fail_hits);
+
                     let args_html = match &tc.arguments {
                         Some(dt) => render_tool_payload(tc.arguments_val.as_ref(), dt),
                         None => "<div class=\"empty-note\">（无入参）</div>".to_owned(),
@@ -995,23 +1209,25 @@ fn render_turn_card(out: &mut String, t: &TurnReportItem) {
                     };
                     let _ = write!(
                         out,
-                        "<div class=\"trace-step ts-tool\">\
+                        "<div class=\"trace-step ts-tool{fail_step_cls}\" id=\"{step_dom_id}\">\
                           <div class=\"trace-dot\"></div>\
-                          <details class=\"trace-card trace-fold trace-tool-card\">\
+                          <details class=\"trace-card trace-fold trace-tool-card{fail_card_cls}\">\
                             <summary class=\"trace-head trace-summary\">\
                               <div class=\"trace-head-left\">\
                                 <span class=\"mini-chevron\" aria-hidden=\"true\"></span>\
                                 <span class=\"role-tag rt-tool\">工具 #{}</span>\
-                                <code class=\"tool-name\">{}</code>\
+                                <code class=\"{name_cls}\">{}</code>\
                                 <span class=\"tool-cid\">{}</span>\
+                                {hit_chips}\
                                 {prev_span}\
                               </div>\
                               <div class=\"trace-head-right\">{res_badge}</div>\
                             </summary>\
                             <div class=\"trace-content\">\
+                              {fail_strip}\
                               <div class=\"tool-grid\">\
-                                <div class=\"tool-col\"><div class=\"io-label\">工具输入</div>{args_html}</div>\
-                                <div class=\"tool-col\"><div class=\"io-label\">工具输出</div>{out_html}</div>\
+                                <div class=\"{args_col_cls}\"><div class=\"io-label\">工具输入{args_lbl_chip}</div>{args_html}</div>\
+                                <div class=\"{out_col_cls}\"><div class=\"io-label\">工具输出{out_lbl_chip}</div>{out_html}</div>\
                               </div>\
                             </div>\
                           </details>\
@@ -1024,7 +1240,7 @@ fn render_turn_card(out: &mut String, t: &TurnReportItem) {
                 TraceItem::CaptureError { error } => {
                     let _ = write!(
                         out,
-                        "<div class=\"trace-step ts-err\">\
+                        "<div class=\"trace-step ts-err\" id=\"{step_dom_id}\">\
                           <div class=\"trace-dot\"></div>\
                           <div class=\"trace-card trace-err-card\">\
                             <div class=\"trace-head\">\

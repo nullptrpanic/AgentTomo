@@ -15,10 +15,10 @@ mod tests;
 
 pub use html::render_single_agent_html;
 pub use model::{
-    FinalOutputView, OriginalInputView, ReportMeta, ReportMetaInput, ReportProfile, ReportSummary,
-    SampleReportItem, ScriptedTurnInput, SingleAgentReport, StandardScoreRow, ToolCallReportItem,
-    ToolCallStatus, TraceItem, TurnReportItem, build_single_agent_report,
-    extract_sample_report_item,
+    EvidenceTarget, FailureEvidenceHit, FinalOutputView, OriginalInputView, ReportMeta,
+    ReportMetaInput, ReportProfile, ReportSummary, SampleReportItem, ScriptedTurnInput,
+    SingleAgentReport, StandardScoreRow, ToolCallReportItem, ToolCallStatus, TraceItem,
+    TurnReportItem, build_single_agent_report, extract_sample_report_item,
 };
 pub use rich::{DisplayText, MAX_DISPLAY_BYTES, escape_html, truncate_utf8_bytes};
 pub use score::{
