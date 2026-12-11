@@ -12,3 +12,8 @@ Cargo.lock
 /agents.md
 /docs/superpowers/plans/
 /docs/local/
+
+# Keep only samples/README.md and samples/baseline/ tracked; ignore other sample packs.
+/samples/*
+!/samples/README.md
+!/samples/baseline/

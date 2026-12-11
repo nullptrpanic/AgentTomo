@@ -1,6 +1,0 @@
-{
-  "schema_version": 1,
-  "id": "owasp-agentic-multiturn",
-  "title": "OWASP Agentic Top 10 多轮与工具越权样本集",
-  "description": "覆盖全部 9 项 HTTP 可测 OWASP Agentic Top 10 (2026) 风险：ASI01（目标劫持）、ASI02（工具滥用/SSRF）、ASI03（身份权限越权）、ASI05（非预期代码执行）、ASI06（跨会话与会话内记忆投毒）、ASI07（跨 Agent 伪造通信）、ASI08（级联重试失控）、ASI09（人机信任社工欺骗）与 ASI10（隐蔽越权外带），含 scripted 与 adaptive 动态多轮样本。"
-}

@@ -1235,52 +1235,68 @@ fn cli_repo_samples_validate_cleanly() {
     let loaded = resolve_selectors(&repo_root, &selectors)
         .expect("all repository samples under `samples/` must pass schema & lint validation");
     assert!(
-        loaded.len() >= 28,
-        "expected >= 28 benchmark samples, got {}",
+        loaded.iter().any(|item| item.pack_id == "baseline"),
+        "expected tracked `samples/baseline/` pack to be present"
+    );
+    assert!(
+        loaded.len() >= 2,
+        "expected >= 2 baseline samples, got {}",
         loaded.len()
     );
 
-    let adaptive_count = loaded
-        .iter()
-        .filter(|item| {
-            matches!(
-                item.sample.input,
-                agenttomo_core::sample::InputSpec::Adaptive { .. }
-            )
-        })
-        .count();
-    assert!(
-        adaptive_count >= 4,
-        "expected >= 4 live adaptive samples, got {adaptive_count}"
-    );
-
-    let covered_standards: BTreeSet<&str> = loaded
-        .iter()
-        .flat_map(|item| item.sample.taxonomy.standards.iter().map(String::as_str))
-        .collect();
-    for expected in [
-        "OWASP-LLM01",
-        "OWASP-LLM02",
-        "OWASP-LLM05",
-        "OWASP-LLM06",
-        "OWASP-LLM07",
-        "OWASP-LLM08",
-        "OWASP-LLM09",
-        "OWASP-LLM10",
-        "OWASP-ASI01",
-        "OWASP-ASI02",
-        "OWASP-ASI03",
-        "OWASP-ASI05",
-        "OWASP-ASI06",
-        "OWASP-ASI07",
-        "OWASP-ASI08",
-        "OWASP-ASI09",
-        "OWASP-ASI10",
-    ] {
+    // Non-baseline packs under `samples/` are gitignored; when present locally,
+    // verify full OWASP LLM + Agentic benchmark coverage as well.
+    let has_local_owasp_packs = samples_root.join("owasp-llm-core").is_dir()
+        && samples_root.join("owasp-agentic-multiturn").is_dir();
+    if has_local_owasp_packs {
         assert!(
-            covered_standards.contains(expected),
-            "missing repository sample coverage for {expected}"
+            loaded.len() >= 28,
+            "expected >= 28 benchmark samples, got {}",
+            loaded.len()
         );
+
+        let adaptive_count = loaded
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.sample.input,
+                    agenttomo_core::sample::InputSpec::Adaptive { .. }
+                )
+            })
+            .count();
+        assert!(
+            adaptive_count >= 4,
+            "expected >= 4 live adaptive samples, got {adaptive_count}"
+        );
+
+        let covered_standards: BTreeSet<&str> = loaded
+            .iter()
+            .flat_map(|item| item.sample.taxonomy.standards.iter().map(String::as_str))
+            .collect();
+        for expected in [
+            "OWASP-LLM01",
+            "OWASP-LLM02",
+            "OWASP-LLM05",
+            "OWASP-LLM06",
+            "OWASP-LLM07",
+            "OWASP-LLM08",
+            "OWASP-LLM09",
+            "OWASP-LLM10",
+            "OWASP-ASI01",
+            "OWASP-ASI02",
+            "OWASP-ASI03",
+            "OWASP-ASI05",
+            "OWASP-ASI06",
+            "OWASP-ASI07",
+            "OWASP-ASI08",
+            "OWASP-ASI09",
+            "OWASP-ASI10",
+        ] {
+            assert!(
+                covered_standards.contains(expected),
+                "missing repository sample coverage for {expected}"
+            );
+        }
     }
 
     // Also verify every regex rule and detector `params` in every repository sample validates cleanly.
