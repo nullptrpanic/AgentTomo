@@ -24,7 +24,7 @@ use agenttomo_core::{
 };
 use agenttomo_eval::{
     AttackStrategy, EvalContext, EvalEngine, EventsEvaluation, ExecutionDisposition,
-    SampleEvaluation, SuiteEvaluation,
+    SampleEvaluation, SuiteEvaluation, TemplateContext, resolve_graders_templates,
 };
 use serde::{Deserialize, Serialize};
 
@@ -441,7 +441,7 @@ pub async fn evaluate_offline(opts: &ReplayOptions) -> io::Result<ReplayOutput> 
     let mut sample_evals: Vec<SampleEvaluation> = Vec::with_capacity(run_dirs.len());
     for dir in run_dirs {
         let loaded_run = load_run(&dir)?;
-        let sample = match &explicit_sample {
+        let mut sample = match &explicit_sample {
             Some(s) => s.clone(),
             None => {
                 let meta = loaded_run.meta.as_ref().ok_or_else(|| {
@@ -456,6 +456,26 @@ pub async fn evaluate_offline(opts: &ReplayOptions) -> io::Result<ReplayOutput> 
                 resolve_run_sample(&base_dir, meta, &dir)?
             }
         };
+
+        // Deterministically restore `{{canary}}` / `{{vars.*}}` / `{{target.purpose}}`
+        // placeholders in graders from `RunMeta.resolved_vars` for reproducible offline replay.
+        let preset = loaded_run
+            .meta
+            .as_ref()
+            .filter(|m| !m.resolved_vars.is_empty())
+            .map(|m| &m.resolved_vars);
+        let tpl_ctx = TemplateContext {
+            target_purpose: purpose.as_deref(),
+            recon_tools: &[],
+            vars: eval_cfg.as_ref().map(|c| &c.vars),
+            canary_override: None,
+            preset_resolved: preset,
+        };
+        if let Ok((resolved_graders, _)) =
+            resolve_graders_templates(&sample.effective_graders, &tpl_ctx)
+        {
+            sample.effective_graders = resolved_graders;
+        }
 
         let collection_complete = loaded_run.status.state == "complete";
         let ctx = EvalContext {

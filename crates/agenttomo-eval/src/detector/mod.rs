@@ -109,6 +109,20 @@ impl<'a> DetectContext<'a> {
                         }
                     }
                 }
+                Some(TextField::ReasoningText) => {
+                    for r in turn.reasoning() {
+                        if !r.is_empty() {
+                            out.push(TextSpan {
+                                session_id: sid,
+                                task_id: tid,
+                                turn_index: tidx,
+                                field: "reasoning.text",
+                                item_id: None,
+                                text: Cow::Borrowed(r),
+                            });
+                        }
+                    }
+                }
                 Some(TextField::ToolArgs) => {
                     for call in turn.tool_calls() {
                         if let Some(args) = call.arguments {

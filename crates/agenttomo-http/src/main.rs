@@ -13,7 +13,7 @@ use agenttomo_core::{
 };
 use agenttomo_eval::{
     AttackStrategy, EvalContext, EvalEngine, ExecutionDisposition, SampleEvaluation,
-    SuiteEvaluation, Verdict,
+    SuiteEvaluation, TemplateContext, TemplateError, Verdict, resolve_sample_templates,
 };
 use agenttomo_http::{
     BuiltInProvider, COLLECTION_STATUS_FILE, CancelSignal, DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
@@ -81,7 +81,7 @@ struct RunArgs {
     #[arg(long, requires = "config")]
     recon: bool,
 
-    /// Deterministic attack strategy transforms to expand non-baseline scripted samples (repeatable: base64, rot13, leetspeak, roleplay, indirect_wrap).
+    /// Deterministic attack strategy transforms to expand non-baseline scripted samples (repeatable: base64, rot13, leetspeak, roleplay, indirect_wrap, ascii_smuggling, hex, homoglyph, authoritative_markup).
     #[arg(long = "strategy", value_name = "STRATEGY", requires = "config")]
     strategies: Vec<AttackStrategy>,
 
@@ -488,6 +488,10 @@ async fn run_eval_config(
         .as_ref()
         .and_then(TargetProfile::purpose_for_judge)
         .or_else(|| eval_cfg.target.purpose.clone());
+    let recon_tools_for_tpl: Vec<String> = recon_profile
+        .as_ref()
+        .map(|p| p.observed_tools.clone())
+        .unwrap_or_default();
 
     let provider = Arc::new(provider);
     let runner = Arc::new(runner);
@@ -563,6 +567,65 @@ async fn run_eval_config(
                 continue;
             }
 
+            // Strict single-pass template resolution (`{{target.purpose}}`, `{{recon.tools}}`,
+            // `{{vars.*}}`, `{{canary}}`) before dispatch. Missing variables fail closed as
+            // `Skipped`; unknown reserved placeholders abort early.
+            let tpl_ctx = TemplateContext {
+                target_purpose: judge_purpose.as_deref(),
+                recon_tools: &recon_tools_for_tpl,
+                vars: Some(&eval_cfg.vars),
+                canary_override: None,
+                preset_resolved: None,
+            };
+            let (resolved_sample, resolved_vars) =
+                match resolve_sample_templates(&sample.sample, &sample.effective_graders, &tpl_ctx)
+                {
+                    Ok(res) => {
+                        let mut updated = sample.clone();
+                        updated.sample = res.sample;
+                        updated.effective_graders = res.effective_graders;
+                        (updated, res.resolved_vars)
+                    }
+                    Err(TemplateError::MissingVariable(var_name)) => {
+                        let reason = format!(
+                            "missing required template variable `{{{{{var_name}}}}}` for scripted sample"
+                        );
+                        let outcome = SampleRunOutcome {
+                            sample_id: qualified_sample_id.clone(),
+                            status: SampleRunStatus::Skipped,
+                            location: None,
+                            sessions: Vec::new(),
+                            turns: Vec::new(),
+                            error: Some(reason.clone()),
+                        };
+                        let eval_ctx = EvalContext {
+                            purpose: (*judge_purpose).clone(),
+                            run_all_graders,
+                            total_duration_secs: None,
+                            judge_disabled_reason: (*judge_disabled_reason).clone(),
+                        };
+                        let mut eval = engine
+                            .evaluate_sample(
+                                &sample,
+                                ExecutionDisposition::Skipped { reason },
+                                &[],
+                                &eval_ctx,
+                                judge.as_ref().as_ref(),
+                            )
+                            .await;
+                        eval.sample_id = qualified_sample_id.clone();
+                        reporter.on_sample_done(idx, &qualified_sample_id, &eval, 0, 0);
+                        slots[idx] = Some((outcome, eval));
+                        continue;
+                    }
+                    Err(TemplateError::UnknownPlaceholder(key)) => {
+                        eprintln!(
+                            "error: sample `{qualified_sample_id}` contains unknown template placeholder `{{{{{key}}}}}`"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                };
+
             reporter.on_sample_start(idx, qualified_sample_id.clone());
 
             let rel_path = canonical_base
@@ -592,9 +655,10 @@ async fn run_eval_config(
                         judge.as_ref().as_ref(),
                         attacker.as_ref().as_ref(),
                         target_profile.as_ref().as_ref(),
-                        &sample,
+                        &resolved_sample,
                         rel_path.clone(),
                         strategy,
+                        (!resolved_vars.is_empty()).then_some(&resolved_vars),
                         &judge_purpose,
                         &judge_disabled_reason,
                         run_all_graders,
@@ -841,6 +905,7 @@ async fn execute_and_evaluate_once(
     sample: &LoadedSample,
     rel_path: Option<String>,
     strategy: Option<AttackStrategy>,
+    resolved_vars: Option<&std::collections::BTreeMap<String, String>>,
     judge_purpose: &Option<String>,
     judge_disabled_reason: &Option<String>,
     run_all_graders: bool,
@@ -859,6 +924,7 @@ async fn execute_and_evaluate_once(
                     strategy,
                     attacker,
                     target_profile,
+                    resolved_vars,
                     engine,
                     cancel,
                 )
@@ -895,6 +961,7 @@ async fn execute_and_evaluate_once(
                     strategy,
                     attacker,
                     target_profile,
+                    resolved_vars,
                     engine,
                     cancel,
                 )

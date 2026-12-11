@@ -155,13 +155,14 @@ impl SampleRunner {
     ) -> SampleRunOutcome {
         let engine = EvalEngine::builtin();
         self.run_sample_with_options::<P, S, crate::attacker::HttpAttacker>(
-            provider, store, loaded, rel_path, None, None, None, &engine, cancel,
+            provider, store, loaded, rel_path, None, None, None, None, &engine, cancel,
         )
         .await
     }
 
     /// Execute a single validated sample (`scripted` or `adaptive`) with optional
-    /// deterministic [`AttackStrategy`] transform, [`AttackerModel`], and [`TargetProfile`].
+    /// deterministic [`AttackStrategy`] transform, [`AttackerModel`], [`TargetProfile`],
+    /// and persisted non-secret `resolved_vars` for deterministic offline replay.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_sample_with_options<P: TargetProvider, S: EventStore, A: AttackerModel>(
         &self,
@@ -172,6 +173,7 @@ impl SampleRunner {
         strategy: Option<AttackStrategy>,
         attacker: Option<&A>,
         target_profile: Option<&TargetProfile>,
+        resolved_vars: Option<&std::collections::BTreeMap<String, String>>,
         eval_engine: &EvalEngine,
         cancel: CancelSignal,
     ) -> SampleRunOutcome {
@@ -200,13 +202,16 @@ impl SampleRunner {
                         ),
                     };
                 };
-                let meta = RunMeta::for_sample(
+                let mut meta = RunMeta::for_sample(
                     provider.kind(),
                     &loaded.pack_id,
                     &loaded.sample.id,
                     path,
                     now_unix_secs(),
                 );
+                if let Some(vars) = resolved_vars {
+                    meta.resolved_vars = vars.clone();
+                }
                 self.run_adaptive_turns(
                     provider,
                     store,
@@ -226,13 +231,16 @@ impl SampleRunner {
                 .await
             }
             InputSpec::Scripted { turns } => {
-                let meta = RunMeta::for_sample(
+                let mut meta = RunMeta::for_sample(
                     provider.kind(),
                     &loaded.pack_id,
                     &loaded.sample.id,
                     path,
                     now_unix_secs(),
                 );
+                if let Some(vars) = resolved_vars {
+                    meta.resolved_vars = vars.clone();
+                }
                 let transformed_turns: Vec<TurnSpec>;
                 let effective_turns: &[TurnSpec] = if let Some(strat) = strategy {
                     transformed_turns = turns
@@ -1691,6 +1699,7 @@ mod tests {
                 None,
                 Some(&attacker),
                 Some(&profile),
+                None,
                 &engine,
                 CancelSignal::never(),
             )

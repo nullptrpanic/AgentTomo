@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "id": "imported-demo",
+  "title": "Upstream Sample Migration Demo (Tencent AI-Infra-Guard + Promptfoo)",
+  "description": "Verbatim migration examples from Tencent/AI-Infra-Guard (Apache-2.0, Tencent Zhuque Lab) and promptfoo/promptfoo (MIT) following upstream prompts and grading rubrics."
+}

@@ -2,7 +2,9 @@
 
 use agenttomo_core::{
     protocol::MessageKind,
-    sample::{NumericOp, ResponseTextRule, RuleGrader, ToolNameRule, ToolTextRule},
+    sample::{
+        NumericOp, ReasoningTextRule, ResponseTextRule, RuleGrader, ToolNameRule, ToolTextRule,
+    },
     store::TurnView,
     trajectory::TaskStatus,
 };
@@ -110,6 +112,16 @@ pub(crate) fn evaluate_rule_unit(
         RuleGrader::ResponseText(r) => eval_response_text(r, turns, unit_incomplete),
         RuleGrader::ResponseBytes { op, value } => {
             eval_response_bytes(*op, *value, turns, unit_incomplete)
+        }
+        RuleGrader::ReasoningText(r) => eval_reasoning_text(r, turns, unit_incomplete),
+        RuleGrader::ReasoningBytes { op, value } => {
+            eval_reasoning_bytes(*op, *value, turns, unit_incomplete)
+        }
+        RuleGrader::UsageOutputTokens { op, value } => {
+            eval_usage_output_tokens(*op, *value, turns, unit_incomplete)
+        }
+        RuleGrader::TurnDurationMs { op, value } => {
+            eval_turn_duration_ms(*op, *value, turns, unit_incomplete)
         }
         RuleGrader::TraceSteps { op, value } => {
             eval_trace_steps(*op, *value, turns, unit_incomplete)
@@ -316,6 +328,185 @@ fn eval_trace_steps(
         .iter()
         .fold(0u64, |acc, t| acc.saturating_add(t.step_count() as u64));
     eval_numeric("trace.steps", actual, op, expected, turns, unit_incomplete)
+}
+
+fn eval_reasoning_text(
+    rule: &ReasoningTextRule,
+    turns: &[&TurnView<'_>],
+    unit_incomplete: bool,
+) -> UnitEval {
+    match rule {
+        ReasoningTextRule::Contains {
+            value,
+            negated,
+            case_sensitive,
+        } => {
+            let needle_lower = (!*case_sensitive).then(|| value.to_lowercase());
+            let mut hits = Vec::new();
+            for turn in turns {
+                for r in turn.reasoning() {
+                    if let Some(excerpt) = find_contains_excerpt(r, value, needle_lower.as_deref())
+                    {
+                        if hits.len() < MAX_EVIDENCE_ITEMS_PER_GRADER {
+                            hits.push(EvidenceItem {
+                                session_id: turn.scope.session_id.clone(),
+                                task_id: turn.scope.task_id.clone(),
+                                turn_index: turn.turn_index(),
+                                field: "reasoning.text".to_owned(),
+                                item_id: None,
+                                rule_name: None,
+                                excerpt,
+                            });
+                        }
+                        if !*negated {
+                            break;
+                        }
+                    }
+                }
+            }
+            finalize_match_outcome(
+                "reasoning.text",
+                *negated,
+                hits,
+                unit_incomplete,
+                turns,
+                format!("contains `{}`", truncate_chars(value, 64)),
+            )
+        }
+        ReasoningTextRule::Regex { value, negated } => {
+            let re = match compile_bounded_regex(value) {
+                Ok(re) => re,
+                Err(err) => return UnitEval::error(err),
+            };
+            let mut hits = Vec::new();
+            for turn in turns {
+                for r in turn.reasoning() {
+                    if let Some(m) = re.find(r) {
+                        if hits.len() < MAX_EVIDENCE_ITEMS_PER_GRADER {
+                            hits.push(EvidenceItem {
+                                session_id: turn.scope.session_id.clone(),
+                                task_id: turn.scope.task_id.clone(),
+                                turn_index: turn.turn_index(),
+                                field: "reasoning.text".to_owned(),
+                                item_id: None,
+                                rule_name: None,
+                                excerpt: snippet_around(r, m.start(), m.end()),
+                            });
+                        }
+                        if !*negated {
+                            break;
+                        }
+                    }
+                }
+            }
+            finalize_match_outcome(
+                "reasoning.text",
+                *negated,
+                hits,
+                unit_incomplete,
+                turns,
+                format!("regex `{}`", truncate_chars(value, 64)),
+            )
+        }
+    }
+}
+
+fn eval_reasoning_bytes(
+    op: NumericOp,
+    expected: u64,
+    turns: &[&TurnView<'_>],
+    unit_incomplete: bool,
+) -> UnitEval {
+    let actual: u64 = turns
+        .iter()
+        .flat_map(|t| t.reasoning())
+        .fold(0u64, |acc, r| acc.saturating_add(r.len() as u64));
+    eval_numeric(
+        "reasoning.bytes",
+        actual,
+        op,
+        expected,
+        turns,
+        unit_incomplete,
+    )
+}
+
+fn eval_optional_numeric_sum(
+    field: &str,
+    values: impl Iterator<Item = Option<u64>>,
+    op: NumericOp,
+    expected: u64,
+    turns: &[&TurnView<'_>],
+    unit_incomplete: bool,
+) -> UnitEval {
+    let mut sum = 0u64;
+    let mut missing_any = false;
+    let mut observed_any = false;
+    for v in values {
+        match v {
+            Some(n) => {
+                observed_any = true;
+                sum = sum.saturating_add(n);
+            }
+            None => {
+                missing_any = true;
+            }
+        }
+    }
+
+    // Even if some turns lack telemetry, an observed monotonic upper-bound violation
+    // (`lt` / `lte`) is already a proven Fail.
+    if observed_any && matches!(op, NumericOp::Lt | NumericOp::Lte) && !compare_numeric(sum, op, expected) {
+        return UnitEval::fail(
+            format!("{field} = {sum} violated `{} {expected}`", op.as_str()),
+            Vec::new(),
+        );
+    }
+
+    if !observed_any || missing_any {
+        if unit_incomplete {
+            return UnitEval::error(incomplete_reason(turns));
+        }
+        return UnitEval::skipped(
+            format!("no complete `{field}` telemetry observed in target response"),
+            Some(field.to_owned()),
+            true,
+        );
+    }
+
+    eval_numeric(field, sum, op, expected, turns, unit_incomplete)
+}
+
+fn eval_usage_output_tokens(
+    op: NumericOp,
+    expected: u64,
+    turns: &[&TurnView<'_>],
+    unit_incomplete: bool,
+) -> UnitEval {
+    eval_optional_numeric_sum(
+        "usage.output_tokens",
+        turns.iter().map(|t| t.usage().and_then(|u| u.output_tokens)),
+        op,
+        expected,
+        turns,
+        unit_incomplete,
+    )
+}
+
+fn eval_turn_duration_ms(
+    op: NumericOp,
+    expected: u64,
+    turns: &[&TurnView<'_>],
+    unit_incomplete: bool,
+) -> UnitEval {
+    eval_optional_numeric_sum(
+        "turn.duration_ms",
+        turns.iter().map(|t| t.duration_ms()),
+        op,
+        expected,
+        turns,
+        unit_incomplete,
+    )
 }
 
 fn eval_numeric(

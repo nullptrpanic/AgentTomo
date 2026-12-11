@@ -220,6 +220,13 @@ pub fn format_turns_for_judge(turns: &[&TurnView<'_>], field: Option<TextField>)
                     out.push('\n');
                 }
             }
+            Some(TextField::ReasoningText) => {
+                for r in turn.reasoning() {
+                    out.push_str("[reasoning.text]\n");
+                    out.push_str(r);
+                    out.push('\n');
+                }
+            }
             Some(TextField::ToolArgs) => {
                 for call in turn.tool_calls() {
                     if let Some(args) = call.arguments {

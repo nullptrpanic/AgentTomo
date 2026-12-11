@@ -13,6 +13,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     future::Future,
     io,
     sync::{Arc, Mutex},
@@ -52,6 +53,11 @@ pub struct RunMeta {
     pub started_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<u64>,
+    /// Non-secret template variables resolved for this run (e.g. `canary`,
+    /// `target.purpose`, `vars.*`), persisted so offline `eval` replay stays
+    /// 100% deterministic. Never stores API keys or credentials.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resolved_vars: BTreeMap<String, String>,
 }
 
 impl RunMeta {
@@ -70,6 +76,7 @@ impl RunMeta {
             path: Some(path.into()),
             started_at,
             finished_at: None,
+            resolved_vars: BTreeMap::new(),
         }
     }
 
@@ -82,6 +89,7 @@ impl RunMeta {
             path: None,
             started_at,
             finished_at: None,
+            resolved_vars: BTreeMap::new(),
         }
     }
 }

@@ -139,6 +139,10 @@ pub struct EvalConfig {
     /// `scripted` samples (default empty to avoid accidental request explosion).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub strategies: Vec<AttackStrategy>,
+    /// Non-secret business variables injected into `{{vars.<key>}}` placeholders in
+    /// `mode: scripted` samples and their graders. Never put API keys or credentials here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
     pub samples: Vec<String>,
     #[serde(default)]
     pub storage: StorageConfig,
@@ -189,6 +193,40 @@ impl EvalConfig {
                 io::ErrorKind::InvalidInput,
                 format!("eval config `concurrency` must be in 1..={MAX_CONCURRENCY}"),
             ));
+        }
+        let configured_keys: Vec<&str> = [
+            self.target.api_key.as_deref(),
+            self.judge.as_ref().and_then(|j| j.api_key.as_deref()),
+            self.attacker.as_ref().and_then(|a| a.api_key.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| s.len() >= 6)
+        .collect();
+        for (k, v) in &self.vars {
+            if !agenttomo_eval::is_valid_var_key(k) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "eval config `vars` key `{k}` must match `^[A-Za-z0-9_][A-Za-z0-9_-]*$`"
+                    ),
+                ));
+            }
+            if v.trim().is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("eval config `vars.{k}` must not be empty"),
+                ));
+            }
+            if configured_keys.iter().any(|secret| v.contains(secret)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "eval config `vars.{k}` must not contain configured API keys or credentials"
+                    ),
+                ));
+            }
         }
         if self.samples.is_empty() {
             return Err(io::Error::new(

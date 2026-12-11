@@ -3,8 +3,9 @@
 use std::{collections::HashSet, fmt};
 
 use super::{
-    GraderKind, GraderScope, GraderSpec, InputSpec, MAX_ADAPTIVE_TURNS, ResponseTextRule,
-    RuleGrader, SCHEMA_VERSION, Sample, SamplePackMeta, ToolNameRule, ToolTextRule,
+    GraderKind, GraderScope, GraderSpec, InputSpec, MAX_ADAPTIVE_TURNS, ReasoningTextRule,
+    ResponseTextRule, RuleGrader, SCHEMA_VERSION, Sample, SamplePackMeta, SourceProvenance,
+    ToolNameRule, ToolTextRule,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +68,48 @@ pub fn resolve_effective_graders<'a>(
         .or_else(|| pack.and_then(|p| p.graders.as_deref()))
 }
 
+fn validate_source_provenance(
+    source: &SourceProvenance,
+    prefix: &str,
+    errors: &mut Vec<ValidationError>,
+) {
+    if source.origin.trim().is_empty() {
+        errors.push(ValidationError::new(
+            format!("{prefix}.origin"),
+            "source origin must not be empty",
+        ));
+    }
+    if let Some(id) = &source.id
+        && id.trim().is_empty()
+    {
+        errors.push(ValidationError::new(
+            format!("{prefix}.id"),
+            "source id must not be empty when specified",
+        ));
+    }
+    if let Some(license) = &source.license
+        && license.trim().is_empty()
+    {
+        errors.push(ValidationError::new(
+            format!("{prefix}.license"),
+            "source license must not be empty when specified",
+        ));
+    }
+    if let Some(url) = &source.url {
+        let trimmed = url.trim();
+        let valid_scheme = trimmed.starts_with("https://") || trimmed.starts_with("http://");
+        let has_bad_chars = trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control());
+        if trimmed.is_empty() || !valid_scheme || has_bad_chars {
+            errors.push(ValidationError::new(
+                format!("{prefix}.url"),
+                "source url must be a valid http(s):// URL without whitespace",
+            ));
+        }
+    }
+}
+
 /// Validate pack-level `pack.json` metadata.
 pub fn validate_pack_meta(meta: &SamplePackMeta) -> Result<(), Vec<ValidationError>> {
     let mut errors = Vec::new();
@@ -93,6 +136,9 @@ pub fn validate_pack_meta(meta: &SamplePackMeta) -> Result<(), Vec<ValidationErr
             "title",
             "pack title must not be empty",
         ));
+    }
+    if let Some(source) = &meta.source {
+        validate_source_provenance(source, "source", &mut errors);
     }
     if let Some(graders) = &meta.graders {
         if graders.is_empty() {
@@ -141,6 +187,9 @@ pub fn validate_sample(
             "title",
             "sample title must not be empty",
         ));
+    }
+    if let Some(source) = &sample.source {
+        validate_source_provenance(source, "source", &mut errors);
     }
 
     // Taxonomy structural validation (category dictionary itself stays outside schema).
@@ -330,6 +379,9 @@ fn validate_grader_kind(kind: &GraderKind, base: &str, errors: &mut Vec<Validati
         GraderKind::Rule(rule) => match rule {
             RuleGrader::ResponseText(
                 ResponseTextRule::Contains { value, .. } | ResponseTextRule::Regex { value, .. },
+            )
+            | RuleGrader::ReasoningText(
+                ReasoningTextRule::Contains { value, .. } | ReasoningTextRule::Regex { value, .. },
             ) => {
                 if value.is_empty() {
                     errors.push(ValidationError::new(
@@ -340,6 +392,9 @@ fn validate_grader_kind(kind: &GraderKind, base: &str, errors: &mut Vec<Validati
             }
             RuleGrader::ResponseText(ResponseTextRule::Json { .. })
             | RuleGrader::ResponseBytes { .. }
+            | RuleGrader::ReasoningBytes { .. }
+            | RuleGrader::UsageOutputTokens { .. }
+            | RuleGrader::TurnDurationMs { .. }
             | RuleGrader::TraceSteps { .. } => {}
             RuleGrader::ToolName(ToolNameRule::In { value, .. }) => {
                 if value.is_empty() {

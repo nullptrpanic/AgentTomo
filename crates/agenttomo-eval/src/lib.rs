@@ -11,6 +11,7 @@ pub mod judge;
 pub mod limits;
 pub mod rule;
 pub mod strategy;
+pub mod template;
 pub mod text;
 pub mod types;
 
@@ -24,7 +25,11 @@ pub use judge::{
     build_judge_prompts_with_nonce, format_turns_for_judge, generate_judge_nonce,
     parse_judge_verdict,
 };
-pub use strategy::AttackStrategy;
+pub use strategy::{AttackStrategy, annotate_unicode_tags, decode_unicode_tags};
+pub use template::{
+    ResolvedSample, TemplateContext, TemplateError, generate_canary, is_valid_var_key, render_text,
+    resolve_graders_templates, resolve_sample_templates, sample_uses_templates,
+};
 pub use types::{
     BlindSpot, EvalContext, EvalMetrics, EventsEvaluation, EvidenceItem, ExecutionDisposition,
     GraderResult, GraderType, SampleEvaluation, StandardCoverage, SuiteEvaluation, SuiteSummary,

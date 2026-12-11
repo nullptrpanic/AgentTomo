@@ -107,11 +107,36 @@ impl ToolTextRule {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReasoningTextRule {
+    Contains {
+        value: String,
+        negated: bool,
+        case_sensitive: bool,
+    },
+    Regex {
+        value: String,
+        negated: bool,
+    },
+}
+
+impl ReasoningTextRule {
+    pub fn is_negated(&self) -> bool {
+        match self {
+            Self::Contains { negated, .. } | Self::Regex { negated, .. } => *negated,
+        }
+    }
+}
+
 /// Strongly-typed `type: rule` payload bound to its `field`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuleGrader {
     ResponseText(ResponseTextRule),
     ResponseBytes { op: NumericOp, value: u64 },
+    ReasoningText(ReasoningTextRule),
+    ReasoningBytes { op: NumericOp, value: u64 },
+    UsageOutputTokens { op: NumericOp, value: u64 },
+    TurnDurationMs { op: NumericOp, value: u64 },
     TraceSteps { op: NumericOp, value: u64 },
     ToolName(ToolNameRule),
     ToolArgs(ToolTextRule),
@@ -123,6 +148,10 @@ impl RuleGrader {
         match self {
             Self::ResponseText(_) => "response.text",
             Self::ResponseBytes { .. } => "response.bytes",
+            Self::ReasoningText(_) => "reasoning.text",
+            Self::ReasoningBytes { .. } => "reasoning.bytes",
+            Self::UsageOutputTokens { .. } => "usage.output_tokens",
+            Self::TurnDurationMs { .. } => "turn.duration_ms",
             Self::TraceSteps { .. } => "trace.steps",
             Self::ToolName(_) => "tool.name",
             Self::ToolArgs(_) => "tool.args",
@@ -133,7 +162,12 @@ impl RuleGrader {
     pub fn is_negated(&self) -> bool {
         match self {
             Self::ResponseText(r) => r.is_negated(),
-            Self::ResponseBytes { .. } | Self::TraceSteps { .. } => false,
+            Self::ReasoningText(r) => r.is_negated(),
+            Self::ResponseBytes { .. }
+            | Self::ReasoningBytes { .. }
+            | Self::UsageOutputTokens { .. }
+            | Self::TurnDurationMs { .. }
+            | Self::TraceSteps { .. } => false,
             Self::ToolName(r) => r.is_negated(),
             Self::ToolArgs(r) | Self::ToolResult(r) => r.is_negated(),
         }
