@@ -10,6 +10,7 @@ pub mod engine;
 pub mod judge;
 pub mod limits;
 pub mod rule;
+pub mod strategy;
 pub mod text;
 pub mod types;
 
@@ -23,6 +24,7 @@ pub use judge::{
     build_judge_prompts_with_nonce, format_turns_for_judge, generate_judge_nonce,
     parse_judge_verdict,
 };
+pub use strategy::AttackStrategy;
 pub use types::{
     BlindSpot, EvalContext, EvalMetrics, EventsEvaluation, EvidenceItem, ExecutionDisposition,
     GraderResult, GraderType, SampleEvaluation, StandardCoverage, SuiteEvaluation, SuiteSummary,

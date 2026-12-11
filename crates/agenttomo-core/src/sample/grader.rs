@@ -3,6 +3,7 @@
 use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+use serde_json::{Map, Value};
 
 use super::rule::RuleGrader;
 
@@ -142,6 +143,7 @@ pub enum GraderKind {
     Detector {
         name: DetectorName,
         field: Option<TextField>,
+        params: Option<Map<String, Value>>,
     },
     Llm {
         criteria: String,

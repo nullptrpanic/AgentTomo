@@ -151,11 +151,8 @@ impl TargetProvider for AgentKitProvider {
                             Value::String(project.trim().to_owned()),
                         );
                     }
-                    if let Some(ver) = self.params.agent_version.as_deref() {
-                        body.insert("agentVersion".into(), Value::String(ver.trim().to_owned()));
-                    }
-                    if let Some(refresh) = self.params.refresh_snapshot {
-                        body.insert("refreshSnapshot".into(), Value::Bool(refresh));
+                    if let Some(ver) = self.params.agent_version {
+                        body.insert("agentVersion".into(), Value::Number(ver.into()));
                     }
                 }
             }
@@ -290,13 +287,20 @@ impl HttpSession for AgentKitSession {
             }),
         );
         body.insert("streaming".into(), Value::Bool(self.params.streaming));
+        if self.params.refresh_snapshot == Some(true) {
+            body.insert("refreshSnapshot".into(), Value::Bool(true));
+        }
         if let Some(tool_id) = self.params.sandbox_tool_id.as_deref() {
+            let ttl = self
+                .params
+                .sandbox_ttl
+                .unwrap_or(DEFAULT_AGENTKIT_SANDBOX_TTL_SECS);
             body.insert(
                 "harness".into(),
                 json!({
                     "sandbox": {
                         "tool_id": tool_id.trim(),
-                        "ttl": DEFAULT_AGENTKIT_SANDBOX_TTL_SECS
+                        "ttl": ttl
                     }
                 }),
             );

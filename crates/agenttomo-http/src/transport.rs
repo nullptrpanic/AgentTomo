@@ -10,7 +10,10 @@
 //! - Decompresses buffered responses once via `ContentEncoding` and streams
 //!   compressed 2xx SSE incrementally via `SseDecoder` -> `SseParser`.
 //! - Routes every 4xx/5xx response on streaming calls to `HttpError` (never `SseParser`).
-use crate::config::FORBIDDEN_FRAMING_HEADERS;
+use crate::config::{
+    DEFAULT_RETRY_COUNT, DEFAULT_RETRY_INITIAL_BACKOFF_MS, DEFAULT_RETRY_MAX_BACKOFF_MS,
+    FORBIDDEN_FRAMING_HEADERS, MAX_RETRY_BACKOFF_MS,
+};
 pub use agenttomo_core::protocol::MAX_SSE_STREAM_BYTES;
 use agenttomo_core::{
     content_encoding::{self, ContentEncoding, SseDecoder},
@@ -33,9 +36,10 @@ use hyper_util::rt::TokioIo;
 use rustls::{ClientConfig, pki_types::ServerName};
 use sse_parse::SseParser;
 use std::{fmt, io, sync::Arc, time::Duration};
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use tokio_rustls::TlsConnector;
 use tokio_util::task::AbortOnDropHandle;
+use uuid::Uuid;
 
 const DEFAULT_USER_AGENT: &str = "agenttomo-http/0.1";
 
@@ -187,7 +191,10 @@ impl SseStream {
                 Ok(frame) => frame,
                 Err(error) => {
                     self.done = true;
-                    return SseReadStep::Interrupted(format!("SSE transport read failed: {error}"));
+                    return SseReadStep::Interrupted(format!(
+                        "SSE transport read failed: {}",
+                        format_error_chain(&error)
+                    ));
                 }
             };
             let Some(data) = frame.data_ref() else {
@@ -262,6 +269,23 @@ pub enum SseResponse {
     HttpError(BufferedResponse),
 }
 
+#[derive(Clone, Debug)]
+struct RetryPolicy {
+    max_retries: u32,
+    initial_backoff_ms: u64,
+    max_backoff_ms: u64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: DEFAULT_RETRY_COUNT,
+            initial_backoff_ms: DEFAULT_RETRY_INITIAL_BACKOFF_MS,
+            max_backoff_ms: DEFAULT_RETRY_MAX_BACKOFF_MS,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct HttpTransport {
     proxy: Option<Proxy>,
@@ -270,6 +294,9 @@ pub struct HttpTransport {
     max_sse_bytes: usize,
     tls_config: Arc<ClientConfig>,
     auth_headers: Vec<(String, String)>,
+    retry: RetryPolicy,
+    retry_on_500: bool,
+    idempotent_post_retries: bool,
 }
 
 impl fmt::Debug for HttpTransport {
@@ -280,6 +307,9 @@ impl fmt::Debug for HttpTransport {
             .field("request_timeout", &self.request_timeout)
             .field("max_sse_bytes", &self.max_sse_bytes)
             .field("auth_header_count", &self.auth_headers.len())
+            .field("retry", &self.retry)
+            .field("retry_on_500", &self.retry_on_500)
+            .field("idempotent_post_retries", &self.idempotent_post_retries)
             .finish()
     }
 }
@@ -298,6 +328,9 @@ impl HttpTransport {
             max_sse_bytes: MAX_SSE_STREAM_BYTES,
             tls_config,
             auth_headers: Vec::new(),
+            retry: RetryPolicy::default(),
+            retry_on_500: false,
+            idempotent_post_retries: false,
         })
     }
 
@@ -316,17 +349,44 @@ impl HttpTransport {
         self
     }
 
+    pub fn with_retry_count(mut self, max_retries: u32) -> Self {
+        self.retry.max_retries = max_retries;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_retry_backoff_ms(mut self, initial_ms: u64, max_ms: u64) -> Self {
+        self.retry.initial_backoff_ms = initial_ms;
+        self.retry.max_backoff_ms = max_ms;
+        self
+    }
+
+    /// Allow retrying HTTP 500 Internal Server Error (intended strictly for
+    /// stateless auxiliary LLM calls like Judge/Attacker, never stateful targets).
+    pub fn with_retry_on_500(mut self, enabled: bool) -> Self {
+        self.retry_on_500 = enabled;
+        self
+    }
+
+    /// Allow retrying post-send header timeouts/resets on `POST` requests
+    /// (intended strictly for stateless auxiliary LLM calls with zero tool side effects).
+    pub fn with_idempotent_post_retries(mut self, enabled: bool) -> Self {
+        self.idempotent_post_retries = enabled;
+        self
+    }
+
     pub fn request_timeout(&self) -> Duration {
         self.request_timeout
     }
 
-    /// Execute an HTTP exchange and read a bounded, single-pass decompressed response body.
+    /// Execute an HTTP exchange (with bounded pre-body retry) and read a bounded,
+    /// single-pass decompressed response body.
     pub async fn send_buffered(
         &self,
         request: HttpRequest,
         deadline: Option<Instant>,
     ) -> io::Result<BufferedResponse> {
-        let (response, _driver) = self.send_head(request, deadline).await?;
+        let (response, _driver) = self.send_head(request, deadline, true).await?;
         let status = response.status();
         let headers = response.headers().clone();
         let body = self
@@ -339,7 +399,28 @@ impl HttpTransport {
         })
     }
 
-    /// Open an SSE request and return an incremental [`SseStream`] (or buffered/error body):
+    /// Execute a single buffered HTTP exchange without transport-level retries
+    /// (for callers managing their own backoff loop, such as `ma_infra` polling).
+    pub async fn send_buffered_no_retry(
+        &self,
+        request: HttpRequest,
+        deadline: Option<Instant>,
+    ) -> io::Result<BufferedResponse> {
+        let (response, _driver) = self.send_head(request, deadline, false).await?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = self
+            .read_bounded_body(response.into_body(), &headers, deadline)
+            .await?;
+        Ok(BufferedResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+
+    /// Open an SSE request (with bounded pre-body retry only — never retries after
+    /// a 2xx stream begins) and return an incremental [`SseStream`] (or buffered/error body):
     /// - 3xx redirects return `Err` immediately.
     /// - 4xx/5xx responses are read as bounded bodies into [`SseResponse::HttpError`].
     /// - 2xx responses with a non-SSE `Content-Type` return [`SseResponse::Buffered`].
@@ -349,7 +430,7 @@ impl HttpTransport {
         request: HttpRequest,
         deadline: Option<Instant>,
     ) -> io::Result<SseResponse> {
-        let (response, driver) = self.send_head(request, deadline).await?;
+        let (response, driver) = self.send_head(request, deadline, true).await?;
         let status = response.status();
         let headers = response.headers().clone();
 
@@ -401,50 +482,182 @@ impl HttpTransport {
         &self,
         request: HttpRequest,
         deadline: Option<Instant>,
+        allow_retry: bool,
     ) -> io::Result<(hyper::Response<Incoming>, AbortOnDropHandle<()>)> {
         let target = ParsedTarget::from_uri(&request.uri)?;
-        let connect_dur = effective_timeout(self.connect_timeout, deadline)?;
+        let max_retries = if allow_retry {
+            self.retry.max_retries
+        } else {
+            0
+        };
+        let post_send_retryable = self.idempotent_post_retries
+            || matches!(request.method, Method::GET | Method::HEAD | Method::OPTIONS);
 
-        let io = timeout(connect_dur, self.dial_target(&target))
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "timed out connecting to target")
-            })??;
+        let mut attempt: u32 = 0;
+        loop {
+            match self
+                .send_head_once(&target, &request, deadline, post_send_retryable)
+                .await
+            {
+                Ok((response, driver)) => {
+                    if response.status().is_redirection() {
+                        return Err(io::Error::other(format!(
+                            "HTTP {} redirect not followed",
+                            response.status().as_u16()
+                        )));
+                    }
+                    if attempt < max_retries && self.is_retryable_status(response.status()) {
+                        let retry_after = parse_retry_after(response.headers());
+                        if let Some(wait) = self.compute_retry_delay(attempt, retry_after, deadline)
+                        {
+                            drop(response);
+                            drop(driver);
+                            sleep(wait).await;
+                            attempt += 1;
+                            continue;
+                        }
+                    }
+                    return Ok((response, driver));
+                }
+                Err((error, retryable)) => {
+                    if retryable
+                        && attempt < max_retries
+                        && let Some(wait) = self.compute_retry_delay(attempt, None, deadline)
+                    {
+                        sleep(wait).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
 
-        let req_dur = effective_timeout(self.request_timeout, deadline)?;
-        let (mut sender, conn) = timeout(
+    /// Execute one HTTP head exchange, returning `Err((error, is_retryable))`.
+    /// Pre-send failures (TCP/TLS dial + HTTP/1.1 handshake before transmitting request
+    /// bytes) are retryable unless `InvalidInput`; post-send failures are only retryable
+    /// for idempotent methods or explicitly stateless clients.
+    async fn send_head_once(
+        &self,
+        target: &ParsedTarget,
+        request: &HttpRequest,
+        deadline: Option<Instant>,
+        post_send_retryable: bool,
+    ) -> Result<(hyper::Response<Incoming>, AbortOnDropHandle<()>), (io::Error, bool)> {
+        let hyper_request = self
+            .build_hyper_request(target, request)
+            .map_err(|e| (e, false))?;
+
+        let connect_dur =
+            effective_timeout(self.connect_timeout, deadline).map_err(|e| (e, false))?;
+        let io = match timeout(connect_dur, self.dial_target(target)).await {
+            Ok(Ok(io)) => io,
+            Ok(Err(error)) => {
+                let retryable = error.kind() != io::ErrorKind::InvalidInput;
+                return Err((error, retryable));
+            }
+            Err(_) => {
+                return Err((
+                    io::Error::new(io::ErrorKind::TimedOut, "timed out connecting to target"),
+                    true,
+                ));
+            }
+        };
+
+        let req_dur = effective_timeout(self.request_timeout, deadline).map_err(|e| (e, false))?;
+        let (mut sender, conn) = match timeout(
             req_dur,
             hyper::client::conn::http1::Builder::new()
                 .handshake::<_, Full<Bytes>>(TokioIo::new(io)),
         )
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out during HTTP handshake"))?
-        .map_err(|error| io::Error::other(format!("HTTP handshake failed: {error}")))?;
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(error)) => {
+                return Err((
+                    io::Error::other(format!(
+                        "HTTP handshake failed: {}",
+                        format_error_chain(&error)
+                    )),
+                    true,
+                ));
+            }
+            Err(_) => {
+                return Err((
+                    io::Error::new(io::ErrorKind::TimedOut, "timed out during HTTP handshake"),
+                    true,
+                ));
+            }
+        };
 
         let driver = AbortOnDropHandle::new(tokio::spawn(async move {
             let _ = conn.await;
         }));
 
-        let hyper_request = self.build_hyper_request(&target, request)?;
-        let send_dur = effective_timeout(self.request_timeout, deadline)?;
-        let response = timeout(send_dur, sender.send_request(hyper_request))
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "timed out waiting for HTTP response headers",
-                )
-            })?
-            .map_err(|error| io::Error::other(format!("HTTP request failed: {error}")))?;
-
-        if response.status().is_redirection() {
-            return Err(io::Error::other(format!(
-                "HTTP {} redirect not followed",
-                response.status().as_u16()
-            )));
-        }
+        let send_dur = effective_timeout(self.request_timeout, deadline).map_err(|e| (e, false))?;
+        let response = match timeout(send_dur, sender.send_request(hyper_request)).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(error)) => {
+                return Err((
+                    io::Error::other(format!(
+                        "HTTP request failed: {}",
+                        format_error_chain(&error)
+                    )),
+                    post_send_retryable,
+                ));
+            }
+            Err(_) => {
+                return Err((
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for HTTP response headers",
+                    ),
+                    post_send_retryable,
+                ));
+            }
+        };
 
         Ok((response, driver))
+    }
+
+    fn is_retryable_status(&self, status: StatusCode) -> bool {
+        match status.as_u16() {
+            408 | 429 | 502 | 503 | 504 | 524 => true,
+            500 => self.retry_on_500,
+            _ => false,
+        }
+    }
+
+    fn compute_retry_delay(
+        &self,
+        attempt: u32,
+        retry_after: Option<Duration>,
+        deadline: Option<Instant>,
+    ) -> Option<Duration> {
+        let cap_ms = self.retry.max_backoff_ms.clamp(1, MAX_RETRY_BACKOFF_MS);
+        let delay_ms = if let Some(ra) = retry_after {
+            let ra_ms = u64::try_from(ra.as_millis()).unwrap_or(cap_ms);
+            let jitter_ms = if ra_ms > 0 { random_u64_mod(251) } else { 0 };
+            ra_ms.saturating_add(jitter_ms).min(cap_ms)
+        } else {
+            let base_ms = self.retry.initial_backoff_ms.max(1);
+            let exp_ms = base_ms.saturating_mul(1u64 << attempt.min(10)).min(cap_ms);
+            // Equal jitter in `[0.5 * exp, 1.0 * exp]` prevents thundering herd and busy-spin.
+            let half = exp_ms / 2;
+            let spread = exp_ms.saturating_sub(half);
+            half.saturating_add(random_u64_mod(spread.saturating_add(1)))
+                .min(cap_ms)
+        };
+        let wait = Duration::from_millis(delay_ms);
+        if let Some(dl) = deadline {
+            let remaining = dl.saturating_duration_since(Instant::now());
+            // Do not sleep into/past the deadline with no time left to execute the retry.
+            if remaining <= wait.saturating_add(Duration::from_millis(25)) {
+                return None;
+            }
+        }
+        Some(wait)
     }
 
     async fn dial_target(&self, target: &ParsedTarget) -> io::Result<BoxIo> {
@@ -464,10 +677,10 @@ impl HttpTransport {
     fn build_hyper_request(
         &self,
         target: &ParsedTarget,
-        request: HttpRequest,
+        request: &HttpRequest,
     ) -> io::Result<Request<Full<Bytes>>> {
         let mut builder = Request::builder()
-            .method(request.method)
+            .method(request.method.clone())
             .uri(&target.path_and_query);
         let headers = builder
             .headers_mut()
@@ -526,7 +739,7 @@ impl HttpTransport {
         }
 
         builder
-            .body(Full::new(Bytes::from(request.body)))
+            .body(Full::new(Bytes::copy_from_slice(&request.body)))
             .map_err(|error| io::Error::other(format!("failed to build HTTP request: {error}")))
     }
 
@@ -548,8 +761,12 @@ impl HttpTransport {
                 "timed out reading HTTP response body",
             )
         })? {
-            let frame = frame_result
-                .map_err(|error| io::Error::other(format!("HTTP body read failed: {error}")))?;
+            let frame = frame_result.map_err(|error| {
+                io::Error::other(format!(
+                    "HTTP body read failed: {}",
+                    format_error_chain(&error)
+                ))
+            })?;
             if let Some(chunk) = frame.data_ref() {
                 if chunk.len() > MAX_CONTENT.saturating_sub(raw.len()) {
                     return Err(io::Error::other(format!(
@@ -576,6 +793,22 @@ impl HttpTransport {
     }
 }
 
+fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut current = err.source();
+    for _ in 0..8 {
+        let Some(src) = current else {
+            break;
+        };
+        let msg = src.to_string();
+        if !msg.is_empty() && parts.last().map(String::as_str) != Some(msg.as_str()) {
+            parts.push(msg);
+        }
+        current = src.source();
+    }
+    parts.join(": ")
+}
+
 fn drain_owned_events(parser: &mut SseParser, out: &mut Vec<OwnedStreamEvent>) {
     while let Some(ev) = parser.next_event() {
         out.push(OwnedStreamEvent {
@@ -584,6 +817,43 @@ fn drain_owned_events(parser: &mut SseParser, out: &mut Vec<OwnedStreamEvent>) {
             data: ev.data,
         });
     }
+}
+
+/// Parse server rate-limit cooldown hints (`retry-after-ms` or RFC 9110
+/// `Retry-After` delta-seconds). Callers MUST still clamp to a hard ceiling
+/// to defend against hostile tarpit headers.
+pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    if let Some(ms_raw) = headers.get("retry-after-ms").and_then(|v| v.to_str().ok())
+        && let Ok(ms) = ms_raw.trim().parse::<u64>()
+    {
+        return Some(Duration::from_millis(ms));
+    }
+    let raw = headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())?
+        .trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    if let Ok(secs_f) = raw.parse::<f64>()
+        && secs_f.is_finite()
+        && secs_f >= 0.0
+    {
+        let capped = secs_f.min((MAX_RETRY_BACKOFF_MS as f64) / 1000.0);
+        return Some(Duration::from_millis((capped * 1000.0).ceil() as u64));
+    }
+    None
+}
+
+fn random_u64_mod(upper_exclusive: u64) -> u64 {
+    if upper_exclusive <= 1 {
+        return 0;
+    }
+    let bytes = Uuid::new_v4().into_bytes();
+    let sample = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    sample % upper_exclusive
 }
 
 fn is_sse_content_type(headers: &HeaderMap) -> bool {
@@ -996,5 +1266,148 @@ mod tests {
         assert_eq!(resp.body, b"ok");
         origin_task.await.unwrap();
         proxy_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_handles_429_retry_after_503_stateless_500_clamping_and_never_retries_mid_stream_sse()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. `429` with `retry-after-ms` + `503` -> retries and recovers;
+        //    default target transport does NOT retry `500`;
+        //    stateless (`retry_on_500 = true`) DOES retry `500`;
+        //    hostile `Retry-After: 86400` is clamped to `max_backoff_ms` (20ms here!).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                // Call 1 (429 with huge Retry-After -> clamped to max_backoff_ms, then 200)
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 86400\r\nContent-Length: 4\r\n\r\nrate",
+                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok1",
+                // Call 2 (503 with retry-after-ms -> 200)
+                "HTTP/1.1 503 Service Unavailable\r\nretry-after-ms: 5\r\nContent-Length: 4\r\n\r\nbusy",
+                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok2",
+                // Call 3 (target 500 -> NOT retried, returned verbatim in 1 hit)
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nboom",
+                // Call 4 (stateless retry_on_500 -> retries 500 then 200)
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nboom",
+                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok4",
+                // Call 5 (max_retries = 0 -> returns 429 verbatim in 1 hit)
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4\r\n\r\nrate",
+            ];
+            for raw in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await.unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                sock.write_all(raw.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let target_t = HttpTransport::new(None, Duration::from_secs(5), Duration::from_secs(5))
+            .unwrap()
+            .with_retry_count(2)
+            .with_retry_backoff_ms(5, 20);
+        let uri: Uri = format!("http://{addr}/test").parse().unwrap();
+
+        let started = Instant::now();
+        let r1 = target_t
+            .send_buffered(HttpRequest::new(Method::POST, uri.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(r1.status, StatusCode::OK);
+        assert_eq!(r1.body, b"ok1");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "hostile Retry-After: 86400 must be clamped to max_backoff_ms"
+        );
+
+        let r2 = target_t
+            .send_buffered(HttpRequest::new(Method::POST, uri.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(r2.status, StatusCode::OK);
+        assert_eq!(r2.body, b"ok2");
+
+        let r3 = target_t
+            .send_buffered(HttpRequest::new(Method::POST, uri.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(r3.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(r3.body, b"boom");
+
+        let stateless_t = target_t.clone().with_retry_on_500(true);
+        let r4 = stateless_t
+            .send_buffered(HttpRequest::new(Method::POST, uri.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(r4.status, StatusCode::OK);
+        assert_eq!(r4.body, b"ok4");
+
+        let no_retry_t = target_t.clone().with_retry_count(0);
+        let r5 = no_retry_t
+            .send_buffered(HttpRequest::new(Method::POST, uri), None)
+            .await
+            .unwrap();
+        assert_eq!(r5.status, StatusCode::TOO_MANY_REQUESTS);
+
+        server.await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 8);
+
+        // 2. Mid-stream 2xx SSE disconnect MUST NEVER retry!
+        let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sse_addr = sse_listener.local_addr().unwrap();
+        let sse_hits = Arc::new(AtomicUsize::new(0));
+        let sse_hits_srv = sse_hits.clone();
+        let sse_srv = tokio::spawn(async move {
+            let (mut sock, _) = sse_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sse_hits_srv.fetch_add(1, Ordering::SeqCst);
+            // Send 200 SSE with chunked framing then abruptly drop socket before terminator!
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n10\r\ndata: partial\n\n\r\n",
+            )
+            .await
+            .unwrap();
+            drop(sock);
+        });
+        let sse_resp = target_t
+            .open_sse(
+                HttpRequest::new(
+                    Method::POST,
+                    format!("http://{sse_addr}/sse").parse().unwrap(),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        let mut stream = match sse_resp {
+            SseResponse::Stream(s) => s,
+            other => panic!("expected SSE stream, got {other:?}"),
+        };
+        let mut events = Vec::new();
+        let mut saw_interrupted = false;
+        for _ in 0..4 {
+            match stream.next_batch(&mut events).await {
+                SseReadStep::Events => {}
+                SseReadStep::Interrupted(_) => {
+                    saw_interrupted = true;
+                    break;
+                }
+                SseReadStep::Complete => break,
+            }
+        }
+        sse_srv.await.unwrap();
+        assert!(saw_interrupted);
+        assert_eq!(
+            sse_hits.load(Ordering::SeqCst),
+            1,
+            "mid-stream SSE drop must never replay request"
+        );
     }
 }

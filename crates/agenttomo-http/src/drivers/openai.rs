@@ -111,6 +111,7 @@ impl HttpSession for OpenAiChatSession {
         body.insert("model".into(), Value::String(self.params.model.clone()));
         body.insert("messages".into(), Value::Array(messages));
         body.insert("stream".into(), Value::Bool(self.params.stream));
+        self.params.apply_reasoning_effort(&mut body);
 
         let body_bytes = serde_json::to_vec(&Value::Object(body))?;
         let uri = self.config.join_url(&self.params.path)?;
@@ -237,6 +238,7 @@ impl HttpSession for OpenAiResponsesSession {
         if let Some(prev) = &self.previous_response_id {
             body.insert("previous_response_id".into(), Value::String(prev.clone()));
         }
+        self.params.apply_reasoning_effort(&mut body);
 
         let body_bytes = serde_json::to_vec(&Value::Object(body))?;
         let uri = self.config.join_url(&self.params.path)?;
@@ -521,6 +523,93 @@ mod tests {
         assert_eq!(t2.last_response_id(), Some("resp_002"));
         assert_eq!(t2.last_message_text(), Some("second reply"));
         session.close().await.unwrap();
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reasoning_effort_maps_to_protocol_specific_wire_fields() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1. chat_completions -> top-level `"reasoning_effort": "low"`
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let (_h1, b1) = read_http_request(&mut s1).await;
+            assert_eq!(b1["reasoning_effort"], "low");
+            let body1 = json!({
+                "id": "c1",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+            })
+            .to_string();
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body1.len(),
+                    body1
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let _ = s1.shutdown().await;
+
+            // 2. responses -> nested `"reasoning": {"effort": "low", "summary": "auto"}`
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let (_h2, b2) = read_http_request(&mut s2).await;
+            assert_eq!(b2["reasoning"]["effort"], "low");
+            assert_eq!(b2["reasoning"]["summary"], "auto");
+            let body2 = json!({
+                "id": "r1",
+                "status": "completed",
+                "output": [{"id": "m1", "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}]
+            })
+            .to_string();
+            s2.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body2.len(),
+                    body2
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let _ = s2.shutdown().await;
+        });
+
+        let chat_cfg: TargetConfig = serde_json::from_value(json!({
+            "provider": "chat_completions",
+            "base_url": format!("http://{addr}"),
+            "params": {"model": "m", "stream": false, "reasoning_effort": "low"}
+        }))
+        .unwrap();
+        let (chat_p, _) = build_provider(&chat_cfg, None).unwrap();
+        let mut chat_s = chat_p.open_session().await.unwrap();
+        assert_eq!(
+            chat_s.send_turn("hi").await.unwrap().status,
+            TaskStatus::Completed
+        );
+        chat_s.close().await.unwrap();
+
+        let resp_cfg: TargetConfig = serde_json::from_value(json!({
+            "provider": "responses",
+            "base_url": format!("http://{addr}"),
+            "params": {
+                "model": "m",
+                "stream": false,
+                "reasoning_effort": "low",
+                "extra_body": {"reasoning": {"summary": "auto"}}
+            }
+        }))
+        .unwrap();
+        let (resp_p, _) = build_provider(&resp_cfg, None).unwrap();
+        let mut resp_s = resp_p.open_session().await.unwrap();
+        assert_eq!(
+            resp_s.send_turn("hi").await.unwrap().status,
+            TaskStatus::Completed
+        );
+        resp_s.close().await.unwrap();
 
         server.await.unwrap();
     }

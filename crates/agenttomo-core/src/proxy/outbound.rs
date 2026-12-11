@@ -4,6 +4,7 @@ use std::{
     fmt, io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     str::FromStr,
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -11,6 +12,7 @@ use http::{Request, Uri};
 use http_body_util::Empty;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
+use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -177,19 +179,17 @@ fn format_authority(host: &str, port: u16) -> io::Result<(String, String)> {
             "invalid upstream host or port",
         ));
     }
-    let (raw, is_bracketed) = if let Some(inner) = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-    {
-        (inner, true)
-    } else if trimmed.contains('[') || trimmed.contains(']') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "malformed bracketed upstream host",
-        ));
-    } else {
-        (trimmed, false)
-    };
+    let (raw, is_bracketed) =
+        if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            (inner, true)
+        } else if trimmed.contains('[') || trimmed.contains(']') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "malformed bracketed upstream host",
+            ));
+        } else {
+            (trimmed, false)
+        };
     if raw.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -207,6 +207,17 @@ fn format_authority(host: &str, port: u16) -> io::Result<(String, String)> {
     Ok((raw.to_owned(), authority))
 }
 
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+fn configure_outbound_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let keepalive = TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_IDLE)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
+}
+
 async fn connect_via_proxy(proxy: &Proxy, authority: &str) -> io::Result<BoxIo> {
     let stream = TcpStream::connect((proxy.host(), proxy.port()))
         .await
@@ -216,6 +227,7 @@ async fn connect_via_proxy(proxy: &Proxy, authority: &str) -> io::Result<BoxIo> 
                 format!("cannot reach upstream proxy: {error}"),
             )
         })?;
+    configure_outbound_socket(&stream);
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
         .max_buf_size(16384)
         .handshake::<_, Empty<Bytes>>(TokioIo::new(stream))
@@ -254,7 +266,9 @@ pub async fn connect_host(host: &str, port: u16, proxy: Option<&Proxy>) -> io::R
     if let Some(proxy) = proxy {
         return connect_via_proxy(proxy, &authority).await;
     }
-    Ok(Box::new(TcpStream::connect((raw_host.as_str(), port)).await?))
+    let stream = TcpStream::connect((raw_host.as_str(), port)).await?;
+    configure_outbound_socket(&stream);
+    Ok(Box::new(stream))
 }
 
 pub async fn connect(
@@ -263,7 +277,9 @@ pub async fn connect(
     domain: Option<&str>,
 ) -> io::Result<BoxIo> {
     let Some(proxy) = proxy else {
-        return Ok(Box::new(TcpStream::connect(destination).await?));
+        let stream = TcpStream::connect(destination).await?;
+        configure_outbound_socket(&stream);
+        return Ok(Box::new(stream));
     };
     let authority = match domain {
         Some(host) => format_authority(host, destination.port())?.1,
@@ -426,7 +442,9 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let mut tunnel = connect_host("2001:db8::1", 443, Some(&proxy)).await.unwrap();
+        let mut tunnel = connect_host("2001:db8::1", 443, Some(&proxy))
+            .await
+            .unwrap();
         let mut buf = [0u8; 4];
         tunnel.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"PING");

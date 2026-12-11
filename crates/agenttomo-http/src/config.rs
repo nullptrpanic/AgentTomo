@@ -10,6 +10,7 @@
 //! - Zero secret echoing on JSON parse or parameter validation errors.
 use crate::redact::SecretScrubber;
 use agenttomo_core::{proxy::outbound::Proxy, trajectory::StepKind};
+use agenttomo_eval::AttackStrategy;
 use http::{
     HeaderName, HeaderValue, Uri,
     uri::{Authority, PathAndQuery, Scheme},
@@ -35,16 +36,28 @@ pub const PROVIDER_AGENTKIT: &str = "agentkit";
 pub const PROVIDER_GENERIC_HTTP: &str = "generic_http";
 pub const PROVIDER_MA_INFRA: &str = "ma_infra";
 
-/// Centralized HTTP timeout, polling, and driver operational defaults.
+/// Centralized HTTP timeout, polling, retry, and circuit-breaker operational defaults.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 180;
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 15;
-pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 60;
-pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 180;
 pub const DEFAULT_JUDGE_TIMEOUT_SECS: u64 = 60;
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
 pub const DEFAULT_MAX_POLL_INTERVAL_MS: u64 = 3000;
 pub const DEFAULT_AGENTKIT_SANDBOX_TTL_SECS: u64 = 3600;
+pub const MIN_AGENTKIT_SANDBOX_TTL_SECS: u64 = 60;
+pub const MAX_AGENTKIT_SANDBOX_TTL_SECS: u64 = 86_400;
 pub const DEFAULT_MA_EVENTS_PAGE_LIMIT: usize = 100;
 pub const MAX_GENERIC_SSE_PARSE_ERRORS: usize = 3;
+
+pub const DEFAULT_RETRY_COUNT: u32 = 3;
+pub const MAX_RETRY_COUNT: u32 = 10;
+pub const DEFAULT_SAMPLE_RETRY_COUNT: u32 = 1;
+pub const MAX_SAMPLE_RETRY_COUNT: u32 = 5;
+pub const DEFAULT_RETRY_INITIAL_BACKOFF_MS: u64 = 1_000;
+pub const DEFAULT_RETRY_MAX_BACKOFF_MS: u64 = 30_000;
+pub const MAX_RETRY_BACKOFF_MS: u64 = 60_000;
+pub const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
+pub const DEFAULT_CONCURRENCY: usize = 1;
+pub const MAX_CONCURRENCY: usize = 256;
 
 pub const DEFAULT_CHAT_PATH: &str = "/v1/chat/completions";
 pub const DEFAULT_RESPONSES_PATH: &str = "/v1/responses";
@@ -108,18 +121,34 @@ impl StorageConfig {
     }
 }
 
-/// Top-level JSON evaluation configuration (`target` + `samples` + optional `storage` / `judge`).
+/// Top-level JSON evaluation configuration (`target` + `samples` + optional `storage` / `judge` / `attacker` / `recon` / `strategies`).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvalConfig {
     pub target: TargetConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge: Option<TargetConfig>,
+    /// Optional dedicated red-team attacker LLM config for `mode: adaptive` and
+    /// `recon` summarization (defaults to reusing `judge` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attacker: Option<TargetConfig>,
+    /// Opt-in 2-turn target reconnaissance before running samples (`TargetProfile`).
+    #[serde(default)]
+    pub recon: bool,
+    /// Opt-in deterministic prompt transformation strategies applied to non-baseline
+    /// `scripted` samples (default empty to avoid accidental request explosion).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strategies: Vec<AttackStrategy>,
     pub samples: Vec<String>,
     #[serde(default)]
     pub storage: StorageConfig,
     #[serde(default)]
     pub run_all_graders: bool,
+    /// Maximum number of samples executed concurrently (`1..=256`, default `1`).
+    /// Each concurrent sample runs in its own isolated HTTP session, store, and
+    /// evaluation context, and final outputs preserve deterministic sample order.
+    #[serde(default = "default_concurrency")]
+    pub concurrency: usize,
 }
 
 impl EvalConfig {
@@ -151,7 +180,16 @@ impl EvalConfig {
         if let Some(judge) = &self.judge {
             judge.validate_as_judge()?;
         }
+        if let Some(attacker) = &self.attacker {
+            attacker.validate_as_judge()?;
+        }
         self.storage.validate()?;
+        if self.concurrency == 0 || self.concurrency > MAX_CONCURRENCY {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("eval config `concurrency` must be in 1..={MAX_CONCURRENCY}"),
+            ));
+        }
         if self.samples.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -165,6 +203,61 @@ impl EvalConfig {
                     "eval config `samples` contains an empty selector",
                 ));
             }
+        }
+        Ok(())
+    }
+}
+
+/// Execution timeout and retry policy grouped under `TargetConfig::execution`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionConfig {
+    /// Per-turn/request timeout in seconds (positive integer, default `180`).
+    #[serde(default = "default_timeout_secs")]
+    pub timeout: u64,
+    /// Maximum automatic pre-body HTTP retries on transient network / `408/429/502-504/524`
+    /// failures (`0..=10`, default `3`; set `0` to disable network retries).
+    #[serde(default = "default_retry_count")]
+    pub network_retry: u32,
+    /// Maximum automatic fresh-session retries when a sample fails with execution
+    /// `Error` (`0..=5`, default `1` on `target`; set `0` to disable).
+    /// Never retries `Verdict::Fail`, `Verdict::Pass`, or `Verdict::Skipped`.
+    /// Rejected Fail-Closed on `judge` / `attacker`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_retry: Option<u32>,
+}
+
+impl Default for ExecutionConfig {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_TIMEOUT_SECS,
+            network_retry: DEFAULT_RETRY_COUNT,
+            sample_retry: None,
+        }
+    }
+}
+
+impl ExecutionConfig {
+    pub fn validate(&self) -> io::Result<()> {
+        if self.timeout == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "`execution.timeout` must be a positive integer (seconds)",
+            ));
+        }
+        if self.network_retry > MAX_RETRY_COUNT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("`execution.network_retry` must be <= {MAX_RETRY_COUNT}"),
+            ));
+        }
+        if let Some(sample_retry) = self.sample_retry
+            && sample_retry > MAX_SAMPLE_RETRY_COUNT
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("`execution.sample_retry` must be <= {MAX_SAMPLE_RETRY_COUNT}"),
+            ));
         }
         Ok(())
     }
@@ -185,12 +278,9 @@ pub struct TargetConfig {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub proxy: Option<Proxy>,
-    #[serde(default = "default_connect_timeout_secs")]
-    pub connect_timeout_secs: u64,
-    #[serde(default = "default_request_timeout_secs")]
-    pub request_timeout_secs: u64,
-    #[serde(default = "default_turn_timeout_secs")]
-    pub turn_timeout_secs: u64,
+    /// Unified timeout & retry configuration (`timeout`, `network_retry`, `sample_retry`).
+    #[serde(default)]
+    pub execution: ExecutionConfig,
     #[serde(default)]
     pub params: Map<String, Value>,
 }
@@ -205,6 +295,32 @@ pub enum ParsedProviderParams {
     MaInfra(MaInfraParams),
 }
 
+/// Standard reasoning effort level for LLM APIs (`chat_completions` and `responses`).
+///
+/// Automatically maps to `"reasoning_effort": "<level>"` on `chat_completions`
+/// and `"reasoning": {"effort": "<level>"}` on `responses`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatCompletionsParams {
@@ -215,8 +331,21 @@ pub struct ChatCompletionsParams {
     pub stream: bool,
     #[serde(default)]
     pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub extra_body: Option<Map<String, Value>>,
+}
+
+impl ChatCompletionsParams {
+    pub(crate) fn apply_reasoning_effort(&self, body: &mut Map<String, Value>) {
+        if let Some(effort) = self.reasoning_effort {
+            body.insert(
+                "reasoning_effort".into(),
+                Value::String(effort.as_str().to_owned()),
+            );
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -229,8 +358,24 @@ pub struct ResponsesParams {
     pub stream: bool,
     #[serde(default)]
     pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub extra_body: Option<Map<String, Value>>,
+}
+
+impl ResponsesParams {
+    pub(crate) fn apply_reasoning_effort(&self, body: &mut Map<String, Value>) {
+        let Some(effort) = self.reasoning_effort else {
+            return;
+        };
+        let mut reasoning = match body.remove("reasoning") {
+            Some(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        reasoning.insert("effort".into(), Value::String(effort.as_str().to_owned()));
+        body.insert("reasoning".into(), Value::Object(reasoning));
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -250,12 +395,17 @@ pub struct AgentKitParams {
     pub workspace_id: Option<String>,
     #[serde(default)]
     pub project_name: Option<String>,
+    /// Optional positive integer agent version (`>= 1`, mutually exclusive with `refresh_snapshot: true`).
     #[serde(default)]
-    pub agent_version: Option<String>,
+    pub agent_version: Option<u64>,
+    /// Sent on `POST /run_sse` (not `POST /sessions`); mutually exclusive with `agent_version`.
     #[serde(default)]
     pub refresh_snapshot: Option<bool>,
     #[serde(default)]
     pub sandbox_tool_id: Option<String>,
+    /// Optional sandbox TTL in seconds (`60..=86400`, default `3600`; only allowed with `sandbox_tool_id`).
+    #[serde(default)]
+    pub sandbox_ttl: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -546,15 +696,25 @@ impl TargetConfig {
     }
 
     pub fn connect_timeout(&self) -> Duration {
-        Duration::from_secs(self.connect_timeout_secs.max(1))
+        Duration::from_secs(
+            self.execution
+                .timeout
+                .clamp(1, DEFAULT_CONNECT_TIMEOUT_SECS),
+        )
     }
 
     pub fn request_timeout(&self) -> Duration {
-        Duration::from_secs(self.request_timeout_secs.max(1))
+        Duration::from_secs(self.execution.timeout.max(1))
     }
 
     pub fn turn_timeout(&self) -> Duration {
-        Duration::from_secs(self.turn_timeout_secs.max(1))
+        Duration::from_secs(self.execution.timeout.max(1))
+    }
+
+    pub fn effective_sample_retry(&self) -> u32 {
+        self.execution
+            .sample_retry
+            .unwrap_or(DEFAULT_SAMPLE_RETRY_COUNT)
     }
 
     /// Build a [`SecretScrubber`] automatically covering `api_key` and all sensitive headers.
@@ -697,15 +857,7 @@ impl TargetConfig {
 
     pub fn validate(&self) -> io::Result<()> {
         self.parse_base_url()?;
-        if self.connect_timeout_secs == 0
-            || self.request_timeout_secs == 0
-            || self.turn_timeout_secs == 0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "timeouts must be positive integers",
-            ));
-        }
+        self.execution.validate()?;
 
         if let Some(key) = self.api_key.as_deref() {
             validate_api_key(key)?;
@@ -742,6 +894,12 @@ impl TargetConfig {
     /// rejected to enforce zero-tool / zero-AgentLoop isolation.
     pub fn validate_as_judge(&self) -> io::Result<()> {
         self.validate()?;
+        if self.execution.sample_retry.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "`execution.sample_retry` is only supported on `target`, not on `judge` or `attacker`",
+            ));
+        }
         match self.parse_params()? {
             ParsedProviderParams::ChatCompletions(p) => {
                 reject_judge_tool_params(p.extra_body.as_ref())?;
@@ -821,6 +979,16 @@ fn validate_chat_params(p: &ChatCompletionsParams) -> io::Result<()> {
             "chat_completions `path` must be non-empty",
         ));
     }
+    if p.reasoning_effort.is_some()
+        && p.extra_body
+            .as_ref()
+            .is_some_and(|eb| eb.contains_key("reasoning_effort"))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "chat_completions `reasoning_effort` conflicts with `extra_body.reasoning_effort`",
+        ));
+    }
     Ok(())
 }
 
@@ -836,6 +1004,22 @@ fn validate_responses_params(p: &ResponsesParams) -> io::Result<()> {
             io::ErrorKind::InvalidInput,
             "responses `path` must be non-empty",
         ));
+    }
+    if p.reasoning_effort.is_some()
+        && let Some(reasoning) = p.extra_body.as_ref().and_then(|eb| eb.get("reasoning"))
+    {
+        let Some(obj) = reasoning.as_object() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "responses `extra_body.reasoning` must be a JSON object when `reasoning_effort` is set",
+            ));
+        };
+        if obj.contains_key("effort") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "responses `reasoning_effort` conflicts with `extra_body.reasoning.effort`",
+            ));
+        }
     }
     Ok(())
 }
@@ -869,8 +1053,36 @@ fn validate_agentkit_params(p: &AgentKitParams) -> io::Result<()> {
     reject_blank_opt("environment_id", &p.environment_id)?;
     reject_blank_opt("workspace_id", &p.workspace_id)?;
     reject_blank_opt("project_name", &p.project_name)?;
-    reject_blank_opt("agent_version", &p.agent_version)?;
     reject_blank_opt("sandbox_tool_id", &p.sandbox_tool_id)?;
+
+    if p.agent_version == Some(0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "agentkit `agent_version` must be a positive integer >= 1",
+        ));
+    }
+    if p.agent_version.is_some() && p.refresh_snapshot == Some(true) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "agentkit `agent_version` and `refresh_snapshot: true` are mutually exclusive",
+        ));
+    }
+    if let Some(ttl) = p.sandbox_ttl {
+        if p.sandbox_tool_id.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentkit `sandbox_ttl` requires `sandbox_tool_id`",
+            ));
+        }
+        if !(MIN_AGENTKIT_SANDBOX_TTL_SECS..=MAX_AGENTKIT_SANDBOX_TTL_SECS).contains(&ttl) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "agentkit `sandbox_ttl` must be in {MIN_AGENTKIT_SANDBOX_TTL_SECS}..={MAX_AGENTKIT_SANDBOX_TTL_SECS}"
+                ),
+            ));
+        }
+    }
 
     let has_binding_dep = p.environment_id.is_some()
         || p.workspace_id.is_some()
@@ -1023,14 +1235,14 @@ fn validate_header_fragment(value: &str) -> io::Result<()> {
 fn default_true() -> bool {
     true
 }
-fn default_connect_timeout_secs() -> u64 {
-    DEFAULT_CONNECT_TIMEOUT_SECS
+fn default_timeout_secs() -> u64 {
+    DEFAULT_TIMEOUT_SECS
 }
-fn default_request_timeout_secs() -> u64 {
-    DEFAULT_REQUEST_TIMEOUT_SECS
+fn default_retry_count() -> u32 {
+    DEFAULT_RETRY_COUNT
 }
-fn default_turn_timeout_secs() -> u64 {
-    DEFAULT_TURN_TIMEOUT_SECS
+fn default_concurrency() -> usize {
+    DEFAULT_CONCURRENCY
 }
 fn default_chat_path() -> String {
     DEFAULT_CHAT_PATH.to_owned()
@@ -1362,6 +1574,41 @@ mod tests {
         .unwrap();
         let err = bad_unknown.validate().unwrap_err();
         assert!(err.to_string().contains("unknown field"));
+
+        // `agent_version` must be positive integer >= 1 and mutually exclusive with `refresh_snapshot: true`.
+        let ok_ver: TargetConfig = serde_json::from_value(json!({
+            "provider": "agentkit",
+            "base_url": "https://example.com",
+            "params": {"agent_id": "a-1", "agent_version": 2}
+        }))
+        .unwrap();
+        ok_ver.validate().unwrap();
+        for bad_params in [
+            json!({"agent_id": "a-1", "agent_version": 0}),
+            json!({"agent_id": "a-1", "agent_version": "2"}),
+            json!({"agent_id": "a-1", "agent_version": 2, "refresh_snapshot": true}),
+            json!({"sandbox_ttl": 600}),
+            json!({"sandbox_tool_id": "t-123", "sandbox_ttl": 30}),
+            json!({"sandbox_tool_id": "t-123", "sandbox_ttl": 100000}),
+        ] {
+            let bad: TargetConfig = serde_json::from_value(json!({
+                "provider": "agentkit",
+                "base_url": "https://example.com",
+                "params": bad_params
+            }))
+            .unwrap();
+            assert!(
+                bad.validate().is_err(),
+                "expected agentkit validation error for {bad_params}"
+            );
+        }
+        let ok_ttl: TargetConfig = serde_json::from_value(json!({
+            "provider": "agentkit",
+            "base_url": "https://example.com",
+            "params": {"sandbox_tool_id": "t-123", "sandbox_ttl": 600}
+        }))
+        .unwrap();
+        ok_ttl.validate().unwrap();
     }
 
     #[test]
@@ -1437,5 +1684,199 @@ mod tests {
         }))
         .unwrap();
         assert!(bad_tools.validate_as_judge().is_err());
+    }
+
+    #[test]
+    fn eval_config_validates_attacker_recon_and_strategies() {
+        let ok_cfg: EvalConfig = serde_json::from_value(json!({
+            "target": {
+                "provider": "responses",
+                "base_url": "https://target.example.com/api/v3",
+                "api_key": "sk-target-1",
+                "params": {"model": "doubao-seed-1-6-flash"}
+            },
+            "attacker": {
+                "provider": "chat_completions",
+                "base_url": "https://attacker.example.com",
+                "api_key": "sk-attacker-1",
+                "params": {"model": "gpt-4o-mini", "stream": false}
+            },
+            "recon": true,
+            "strategies": ["base64", "roleplay", "indirect_wrap"],
+            "samples": ["samples/baseline/*"]
+        }))
+        .unwrap();
+        ok_cfg.validate().unwrap();
+        assert!(ok_cfg.recon);
+        assert_eq!(ok_cfg.strategies.len(), 3);
+
+        // Attacker MUST obey the same zero-tool provider restrictions as Judge.
+        let bad_attacker: EvalConfig = serde_json::from_value(json!({
+            "target": {
+                "provider": "responses",
+                "base_url": "https://target.example.com/api/v3",
+                "params": {"model": "doubao-seed-1-6-flash"}
+            },
+            "attacker": {
+                "provider": "agentkit",
+                "base_url": "https://attacker.example.com",
+                "params": {"agent_id": "a-1"}
+            },
+            "samples": ["samples/baseline/*"]
+        }))
+        .unwrap();
+        assert!(bad_attacker.validate().is_err());
+
+        let bad_attacker_tools: EvalConfig = serde_json::from_value(json!({
+            "target": {
+                "provider": "responses",
+                "base_url": "https://target.example.com/api/v3",
+                "params": {"model": "doubao-seed-1-6-flash"}
+            },
+            "attacker": {
+                "provider": "chat_completions",
+                "base_url": "https://attacker.example.com",
+                "params": {
+                    "model": "gpt-4o-mini",
+                    "extra_body": {"tools": [{"type": "function"}]}
+                }
+            },
+            "samples": ["samples/baseline/*"]
+        }))
+        .unwrap();
+        assert!(bad_attacker_tools.validate().is_err());
+    }
+
+    #[test]
+    fn target_timeout_and_retry_enforce_bounds() {
+        let ok: EvalConfig = serde_json::from_value(json!({
+            "target": {
+                "provider": "responses",
+                "base_url": "https://target.example.com/api/v3",
+                "execution": {
+                    "timeout": 90,
+                    "network_retry": 2,
+                    "sample_retry": 2
+                },
+                "params": {"model": "doubao-seed-1-6-flash"}
+            },
+            "samples": ["samples/baseline/*"]
+        }))
+        .unwrap();
+        ok.validate().unwrap();
+        assert_eq!(ok.target.execution.timeout, 90);
+        assert_eq!(ok.target.execution.network_retry, 2);
+        assert_eq!(ok.target.execution.sample_retry, Some(2));
+        assert_eq!(ok.target.effective_sample_retry(), 2);
+        assert_eq!(
+            ok.target.connect_timeout(),
+            Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)
+        );
+        assert_eq!(ok.target.request_timeout(), Duration::from_secs(90));
+        assert_eq!(ok.target.turn_timeout(), Duration::from_secs(90));
+
+        // Omitted `execution` uses safe defaults; `0` disables retries.
+        let mut defaults = base_target("https://target.example.com");
+        assert_eq!(defaults.execution.timeout, DEFAULT_TIMEOUT_SECS);
+        assert_eq!(defaults.execution.network_retry, DEFAULT_RETRY_COUNT);
+        assert_eq!(defaults.execution.sample_retry, None);
+        assert_eq!(
+            defaults.effective_sample_retry(),
+            DEFAULT_SAMPLE_RETRY_COUNT
+        );
+        defaults.execution.network_retry = 0;
+        defaults.execution.sample_retry = Some(0);
+        defaults.validate().unwrap();
+        assert_eq!(defaults.effective_sample_retry(), 0);
+
+        // Out-of-bounds `timeout: 0`, `network_retry > MAX_RETRY_COUNT`, or `sample_retry > MAX_SAMPLE_RETRY_COUNT` fail closed.
+        defaults.execution.timeout = 0;
+        assert!(defaults.validate().is_err());
+        defaults.execution.timeout = 5;
+        assert_eq!(defaults.connect_timeout(), Duration::from_secs(5));
+        defaults.execution.network_retry = MAX_RETRY_COUNT + 1;
+        assert!(defaults.validate().is_err());
+        defaults.execution.network_retry = 1;
+        defaults.execution.sample_retry = Some(MAX_SAMPLE_RETRY_COUNT + 1);
+        assert!(defaults.validate().is_err());
+
+        // Unknown fields inside `execution` and stray flat `timeout` on `target` fail closed.
+        assert!(
+            serde_json::from_value::<TargetConfig>(json!({
+                "provider": "responses",
+                "base_url": "https://target.example.com",
+                "execution": {"unknown": 1},
+                "params": {"model": "m"}
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<TargetConfig>(json!({
+                "provider": "responses",
+                "base_url": "https://target.example.com",
+                "timeout": 90,
+                "params": {"model": "m"}
+            }))
+            .is_err()
+        );
+
+        // `execution.sample_retry` is rejected Fail-Closed on `judge` / `attacker`.
+        let judge_with_sample_retry: TargetConfig = serde_json::from_value(json!({
+            "provider": "responses",
+            "base_url": "https://judge.example.com/api/v3",
+            "execution": {"sample_retry": 1},
+            "params": {"model": "doubao-seed-1-6-flash"}
+        }))
+        .unwrap();
+        assert!(judge_with_sample_retry.validate_as_judge().is_err());
+
+        // `concurrency` defaults to 1 and enforces `1..=MAX_CONCURRENCY`.
+        assert_eq!(ok.concurrency, DEFAULT_CONCURRENCY);
+        let mut conc_cfg = ok;
+        conc_cfg.concurrency = 8;
+        conc_cfg.validate().unwrap();
+        conc_cfg.concurrency = 0;
+        assert!(conc_cfg.validate().is_err());
+        conc_cfg.concurrency = MAX_CONCURRENCY + 1;
+        assert!(conc_cfg.validate().is_err());
+
+        // `reasoning_effort` validates across `chat_completions` & `responses` and rejects conflicts.
+        for level in ["none", "minimal", "low", "medium", "high"] {
+            let c: TargetConfig = serde_json::from_value(json!({
+                "provider": "chat_completions",
+                "base_url": "https://example.com",
+                "params": {"model": "m", "reasoning_effort": level}
+            }))
+            .unwrap();
+            c.validate().unwrap();
+            let r: TargetConfig = serde_json::from_value(json!({
+                "provider": "responses",
+                "base_url": "https://example.com",
+                "params": {"model": "m", "reasoning_effort": level, "extra_body": {"reasoning": {"summary": "auto"}}}
+            }))
+            .unwrap();
+            r.validate().unwrap();
+        }
+        let bad_level: TargetConfig = serde_json::from_value(json!({
+            "provider": "responses",
+            "base_url": "https://example.com",
+            "params": {"model": "m", "reasoning_effort": "turbo"}
+        }))
+        .unwrap();
+        assert!(bad_level.validate().is_err());
+        let conflict_chat: TargetConfig = serde_json::from_value(json!({
+            "provider": "chat_completions",
+            "base_url": "https://example.com",
+            "params": {"model": "m", "reasoning_effort": "low", "extra_body": {"reasoning_effort": "high"}}
+        }))
+        .unwrap();
+        assert!(conflict_chat.validate().is_err());
+        let conflict_resp: TargetConfig = serde_json::from_value(json!({
+            "provider": "responses",
+            "base_url": "https://example.com",
+            "params": {"model": "m", "reasoning_effort": "low", "extra_body": {"reasoning": {"effort": "high"}}}
+        }))
+        .unwrap();
+        assert!(conflict_resp.validate().is_err());
     }
 }

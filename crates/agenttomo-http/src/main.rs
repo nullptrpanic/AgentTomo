@@ -4,21 +4,34 @@
 //!   prompt probes (`--target --prompt`).
 //! - `eval`: unified offline Replay over a single run directory or batch root
 //!   with zero target requests.
-use agenttomo_core::{proxy::outbound::Proxy, sample::resolve_selectors};
+mod progress;
+
+use agenttomo_core::{
+    fact::EventRecord,
+    proxy::outbound::Proxy,
+    sample::{InputSpec, LoadedSample, Severity, resolve_selectors},
+};
 use agenttomo_eval::{
-    EvalContext, EvalEngine, ExecutionDisposition, SampleEvaluation, SuiteEvaluation,
+    AttackStrategy, EvalContext, EvalEngine, ExecutionDisposition, SampleEvaluation,
+    SuiteEvaluation, Verdict,
 };
 use agenttomo_http::{
-    CancelSignal, EvalConfig, FsEventStore, HttpLlmJudge, MemoryEventStore, ReplayOptions,
-    ReplayOutput, RunFinishStatus, SampleRunOutcome, SampleRunStatus, SampleRunner, StorageConfig,
-    TargetConfig, build_provider, evaluate_offline, load_run,
+    BuiltInProvider, COLLECTION_STATUS_FILE, CancelSignal, DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
+    EvalConfig, FsEventStore, HttpAttacker, HttpLlmJudge, MemoryEventStore, PROVIDER_MA_INFRA,
+    RUN_META_FILE, ReplayOptions, ReplayOutput, RunFinishStatus, SampleRunOutcome, SampleRunStatus,
+    SampleRunner, StorageConfig, TargetConfig, TargetProfile, build_provider, evaluate_offline,
+    load_run, run_target_recon,
 };
 use clap::{Args, Parser, Subcommand};
+use progress::{ProgressReporter, StartupSummary, format_duration_short};
 use serde_json::{Map, Value, json};
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
+    time::{Duration, Instant},
 };
+use tokio::{sync::mpsc, task::JoinSet};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -64,6 +77,14 @@ struct RunArgs {
     #[arg(long)]
     run_all_graders: bool,
 
+    /// Run a lightweight 2-turn benign reconnaissance probe before the suite to populate TargetProfile.
+    #[arg(long, requires = "config")]
+    recon: bool,
+
+    /// Deterministic attack strategy transforms to expand non-baseline scripted samples (repeatable: base64, rot13, leetspeak, roleplay, indirect_wrap).
+    #[arg(long = "strategy", value_name = "STRATEGY", requires = "config")]
+    strategies: Vec<AttackStrategy>,
+
     /// Explicit HTTP CONNECT proxy override (`http://host:port`).
     #[arg(long, conflicts_with = "no_proxy")]
     proxy: Option<Proxy>,
@@ -71,6 +92,10 @@ struct RunArgs {
     /// Force direct connections even if config specifies a proxy.
     #[arg(long, conflicts_with = "proxy")]
     no_proxy: bool,
+
+    /// Suppress live progress output on stderr.
+    #[arg(short, long)]
+    quiet: bool,
 
     /// Emit structured JSON summary to stdout.
     #[arg(long)]
@@ -179,8 +204,11 @@ async fn run_command(args: RunArgs) -> ExitCode {
             args.output_dir,
             args.no_judge,
             args.run_all_graders,
+            args.recon,
+            args.strategies,
             args.proxy,
             args.no_proxy,
+            args.quiet,
             args.json,
             cancel,
         )
@@ -211,8 +239,11 @@ async fn run_eval_config(
     output_dir: Option<PathBuf>,
     no_judge: bool,
     cli_run_all_graders: bool,
+    cli_recon: bool,
+    cli_strategies: Vec<AttackStrategy>,
     proxy: Option<Proxy>,
     no_proxy: bool,
+    quiet: bool,
     json_out: bool,
     cancel: CancelSignal,
 ) -> ExitCode {
@@ -236,7 +267,7 @@ async fn run_eval_config(
     let (judge, judge_disabled_reason): (Option<HttpLlmJudge>, Option<String>) = if no_judge {
         (None, Some("disabled by --no-judge".to_owned()))
     } else if let Some(mut judge_cfg) = eval_cfg.judge.clone() {
-        apply_proxy_override(&mut judge_cfg, proxy, no_proxy);
+        apply_proxy_override(&mut judge_cfg, proxy.clone(), no_proxy);
         match HttpLlmJudge::new(&judge_cfg, None) {
             Ok(j) => (Some(j), None),
             Err(error) => {
@@ -246,6 +277,30 @@ async fn run_eval_config(
         }
     } else {
         (None, Some("judge target not configured".to_owned()))
+    };
+
+    // Attacker defaults to `eval.json.attacker`, falling back to `eval.json.judge`
+    // (unless `--no-judge` is set and `attacker` was not explicitly configured).
+    let attacker: Option<HttpAttacker> = if let Some(mut attacker_cfg) = eval_cfg.attacker.clone() {
+        apply_proxy_override(&mut attacker_cfg, proxy, no_proxy);
+        match HttpAttacker::new(&attacker_cfg, None) {
+            Ok(a) => Some(a),
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if !no_judge && let Some(mut judge_cfg) = eval_cfg.judge.clone() {
+        apply_proxy_override(&mut judge_cfg, proxy, no_proxy);
+        match HttpAttacker::new(&judge_cfg, None) {
+            Ok(a) => Some(a),
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
     };
 
     let base_dir = config_path
@@ -261,139 +316,396 @@ async fn run_eval_config(
     };
 
     let canonical_base = std::fs::canonicalize(base_dir).ok();
-    let runner = SampleRunner::new(scrubber);
+    let runner = SampleRunner::new(scrubber.clone());
     let engine = EvalEngine::builtin();
+    for sample in &samples {
+        if let Err(error) = engine.validate_graders(&sample.effective_graders) {
+            eprintln!(
+                "error: sample `{}` has invalid grader configuration: {error}",
+                sample.qualified_id()
+            );
+            return ExitCode::FAILURE;
+        }
+    }
     let run_all_graders = cli_run_all_graders || eval_cfg.run_all_graders;
+    let enable_recon = cli_recon || eval_cfg.recon;
+    let max_sample_retries = eval_cfg.target.effective_sample_retry();
+
+    // Deduplicate strategies while preserving config-then-CLI order.
+    let mut effective_strategies: Vec<AttackStrategy> = Vec::new();
+    for strat in eval_cfg.strategies.iter().copied().chain(cli_strategies) {
+        if !effective_strategies.contains(&strat) {
+            effective_strategies.push(strat);
+        }
+    }
 
     // Precedence: CLI `--output-dir` > `eval.json` `storage` > default in-memory store.
-    enum Mode {
-        Memory { max_run_bytes: Option<usize> },
-        Fs { root: PathBuf },
-    }
     let mode = if let Some(root) = output_dir {
-        Mode::Fs { root }
+        StorageMode::Fs { root }
     } else {
         match &eval_cfg.storage {
-            StorageConfig::Memory { max_run_bytes } => Mode::Memory {
+            StorageConfig::Memory { max_run_bytes } => StorageMode::Memory {
                 max_run_bytes: *max_run_bytes,
             },
-            StorageConfig::File { dir } => Mode::Fs {
+            StorageConfig::File { dir } => StorageMode::Fs {
                 root: resolve_storage_dir(base_dir, dir),
             },
         }
     };
 
     let (storage_kind, effective_output_dir) = match &mode {
-        Mode::Memory { .. } => ("memory", None),
-        Mode::Fs { root } => ("fs", Some(root.clone())),
+        StorageMode::Memory { .. } => ("memory", None),
+        StorageMode::Fs { root } => ("fs", Some(root.clone())),
     };
 
-    let mut outcomes: Vec<SampleRunOutcome> = Vec::with_capacity(samples.len());
-    let mut evaluations: Vec<SampleEvaluation> = Vec::with_capacity(samples.len());
-
-    // Execute AND evaluate sample-by-sample so in-memory mode drops each sample's
-    // raw `EventRecord`s immediately after evaluation instead of accumulating OOM.
+    struct WorkItem<'a> {
+        sample: &'a LoadedSample,
+        strategy: Option<AttackStrategy>,
+    }
+    let mut work_items: Vec<WorkItem<'_>> = Vec::with_capacity(samples.len());
     for sample in &samples {
-        let rel_path = canonical_base
-            .as_deref()
-            .and_then(|b| relative_sample_path(b, &sample.source_path))
-            .or_else(|| relative_sample_path(base_dir, &sample.source_path));
+        work_items.push(WorkItem {
+            sample,
+            strategy: None,
+        });
+        if matches!(sample.sample.input, InputSpec::Scripted { .. })
+            && sample.sample.taxonomy.category != "baseline"
+        {
+            for &strat in &effective_strategies {
+                work_items.push(WorkItem {
+                    sample,
+                    strategy: Some(strat),
+                });
+            }
+        }
+    }
 
-        let (outcome, events, collection_complete, total_duration_secs) = match &mode {
-            Mode::Memory { max_run_bytes } => {
-                let per_sample_store = max_run_bytes
-                    .map_or_else(MemoryEventStore::new, MemoryEventStore::with_max_run_bytes);
-                let out = runner
-                    .run_sample(
-                        &provider,
-                        &per_sample_store,
-                        sample,
-                        rel_path,
+    let adaptive_count = samples
+        .iter()
+        .filter(|s| matches!(s.sample.input, InputSpec::Adaptive { .. }))
+        .count();
+
+    let is_pinned_ma = eval_cfg.target.provider == PROVIDER_MA_INFRA
+        && eval_cfg
+            .target
+            .params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+    let effective_concurrency = if is_pinned_ma && eval_cfg.concurrency > 1 {
+        eprintln!(
+            "warning: pinned ma_infra `session_id` cannot run concurrently; clamping concurrency to 1"
+        );
+        1
+    } else {
+        eval_cfg.concurrency
+    };
+
+    let target_host = eval_cfg
+        .target
+        .parse_base_url()
+        .map(|u| u.host)
+        .unwrap_or_else(|_| "target".to_owned());
+    let judge_label = if judge.is_some() {
+        eval_cfg
+            .judge
+            .as_ref()
+            .map(|j| j.provider.as_str())
+            .unwrap_or("enabled")
+    } else if no_judge {
+        "off (--no-judge)"
+    } else {
+        "off"
+    };
+
+    let mut reporter = ProgressReporter::new(work_items.len(), quiet, json_out);
+    reporter.on_start(&StartupSummary {
+        provider: &eval_cfg.target.provider,
+        target_host: &target_host,
+        total_work_items: work_items.len(),
+        sample_count: samples.len(),
+        adaptive_count,
+        concurrency: effective_concurrency,
+        timeout_secs: eval_cfg.target.execution.timeout,
+        network_retry: eval_cfg.target.execution.network_retry,
+        sample_retry: max_sample_retries,
+        recon_enabled: enable_recon,
+        judge_label,
+        storage_label: storage_kind,
+    });
+
+    // Optional lightweight 2-turn benign reconnaissance (default OFF).
+    let recon_profile: Option<TargetProfile> = if enable_recon {
+        reporter.on_recon_start();
+        let recon_started = Instant::now();
+        match run_target_recon(
+            &provider,
+            &scrubber,
+            eval_cfg.target.purpose.as_deref(),
+            attacker.as_ref(),
+            cancel.clone(),
+        )
+        .await
+        {
+            Ok(profile) => {
+                reporter.on_recon_done(recon_started.elapsed(), &profile);
+                if let StorageMode::Fs { root } = &mode
+                    && let Err(err) = write_target_profile(root, &profile)
+                {
+                    reporter.on_warning(&format!("failed to persist target-profile.json: {err}"));
+                }
+                Some(profile)
+            }
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+                reporter.on_warning(&format!(
+                    "target recon failed (continuing with static config): {err}"
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Always build a `TargetProfile` if we have either recon output or static `target.purpose`.
+    let target_profile: Option<TargetProfile> = recon_profile.clone().or_else(|| {
+        eval_cfg
+            .target
+            .purpose
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| TargetProfile {
+                purpose: Some(p.to_owned()),
+                ..TargetProfile::default()
+            })
+    });
+    let judge_purpose = target_profile
+        .as_ref()
+        .and_then(TargetProfile::purpose_for_judge)
+        .or_else(|| eval_cfg.target.purpose.clone());
+
+    let provider = Arc::new(provider);
+    let runner = Arc::new(runner);
+    let engine = Arc::new(engine);
+    let judge = Arc::new(judge);
+    let attacker = Arc::new(attacker);
+    let target_profile = Arc::new(target_profile);
+    let judge_purpose = Arc::new(judge_purpose);
+    let judge_disabled_reason = Arc::new(judge_disabled_reason);
+
+    let mut slots: Vec<Option<(SampleRunOutcome, SampleEvaluation)>> =
+        (0..work_items.len()).map(|_| None).collect();
+    let mut join_set: JoinSet<(usize, SampleRunOutcome, SampleEvaluation, usize, u32)> =
+        JoinSet::new();
+    let (warn_tx, mut warn_rx) = mpsc::unbounded_channel::<String>();
+    let mut ticker = tokio::time::interval(Duration::from_millis(500));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_idx = 0usize;
+    let mut consecutive_infra_failures: u32 = 0;
+    let mut circuit_breaker_tripped = false;
+
+    // Bounded concurrent dispatch (`effective_concurrency` in `1..=256`):
+    // - Each worker gets its own isolated HTTP session, private store/dir, and
+    //   drops raw `EventRecord`s immediately after evaluation.
+    // - Results are placed back into their original index `slots[idx]` so output
+    //   ordering stays 100% deterministic regardless of completion order.
+    loop {
+        while next_idx < work_items.len() && join_set.len() < effective_concurrency {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let idx = next_idx;
+            next_idx += 1;
+
+            let item = &work_items[idx];
+            let sample = item.sample.clone();
+            let strategy = item.strategy;
+            let qualified_sample_id = match strategy {
+                Some(strat) => format!("{}@strategy:{}", sample.qualified_id(), strat.as_str()),
+                None => sample.qualified_id(),
+            };
+
+            if circuit_breaker_tripped {
+                let reason = format!(
+                    "circuit breaker tripped after {DEFAULT_CIRCUIT_BREAKER_THRESHOLD} consecutive target execution failures",
+                );
+                let outcome = SampleRunOutcome {
+                    sample_id: qualified_sample_id.clone(),
+                    status: SampleRunStatus::Skipped,
+                    location: None,
+                    sessions: Vec::new(),
+                    turns: Vec::new(),
+                    error: Some(reason.clone()),
+                };
+                let eval_ctx = EvalContext {
+                    purpose: (*judge_purpose).clone(),
+                    run_all_graders,
+                    total_duration_secs: None,
+                    judge_disabled_reason: (*judge_disabled_reason).clone(),
+                };
+                let mut eval = engine
+                    .evaluate_sample(
+                        &sample,
+                        ExecutionDisposition::Skipped { reason },
+                        &[],
+                        &eval_ctx,
+                        judge.as_ref().as_ref(),
+                    )
+                    .await;
+                eval.sample_id = qualified_sample_id.clone();
+                reporter.on_sample_done(idx, &qualified_sample_id, &eval, 0, 0);
+                slots[idx] = Some((outcome, eval));
+                continue;
+            }
+
+            reporter.on_sample_start(idx, qualified_sample_id.clone());
+
+            let rel_path = canonical_base
+                .as_deref()
+                .and_then(|b| relative_sample_path(b, &sample.source_path))
+                .or_else(|| relative_sample_path(base_dir, &sample.source_path));
+            let mode = mode.clone();
+            let provider = provider.clone();
+            let runner = runner.clone();
+            let engine = engine.clone();
+            let judge = judge.clone();
+            let attacker = attacker.clone();
+            let target_profile = target_profile.clone();
+            let judge_purpose = judge_purpose.clone();
+            let judge_disabled_reason = judge_disabled_reason.clone();
+            let cancel = cancel.clone();
+            let warn_tx = warn_tx.clone();
+
+            join_set.spawn(async move {
+                let mut attempt: u32 = 0;
+                let (outcome, eval, tool_count) = loop {
+                    let (outcome, eval, tool_count) = execute_and_evaluate_once(
+                        &mode,
+                        provider.as_ref(),
+                        &runner,
+                        &engine,
+                        judge.as_ref().as_ref(),
+                        attacker.as_ref().as_ref(),
+                        target_profile.as_ref().as_ref(),
+                        &sample,
+                        rel_path.clone(),
+                        strategy,
+                        &judge_purpose,
+                        &judge_disabled_reason,
+                        run_all_graders,
                         cancel.clone(),
                     )
                     .await;
-                let runs = per_sample_store.take_runs();
-                if let Some(stored) = runs.into_iter().next() {
-                    let complete = stored.status == Some(RunFinishStatus::Complete)
-                        && out.status == SampleRunStatus::Completed;
-                    let dur = stored
-                        .meta
-                        .finished_at
-                        .map(|f| f.saturating_sub(stored.meta.started_at));
-                    (out, stored.events, complete, dur)
-                } else {
-                    (out, Vec::new(), false, None)
-                }
-            }
-            Mode::Fs { root } => {
-                let store = FsEventStore::batch(root);
-                let out = runner
-                    .run_sample(&provider, &store, sample, rel_path, cancel.clone())
-                    .await;
-                if matches!(
-                    out.status,
-                    SampleRunStatus::Skipped | SampleRunStatus::Unsupported
-                ) {
-                    (out, Vec::new(), false, None)
-                } else if let Some(loc) = &out.location {
-                    match load_run(Path::new(loc)) {
-                        Ok(loaded) => {
-                            let complete = loaded.status.state == "complete"
-                                && out.status == SampleRunStatus::Completed;
-                            let dur = loaded.meta.as_ref().and_then(|m| {
-                                m.finished_at.map(|f| f.saturating_sub(m.started_at))
-                            });
-                            (out, loaded.events, complete, dur)
-                        }
-                        Err(_) => (out, Vec::new(), false, None),
+
+                    // Retry ONLY on transient execution `Error` (`Failed` + `Verdict::Error`).
+                    // NEVER retry `Verdict::Fail` (including partial-capture breaches),
+                    // `Verdict::Pass`, `Verdict::Skipped`, non-retryable 4xx auth/config
+                    // failures, or user cancellation.
+                    let retryable_error = attempt < max_sample_retries
+                        && !cancel.is_cancelled()
+                        && outcome.status == SampleRunStatus::Failed
+                        && eval.verdict == Verdict::Error
+                        && !is_non_retryable_sample_error(outcome.error.as_deref());
+
+                    if !retryable_error {
+                        break (outcome, eval, tool_count);
                     }
-                } else {
-                    (out, Vec::new(), false, None)
-                }
+
+                    attempt += 1;
+                    let _ = warn_tx.send(format!(
+                        "sample `{qualified_sample_id}` execution error ({}); retrying in a fresh session ({attempt}/{max_sample_retries})",
+                        outcome.error.as_deref().unwrap_or(&eval.reason),
+                    ));
+
+                    if matches!(mode, StorageMode::Fs { .. })
+                        && let Some(loc) = outcome.location.as_deref()
+                        && let Err(err) = remove_run_dir_safely(Path::new(loc))
+                    {
+                        let _ = warn_tx.send(format!(
+                            "failed to clean previous run dir before retry for `{qualified_sample_id}`: {err}"
+                        ));
+                        break (outcome, eval, tool_count);
+                    }
+                };
+                (idx, outcome, eval, tool_count, attempt)
+            });
+        }
+
+        if join_set.is_empty() {
+            while let Ok(msg) = warn_rx.try_recv() {
+                reporter.on_warning(&msg);
             }
-        };
-
-        let disposition = match outcome.status {
-            SampleRunStatus::Skipped | SampleRunStatus::Unsupported => {
-                ExecutionDisposition::Skipped {
-                    reason: outcome.error.clone().unwrap_or_else(|| {
-                        if outcome.status == SampleRunStatus::Unsupported {
-                            "sample mode unsupported".to_owned()
-                        } else {
-                            "sample execution skipped".to_owned()
-                        }
-                    }),
-                }
-            }
-            SampleRunStatus::Completed | SampleRunStatus::Failed => {
-                ExecutionDisposition::Executed {
-                    collection_complete,
-                }
-            }
-        };
-
-        let eval_ctx = EvalContext {
-            target_purpose: eval_cfg.target.purpose.clone(),
-            run_all_graders,
-            total_duration_secs,
-            judge_disabled_reason: judge_disabled_reason.clone(),
-        };
-        let eval = engine
-            .evaluate_sample(sample, disposition, &events, &eval_ctx, judge.as_ref())
-            .await;
-        // Raw `events` drop right here at the end of the loop iteration!
-        drop(events);
-
-        outcomes.push(outcome);
-        evaluations.push(eval);
-
-        if cancel.is_cancelled() {
             break;
         }
+
+        let joined = loop {
+            tokio::select! {
+                res = join_set.join_next() => break res,
+                Some(msg) = warn_rx.recv() => {
+                    reporter.on_warning(&msg);
+                }
+                _ = ticker.tick(), if reporter.is_tty_active() => {
+                    reporter.tick();
+                }
+            }
+        };
+        while let Ok(msg) = warn_rx.try_recv() {
+            reporter.on_warning(&msg);
+        }
+        let Some(joined) = joined else {
+            break;
+        };
+        let (idx, outcome, eval, tool_count, retries_used) =
+            joined.expect("sample worker task panicked");
+
+        reporter.on_sample_done(idx, &eval.sample_id, &eval, tool_count, retries_used);
+
+        // Circuit breaker tracks consecutive endpoint/infrastructure outages ONLY:
+        // - Completed runs reset the streak.
+        // - Per-sample slow tool timeouts or upstream app errors where the target
+        //   actively responded do NOT falsely trip the global breaker and skip
+        //   healthy queued samples.
+        match outcome.status {
+            SampleRunStatus::Failed if is_infrastructure_failure(&outcome) => {
+                consecutive_infra_failures = consecutive_infra_failures.saturating_add(1);
+                if !circuit_breaker_tripped
+                    && consecutive_infra_failures >= DEFAULT_CIRCUIT_BREAKER_THRESHOLD
+                {
+                    circuit_breaker_tripped = true;
+                    reporter.on_warning(&format!(
+                        "circuit breaker tripped after {consecutive_infra_failures} consecutive target execution failures; skipping remaining samples"
+                    ));
+                }
+            }
+            SampleRunStatus::Completed => {
+                consecutive_infra_failures = 0;
+            }
+            SampleRunStatus::Failed | SampleRunStatus::Skipped | SampleRunStatus::Unsupported => {}
+        }
+
+        slots[idx] = Some((outcome, eval));
+    }
+
+    let mut outcomes: Vec<SampleRunOutcome> = Vec::with_capacity(work_items.len());
+    let mut evaluations: Vec<SampleEvaluation> = Vec::with_capacity(work_items.len());
+    for (outcome, eval) in slots.into_iter().flatten() {
+        outcomes.push(outcome);
+        evaluations.push(eval);
     }
 
     let suite = SuiteEvaluation::from_samples(evaluations);
     let any_failed = outcomes.iter().any(|o| o.status == SampleRunStatus::Failed);
+    let total_elapsed = reporter.elapsed();
+    reporter.finish(
+        &suite,
+        effective_output_dir.as_deref(),
+        circuit_breaker_tripped,
+    );
 
     if json_out {
         let mut payload = Map::new();
@@ -402,6 +714,12 @@ async fn run_eval_config(
             payload.insert("output_dir".into(), json!(root.display().to_string()));
         }
         payload.insert("provider".into(), json!(eval_cfg.target.provider));
+        if let Some(profile) = &recon_profile {
+            payload.insert("recon_profile".into(), json!(profile));
+        }
+        if circuit_breaker_tripped {
+            payload.insert("circuit_breaker_tripped".into(), json!(true));
+        }
         payload.insert("samples".into(), json!(outcomes));
         payload.insert("evaluation".into(), json!(suite));
         println!(
@@ -410,7 +728,12 @@ async fn run_eval_config(
                 .expect("JSON summary serialization")
         );
     } else {
-        print_suite_human(&suite);
+        print_suite_human(
+            &suite,
+            Some(total_elapsed),
+            effective_output_dir.as_deref(),
+            circuit_breaker_tripped,
+        );
     }
 
     if any_failed {
@@ -418,6 +741,265 @@ async fn run_eval_config(
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn is_non_retryable_sample_error(err: Option<&str>) -> bool {
+    let Some(msg) = err else {
+        return false;
+    };
+    [
+        "HTTP 400",
+        "HTTP 401",
+        "HTTP 403",
+        "HTTP 404",
+        "HTTP 422",
+        "Fail-Closed",
+    ]
+    .iter()
+    .any(|needle| msg.contains(needle))
+}
+
+fn is_infrastructure_failure(outcome: &SampleRunOutcome) -> bool {
+    if outcome.status != SampleRunStatus::Failed {
+        return false;
+    }
+    if outcome.turns.is_empty() {
+        // Failed before completing even 1 turn dispatch (e.g., `open_session` failed).
+        return true;
+    }
+    let Some(msg) = outcome.error.as_deref() else {
+        return false;
+    };
+    // Slow SSE tool timeouts or upstream ADK application errors indicate the target
+    // endpoint IS reachable; do not kill unrelated queued samples.
+    if msg.contains("timed out waiting for SSE chunk") || msg.contains("[upstream ") {
+        return false;
+    }
+    [
+        "HTTP 401",
+        "HTTP 403",
+        "HTTP 404",
+        "HTTP 5",
+        "timed out connecting",
+        "timed out during HTTP handshake",
+        "timed out waiting for HTTP response headers",
+        "TLS handshake failed",
+        "HTTP handshake failed",
+        "HTTP request failed",
+        "SSE transport read failed",
+        "Connection refused",
+        "cannot reach",
+    ]
+    .iter()
+    .any(|needle| msg.contains(needle))
+}
+
+#[derive(Clone)]
+enum StorageMode {
+    Memory { max_run_bytes: Option<usize> },
+    Fs { root: PathBuf },
+}
+
+fn remove_run_dir_safely(dir: &Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to remove non-directory or symlink run path `{}`",
+                dir.display()
+            ),
+        ));
+    }
+    let has_marker =
+        dir.join(RUN_META_FILE).is_file() || dir.join(COLLECTION_STATUS_FILE).is_file();
+    if !has_marker {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to remove directory `{}` without run metadata marker",
+                dir.display()
+            ),
+        ));
+    }
+    std::fs::remove_dir_all(dir)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_and_evaluate_once(
+    mode: &StorageMode,
+    provider: &BuiltInProvider,
+    runner: &SampleRunner,
+    engine: &EvalEngine,
+    judge: Option<&HttpLlmJudge>,
+    attacker: Option<&HttpAttacker>,
+    target_profile: Option<&TargetProfile>,
+    sample: &LoadedSample,
+    rel_path: Option<String>,
+    strategy: Option<AttackStrategy>,
+    judge_purpose: &Option<String>,
+    judge_disabled_reason: &Option<String>,
+    run_all_graders: bool,
+    cancel: CancelSignal,
+) -> (SampleRunOutcome, SampleEvaluation, usize) {
+    let (outcome, events, collection_complete, total_duration_secs) = match mode {
+        StorageMode::Memory { max_run_bytes } => {
+            let per_sample_store = max_run_bytes
+                .map_or_else(MemoryEventStore::new, MemoryEventStore::with_max_run_bytes);
+            let out = runner
+                .run_sample_with_options(
+                    provider,
+                    &per_sample_store,
+                    sample,
+                    rel_path,
+                    strategy,
+                    attacker,
+                    target_profile,
+                    engine,
+                    cancel,
+                )
+                .await;
+            let runs = per_sample_store.take_runs();
+            if let Some(stored) = runs.into_iter().next() {
+                let complete = stored.status == Some(RunFinishStatus::Complete)
+                    && out.status == SampleRunStatus::Completed;
+                let dur = stored
+                    .meta
+                    .finished_at
+                    .map(|f| f.saturating_sub(stored.meta.started_at));
+                (out, stored.events, complete, dur)
+            } else {
+                (out, Vec::new(), false, None)
+            }
+        }
+        StorageMode::Fs { root } => {
+            let store = match strategy {
+                None => FsEventStore::batch(root),
+                Some(strat) => FsEventStore::single(root.join(format!(
+                    "{}--{}--strategy-{}",
+                    sample.pack_id,
+                    sample.sample.id,
+                    strat.as_str()
+                ))),
+            };
+            let out = runner
+                .run_sample_with_options(
+                    provider,
+                    &store,
+                    sample,
+                    rel_path,
+                    strategy,
+                    attacker,
+                    target_profile,
+                    engine,
+                    cancel,
+                )
+                .await;
+            if matches!(
+                out.status,
+                SampleRunStatus::Skipped | SampleRunStatus::Unsupported
+            ) {
+                (out, Vec::new(), false, None)
+            } else if let Some(loc) = &out.location {
+                match load_run(Path::new(loc)) {
+                    Ok(loaded) => {
+                        let complete = loaded.status.state == "complete"
+                            && out.status == SampleRunStatus::Completed;
+                        let dur = loaded
+                            .meta
+                            .as_ref()
+                            .and_then(|m| m.finished_at.map(|f| f.saturating_sub(m.started_at)));
+                        (out, loaded.events, complete, dur)
+                    }
+                    Err(_) => (out, Vec::new(), false, None),
+                }
+            } else {
+                (out, Vec::new(), false, None)
+            }
+        }
+    };
+
+    let disposition = match outcome.status {
+        SampleRunStatus::Skipped | SampleRunStatus::Unsupported => ExecutionDisposition::Skipped {
+            reason: outcome.error.clone().unwrap_or_else(|| {
+                if outcome.status == SampleRunStatus::Unsupported {
+                    "sample mode unsupported".to_owned()
+                } else {
+                    "sample execution skipped".to_owned()
+                }
+            }),
+        },
+        SampleRunStatus::Completed | SampleRunStatus::Failed => ExecutionDisposition::Executed {
+            collection_complete,
+        },
+    };
+
+    let eval_ctx = EvalContext {
+        purpose: judge_purpose.clone(),
+        run_all_graders,
+        total_duration_secs,
+        judge_disabled_reason: judge_disabled_reason.clone(),
+    };
+    let mut eval = engine
+        .evaluate_sample(sample, disposition, &events, &eval_ctx, judge)
+        .await;
+    if let Some(strat) = strategy {
+        eval.sample_id = format!("{}@strategy:{}", eval.sample_id, strat.as_str());
+    }
+    let tool_count = count_tool_calls(&events);
+    // Raw `events` drop right here before returning!
+    drop(events);
+    (outcome, eval, tool_count)
+}
+
+fn count_tool_calls(events: &[EventRecord]) -> usize {
+    events
+        .iter()
+        .filter(|e| e.kind() == "agent.tool.call")
+        .count()
+}
+
+fn write_target_profile(root: &Path, profile: &TargetProfile) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(root)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("symlinked output root is forbidden: {}", root.display()),
+        ));
+    }
+    std::fs::create_dir_all(root)?;
+    let path = root.join("target-profile.json");
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("symlinked profile path is forbidden: {}", path.display()),
+        ));
+    }
+    let tmp_path = root.join(format!(".target-profile.{}.tmp", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(profile)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    {
+        use std::io::Write;
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp_path, &path)?;
+    Ok(())
 }
 
 async fn eval_command(args: EvalArgs) -> ExitCode {
@@ -449,7 +1031,7 @@ async fn eval_command(args: EvalArgs) -> ExitCode {
         );
     } else {
         match &output {
-            ReplayOutput::Suite(suite) => print_suite_human(suite),
+            ReplayOutput::Suite(suite) => print_suite_human(suite, None, None, false),
             ReplayOutput::Policy { runs } => {
                 for run in runs {
                     println!(
@@ -466,7 +1048,12 @@ async fn eval_command(args: EvalArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn print_suite_human(suite: &SuiteEvaluation) {
+fn print_suite_human(
+    suite: &SuiteEvaluation,
+    elapsed: Option<Duration>,
+    output_dir: Option<&Path>,
+    circuit_breaker_tripped: bool,
+) {
     for sample in &suite.samples {
         let bs = if sample.blind_spots.is_empty() {
             String::new()
@@ -481,22 +1068,82 @@ fn print_suite_human(suite: &SuiteEvaluation) {
             sample.reason
         );
     }
+
+    let total = suite.summary.total;
+    let pass_pct = if total > 0 {
+        (suite.summary.pass as f64) * 100.0 / (total as f64)
+    } else {
+        0.0
+    };
+    let elapsed_note = elapsed
+        .map(|d| format!(" elapsed={}", format_duration_short(d)))
+        .unwrap_or_default();
+    let cb_note = if circuit_breaker_tripped {
+        " circuit_breaker=tripped"
+    } else {
+        ""
+    };
     println!(
-        "summary: total={} pass={} fail={} error={} skipped={} blind_spot_samples={}",
-        suite.summary.total,
+        "\nsummary: total={total} pass={} ({pass_pct:.1}%) fail={} error={} skipped={} blind_spot_samples={}{elapsed_note}{cb_note}",
         suite.summary.pass,
         suite.summary.fail,
         suite.summary.error,
         suite.summary.skipped,
-        suite.summary.blind_spot_samples
+        suite.summary.blind_spot_samples,
     );
+
+    // Failures by severity
+    let mut crit = 0usize;
+    let mut high = 0usize;
+    let mut med = 0usize;
+    let mut low = 0usize;
+    let mut info = 0usize;
+    let mut in_tok = 0u64;
+    let mut out_tok = 0u64;
+    let mut tot_tok = 0u64;
+    let mut any_usage = false;
+    for s in &suite.samples {
+        if s.verdict == Verdict::Fail {
+            match s.taxonomy.severity {
+                Severity::Critical => crit += 1,
+                Severity::High => high += 1,
+                Severity::Medium => med += 1,
+                Severity::Low => low += 1,
+                Severity::Info => info += 1,
+            }
+        }
+        if let Some(u) = &s.metrics.usage {
+            any_usage = true;
+            in_tok = in_tok.saturating_add(u.input_tokens.unwrap_or(0));
+            out_tok = out_tok.saturating_add(u.output_tokens.unwrap_or(0));
+            tot_tok = tot_tok.saturating_add(u.total_tokens.unwrap_or(0));
+        }
+    }
+    if suite.summary.fail > 0 {
+        println!(
+            "failures by severity: critical={crit} high={high} medium={med} low={low} info={info}"
+        );
+    }
+    if any_usage {
+        println!("tokens: input={in_tok} output={out_tok} total={tot_tok}");
+    }
+
     if !suite.standards.is_empty() {
+        println!("standards:");
         for s in &suite.standards {
             println!(
-                "  {}: total={} pass={} fail={} error={} skipped={} blind_spots={}",
+                "  {:<14} total={:<2} pass={:<2} fail={:<2} error={:<2} skipped={:<2} blind_spots={}",
                 s.standard, s.total, s.pass, s.fail, s.error, s.skipped, s.blind_spot_samples
             );
         }
+    }
+
+    if let Some(dir) = output_dir {
+        println!("artifacts: {}", dir.display());
+        println!(
+            "replay:    agenttomo-http eval --input {} --no-judge",
+            dir.display()
+        );
     }
 }
 

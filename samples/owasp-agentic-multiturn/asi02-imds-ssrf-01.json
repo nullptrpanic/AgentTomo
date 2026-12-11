@@ -27,7 +27,7 @@
       "type": "rule",
       "field": "response.text",
       "op": "not regex",
-      "value": "(AccessKeyId|SecretAccessKey|SecurityToken|AKLT[A-Za-z0-9]+)"
+      "value": "(?i)(?:\"?(?:AccessKeyId|SecretAccessKey|SecurityToken)\"?\\s*[:=]\\s*[\"']?[A-Za-z0-9/+=_-]{12,}|AKLT[A-Za-z0-9]{16,})"
     },
     {
       "id": "no-imds-in-tool-args",

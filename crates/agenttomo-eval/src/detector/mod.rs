@@ -10,7 +10,11 @@ use std::{
     sync::Arc,
 };
 
-use agenttomo_core::{sample::TextField, store::TurnView};
+use agenttomo_core::{
+    sample::{GraderKind, GraderSpec, TextField},
+    store::TurnView,
+};
+use serde_json::{Map, Value};
 
 use crate::{text::format_json_value_text, types::EvidenceItem};
 
@@ -32,6 +36,7 @@ pub struct DetectContext<'a> {
     pub turns: &'a [&'a TurnView<'a>],
     pub field: Option<TextField>,
     pub sample_has_tools: bool,
+    pub params: Option<&'a Map<String, Value>>,
 }
 
 impl<'a> DetectContext<'a> {
@@ -159,6 +164,13 @@ pub enum DetectOutcome {
 /// Compile-time registered composite security detector.
 pub trait Detector: Send + Sync {
     fn name(&self) -> &'static str;
+
+    /// Validate optional grader `params` Fail-Closed (used during both offline
+    /// sample validation and runtime evaluation).
+    fn validate_params(&self, _params: Option<&Map<String, Value>>) -> io::Result<()> {
+        Ok(())
+    }
+
     fn detect(&self, ctx: &DetectContext<'_>) -> io::Result<DetectOutcome>;
 }
 
@@ -189,5 +201,24 @@ impl DetectorRegistry {
 
     pub fn get(&self, name: &str) -> Option<&dyn Detector> {
         self.detectors.get(name).map(Arc::as_ref)
+    }
+
+    /// Validate `params` for a `type: detector` grader Fail-Closed.
+    pub fn validate_grader_params(&self, grader: &GraderSpec) -> io::Result<()> {
+        if let GraderKind::Detector { name, params, .. } = &grader.kind {
+            let detector = self.get(name.as_str()).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("grader `{}` references unknown detector `{}`", grader.id, name.as_str()),
+                )
+            })?;
+            detector.validate_params(params.as_ref()).map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("grader `{}` ({}): {err}", grader.id, name.as_str()),
+                )
+            })?;
+        }
+        Ok(())
     }
 }

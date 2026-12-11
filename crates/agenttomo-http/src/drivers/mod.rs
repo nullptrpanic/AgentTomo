@@ -118,7 +118,8 @@ pub fn build_provider(
         config.connect_timeout(),
         config.request_timeout(),
     )?
-    .with_auth_headers(auth_headers);
+    .with_auth_headers(auth_headers)
+    .with_retry_count(config.execution.network_retry);
     if let Some(tls) = tls_override {
         transport = transport.with_tls_config(tls);
     }

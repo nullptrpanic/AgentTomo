@@ -101,7 +101,7 @@ pub struct EvalMetrics {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EvalContext {
     /// Local-only business purpose / permission boundary injected into LLM judge.
-    pub target_purpose: Option<String>,
+    pub purpose: Option<String>,
     /// When `false` (default), deterministic `Fail` short-circuits subsequent `llm`
     /// graders and `all_turns` / `any_turn` LLM judges stop early on decisive turns.
     pub run_all_graders: bool,

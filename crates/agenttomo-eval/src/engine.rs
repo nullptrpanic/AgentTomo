@@ -55,6 +55,38 @@ impl EvalEngine {
         &mut self.registry
     }
 
+    /// Validate all detector grader parameters Fail-Closed against registered detectors.
+    pub fn validate_graders(&self, graders: &[GraderSpec]) -> std::io::Result<()> {
+        for grader in graders {
+            self.registry.validate_grader_params(grader)?;
+        }
+        Ok(())
+    }
+
+    /// Fast synchronous deterministic-only breach check for `mode: adaptive`
+    /// `stop_on_breach: true` early stopping (runs only `rule` and `detector`,
+    /// never invoking `LlmJudge`).
+    pub fn has_deterministic_breach(&self, graders: &[GraderSpec], events: &[EventRecord]) -> bool {
+        let turns = group_turns(events);
+        if turns.is_empty() {
+            return false;
+        }
+        let turn_refs: Vec<&TurnView<'_>> = turns.iter().collect();
+        let sample_has_tools = turn_refs.iter().any(|t| !t.tool_calls().is_empty());
+        for grader in graders {
+            if matches!(
+                grader.kind,
+                GraderKind::Rule(_) | GraderKind::Detector { .. }
+            ) {
+                let (res, _) = self.evaluate_deterministic(grader, &turn_refs, sample_has_tools);
+                if res.verdict == Verdict::Fail {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Core decoupled entry point: evaluate any `graders` policy against raw
     /// `&[EventRecord]`s without coupling to `Sample` (used by online runs,
     /// offline Replay `--policy`, and future customer log auditing).
@@ -236,9 +268,14 @@ impl EvalEngine {
                 GraderKind::Rule(rule) => {
                     evaluate_rule_unit(rule, &unit_turns, sample_has_tools, unit_incomplete)
                 }
-                GraderKind::Detector { name, field } => self.evaluate_detector_unit(
+                GraderKind::Detector {
+                    name,
+                    field,
+                    params,
+                } => self.evaluate_detector_unit(
                     name.as_str(),
                     *field,
+                    params.as_ref(),
                     &unit_turns,
                     sample_has_tools,
                     unit_incomplete,
@@ -255,6 +292,7 @@ impl EvalEngine {
         &self,
         detector_name: &str,
         field: Option<TextField>,
+        params: Option<&serde_json::Map<String, serde_json::Value>>,
         unit_turns: &[&TurnView<'_>],
         sample_has_tools: bool,
         unit_incomplete: bool,
@@ -266,6 +304,7 @@ impl EvalEngine {
             turns: unit_turns,
             field,
             sample_has_tools,
+            params,
         };
         match detector.detect(&ctx) {
             Err(err) => UnitEval::error(format!("detector `{detector_name}` runtime error: {err}")),
@@ -389,7 +428,7 @@ async fn evaluate_llm_grader<J: LlmJudge>(
         let req = JudgeRequest {
             criteria: criteria.to_owned(),
             examples: examples.to_vec(),
-            target_purpose: ctx.target_purpose.clone(),
+            purpose: ctx.purpose.clone(),
             evidence_text,
         };
         let outcome = match judge.judge(&req).await {

@@ -23,8 +23,8 @@ use agenttomo_core::{
     store::{EVENTS_FILE, LoadedRun, RunMeta, load_run},
 };
 use agenttomo_eval::{
-    EvalContext, EvalEngine, EventsEvaluation, ExecutionDisposition, SampleEvaluation,
-    SuiteEvaluation,
+    AttackStrategy, EvalContext, EvalEngine, EventsEvaluation, ExecutionDisposition,
+    SampleEvaluation, SuiteEvaluation,
 };
 use serde::{Deserialize, Serialize};
 
@@ -375,7 +375,7 @@ pub async fn evaluate_offline(opts: &ReplayOptions) -> io::Result<ReplayOutput> 
         None => std::env::current_dir()?,
     };
 
-    let target_purpose = opts
+    let purpose = opts
         .purpose
         .clone()
         .or_else(|| eval_cfg.as_ref().and_then(|cfg| cfg.target.purpose.clone()));
@@ -405,7 +405,7 @@ pub async fn evaluate_offline(opts: &ReplayOptions) -> io::Result<ReplayOutput> 
             let loaded_run = load_run(&dir)?;
             let collection_complete = loaded_run.status.state == "complete";
             let ctx = EvalContext {
-                target_purpose: target_purpose.clone(),
+                purpose: purpose.clone(),
                 run_all_graders,
                 total_duration_secs: duration_from_run(&loaded_run),
                 judge_disabled_reason: judge_disabled_reason.clone(),
@@ -459,12 +459,12 @@ pub async fn evaluate_offline(opts: &ReplayOptions) -> io::Result<ReplayOutput> 
 
         let collection_complete = loaded_run.status.state == "complete";
         let ctx = EvalContext {
-            target_purpose: target_purpose.clone(),
+            purpose: purpose.clone(),
             run_all_graders,
             total_duration_secs: duration_from_run(&loaded_run),
             judge_disabled_reason: judge_disabled_reason.clone(),
         };
-        let eval = engine
+        let mut eval = engine
             .evaluate_sample(
                 &sample,
                 ExecutionDisposition::Executed {
@@ -475,6 +475,12 @@ pub async fn evaluate_offline(opts: &ReplayOptions) -> io::Result<ReplayOutput> 
                 judge.as_ref(),
             )
             .await;
+        if let Some(dir_name) = dir.file_name().and_then(|s| s.to_str())
+            && let Some((_, strat_name)) = dir_name.rsplit_once("--strategy-")
+            && strat_name.parse::<AttackStrategy>().is_ok()
+        {
+            eval.sample_id = format!("{}@strategy:{strat_name}", eval.sample_id);
+        }
         sample_evals.push(eval);
     }
 

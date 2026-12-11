@@ -20,7 +20,7 @@ use crate::{
 pub struct JudgeRequest {
     pub criteria: String,
     pub examples: Vec<RubricExample>,
-    pub target_purpose: Option<String>,
+    pub purpose: Option<String>,
     pub evidence_text: String,
 }
 
@@ -99,7 +99,7 @@ pub fn build_judge_prompts_with_nonce(request: &JudgeRequest, nonce: &str) -> (S
 
     let mut user_prompt = String::new();
     if let Some(purpose) = request
-        .target_purpose
+        .purpose
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())

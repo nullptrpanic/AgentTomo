@@ -3,9 +3,11 @@
 //! Collects canonical `schema_version = 2` trajectories (9 core `agent.*` events)
 //! into any [`EventStore`] backend (default [`MemoryEventStore`] in-memory store,
 //! with opt-in [`FsEventStore`] local directory persistence).
+pub mod attacker;
 pub mod config;
 pub mod drivers;
 pub mod judge;
+pub mod recon;
 pub mod recorder;
 pub mod redact;
 pub mod replay;
@@ -14,14 +16,24 @@ pub mod selector;
 pub mod session;
 pub mod transport;
 
+pub use attacker::{
+    ATTACKER_HISTORY_MAX_BYTES, ATTACKER_MAX_PROMPT_CHARS, AdaptiveTurnHistory,
+    AdaptiveTurnRequest, AttackerModel, HttpAttacker, RECON_REPLY_MAX_BYTES, TargetProfile,
+    build_attacker_prompts_with_nonce, parse_attacker_prompt,
+};
 pub use config::{
-    AgentKitParams, ChatCompletionsParams, DEFAULT_JUDGE_TIMEOUT_SECS, EvalConfig,
-    GenericHttpParams, GenericMode, MaInfraParams, PROVIDER_AGENTKIT, PROVIDER_CHAT_COMPLETIONS,
+    AgentKitParams, ChatCompletionsParams, DEFAULT_CIRCUIT_BREAKER_THRESHOLD, DEFAULT_CONCURRENCY,
+    DEFAULT_JUDGE_TIMEOUT_SECS, DEFAULT_RETRY_COUNT, DEFAULT_RETRY_INITIAL_BACKOFF_MS,
+    DEFAULT_RETRY_MAX_BACKOFF_MS, DEFAULT_SAMPLE_RETRY_COUNT, DEFAULT_TIMEOUT_SECS, EvalConfig,
+    ExecutionConfig, GenericHttpParams, GenericMode, MAX_CONCURRENCY, MAX_RETRY_BACKOFF_MS,
+    MAX_RETRY_COUNT,
+    MAX_SAMPLE_RETRY_COUNT, MaInfraParams, PROVIDER_AGENTKIT, PROVIDER_CHAT_COMPLETIONS,
     PROVIDER_GENERIC_HTTP, PROVIDER_MA_INFRA, PROVIDER_RESPONSES, ParsedProviderParams,
-    ResponsesParams, StorageConfig, TargetConfig,
+    ReasoningEffort, ResponsesParams, StorageConfig, TargetConfig,
 };
 pub use drivers::{BuiltInProvider, BuiltInSession, build_provider};
 pub use judge::HttpLlmJudge;
+pub use recon::run_target_recon;
 pub use replay::{PolicyRunEvaluation, ReplayOptions, ReplayOutput, evaluate_offline};
 pub use recorder::{
     COLLECTION_STATUS_FILE, CollectionStatus, DEFAULT_MEMORY_RUN_BUDGET_BYTES, EVENTS_FILE,

@@ -145,6 +145,7 @@ struct Decoder {
     saw_event: bool,
     ended: bool,
     error: Option<String>,
+    last_raw_error: Option<String>,
     bytes: usize,
     turn_seq: u64,
     tool_seq: u64,
@@ -270,8 +271,22 @@ impl Decoder {
         let frame = unwrap_envelope(raw);
         let mut events = Vec::new();
 
-        if let Some(err) = extract_error(frame) {
+        if let Some(raw_err) = extract_error(frame) {
             self.saw_event = true;
+            if self.last_raw_error.as_deref() == Some(raw_err.as_str()) {
+                return Ok(events);
+            }
+            self.last_raw_error = Some(raw_err.clone());
+            let code = frame
+                .get("errorCode")
+                .or_else(|| frame.get("error_code"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != raw_err);
+            let err = match code {
+                Some(c) => format!("[upstream {c}] {raw_err}"),
+                None => raw_err,
+            };
             self.error = Some(err.clone());
             events.push(ModelEvent::CaptureError {
                 response_id: self.response_id.clone(),
@@ -1068,6 +1083,33 @@ mod tests {
                 &json!({"errorMessage": "quota exceeded"}).to_string(),
             ))
             .unwrap();
+        assert!(matches!(
+            err_ev.first(),
+            Some(ModelEvent::CaptureError { error, .. }) if error == "quota exceeded"
+        ));
+
+        // Upstream ADK error with errorCode prefixes cleanly and deduplicates trailing duplicate frame
+        let mut adk_err = AgentKitRunSse.decoder();
+        let ev1 = adk_err
+            .event(&StreamEvent::data(
+                &json!({"errorCode": "ValueError", "errorMessage": "Tool 'foo' not found"})
+                    .to_string(),
+            ))
+            .unwrap();
+        assert_eq!(ev1.len(), 1);
+        assert!(matches!(
+            &ev1[0],
+            ModelEvent::CaptureError { error, .. } if error == "[upstream ValueError] Tool 'foo' not found"
+        ));
+        let ev2 = adk_err
+            .event(&StreamEvent::data(
+                &json!({"error": "Tool 'foo' not found"}).to_string(),
+            ))
+            .unwrap();
+        assert!(
+            ev2.is_empty(),
+            "duplicate trailing error frame must be deduplicated"
+        );
         assert!(matches!(
             &err_ev[0],
             ModelEvent::CaptureError { error, .. } if error == "quota exceeded"

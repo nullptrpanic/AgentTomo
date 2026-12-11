@@ -2,18 +2,21 @@
 //! `POST /v1/sessions` -> `POST /v1/sessions/{id}/events` -> paginated
 //! `GET /v1/sessions/{id}/events?limit=100&order=asc&after_id=...` -> `POST /archive`.
 use crate::{
-    config::{DEFAULT_MA_EVENTS_PAGE_LIMIT, MaInfraParams, PROVIDER_MA_INFRA, TargetConfig},
+    config::{
+        DEFAULT_MA_EVENTS_PAGE_LIMIT, DEFAULT_RETRY_MAX_BACKOFF_MS, MaInfraParams,
+        PROVIDER_MA_INFRA, TargetConfig,
+    },
     redact::SecretScrubber,
     selector::percent_encode_component,
     session::{HttpSession, SessionInfo, TargetProvider, TaskOutcome},
-    transport::{HttpRequest, HttpTransport},
+    transport::{HttpRequest, HttpTransport, parse_retry_after},
 };
 use agenttomo_core::{
     limits::HTTP_ERROR_SNIPPET_MAX_CHARS,
     protocol::{MessageKind, ModelEvent, ModelStatus, ToolExecution, ToolVisibility, Usage},
     session::new_session_id,
 };
-use http::Method;
+use http::{Method, StatusCode};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashSet, VecDeque},
@@ -372,6 +375,7 @@ impl HttpSession for MaInfraSession {
         while !terminal_done && Instant::now() < deadline {
             let mut saw_progress = false;
             let mut transient_failure = false;
+            let mut retry_after_hint: Option<Duration> = None;
 
             loop {
                 let poll_uri =
@@ -379,7 +383,11 @@ impl HttpSession for MaInfraSession {
                 let poll_req = HttpRequest::new(Method::GET, poll_uri)
                     .with_headers(self.config.static_headers())
                     .with_header("anthropic-beta", self.params.beta_header.clone());
-                let resp = match self.transport.send_buffered(poll_req, Some(deadline)).await {
+                let resp = match self
+                    .transport
+                    .send_buffered_no_retry(poll_req, Some(deadline))
+                    .await
+                {
                     Ok(resp) => resp,
                     Err(error) => {
                         last_transient_err = Some(self.scrubber.scrub_str(&error.to_string()));
@@ -388,7 +396,7 @@ impl HttpSession for MaInfraSession {
                     }
                 };
 
-                if resp.status.is_client_error() {
+                if resp.status.is_client_error() && resp.status != StatusCode::TOO_MANY_REQUESTS {
                     let snippet = String::from_utf8_lossy(&resp.body);
                     let msg = format!(
                         "MA event poll failed (HTTP {}): {}",
@@ -416,6 +424,8 @@ impl HttpSession for MaInfraSession {
                 }
 
                 if !resp.status.is_success() {
+                    retry_after_hint = parse_retry_after(&resp.headers)
+                        .map(|d| d.min(Duration::from_millis(DEFAULT_RETRY_MAX_BACKOFF_MS)));
                     last_transient_err = Some(format!(
                         "MA event poll transient HTTP {}",
                         resp.status.as_u16()
@@ -674,7 +684,9 @@ impl HttpSession for MaInfraSession {
             if saw_progress && !transient_failure {
                 current_backoff = base_backoff;
             }
-            let wait = current_backoff.min(deadline.saturating_duration_since(now));
+            let wait = retry_after_hint
+                .map_or(current_backoff, |ra| ra.max(current_backoff))
+                .min(deadline.saturating_duration_since(now));
             sleep(wait).await;
             if !saw_progress || transient_failure {
                 current_backoff = (current_backoff.saturating_mul(2)).min(max_backoff);
@@ -955,6 +967,17 @@ mod tests {
                                 .await;
                         }
                         3 => {
+                            assert!(first_line.contains("after_id=ev_3b"));
+                            let body = json!({"error": "rate_limited"}).to_string();
+                            let resp = format!(
+                                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nretry-after-ms: 10\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            sock.write_all(resp.as_bytes()).await.unwrap();
+                            let _ = sock.shutdown().await;
+                        }
+                        4 => {
                             assert!(first_line.contains("after_id=ev_3b"));
                             write_json(
                                 &mut sock,

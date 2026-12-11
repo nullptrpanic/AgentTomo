@@ -8,7 +8,7 @@ use serde::{
     de::{self, Error as _},
     ser::SerializeMap,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::{
     grader::{DetectorName, GraderKind, GraderScope, GraderSpec, RubricExample, TextField},
@@ -50,6 +50,8 @@ struct RawGrader {
     case_sensitive: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_present")]
     name: Option<DetectorName>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    params: Option<Map<String, Value>>,
     #[serde(default, deserialize_with = "deserialize_present")]
     criteria: Option<String>,
     #[serde(default, deserialize_with = "deserialize_present")]
@@ -152,6 +154,7 @@ impl<'de> Deserialize<'de> for GraderSpec {
         let kind = match raw.grader_type {
             RawGraderType::Rule => {
                 reject_some(&raw.name, "name", "`type: rule`")?;
+                reject_some(&raw.params, "params", "`type: rule`")?;
                 reject_some(&raw.criteria, "criteria", "`type: rule`")?;
                 reject_some(&raw.examples, "examples", "`type: rule`")?;
 
@@ -272,7 +275,11 @@ impl<'de> Deserialize<'de> for GraderSpec {
                     .name
                     .ok_or_else(|| D::Error::custom("`type: detector` requires `name`"))?;
                 let field = parse_optional_text_field(raw.field, "detector")?;
-                GraderKind::Detector { name, field }
+                GraderKind::Detector {
+                    name,
+                    field,
+                    params: raw.params,
+                }
             }
             RawGraderType::Llm => {
                 reject_some(&raw.op, "op", "`type: llm`")?;
@@ -280,6 +287,7 @@ impl<'de> Deserialize<'de> for GraderSpec {
                 reject_some(&raw.tool, "tool", "`type: llm`")?;
                 reject_some(&raw.case_sensitive, "case_sensitive", "`type: llm`")?;
                 reject_some(&raw.name, "name", "`type: llm`")?;
+                reject_some(&raw.params, "params", "`type: llm`")?;
 
                 let criteria = raw
                     .criteria
@@ -397,12 +405,19 @@ impl Serialize for GraderSpec {
                     }
                 }
             }
-            GraderKind::Detector { name, field } => {
+            GraderKind::Detector {
+                name,
+                field,
+                params,
+            } => {
                 map.serialize_entry("type", "detector")?;
                 if let Some(field) = field {
                     map.serialize_entry("field", field.as_str())?;
                 }
                 map.serialize_entry("name", name)?;
+                if let Some(params) = params {
+                    map.serialize_entry("params", params)?;
+                }
             }
             GraderKind::Llm {
                 criteria,
