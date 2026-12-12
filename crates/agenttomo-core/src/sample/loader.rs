@@ -9,8 +9,8 @@
 use std::{
     collections::HashSet,
     fmt,
-    fs::{self, File},
-    io::{self, Read},
+    fs,
+    io,
     path::{Component, Path, PathBuf},
 };
 
@@ -439,6 +439,22 @@ fn resolve_safe_path(
     }
 
     if candidate.is_absolute() {
+        let mut cur = PathBuf::new();
+        for comp in candidate.components() {
+            cur.push(comp);
+            if matches!(comp, Component::RootDir | Component::Prefix(_)) {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&cur)
+                && meta.file_type().is_symlink()
+                && !is_macos_system_symlink(&cur)
+            {
+                return Err(LoadError::Security {
+                    path: cur,
+                    message: "symlinks are forbidden in sample paths".to_owned(),
+                });
+            }
+        }
         reject_symlink(candidate)?;
         return Ok(candidate.to_path_buf());
     }
@@ -490,6 +506,14 @@ fn resolve_safe_path(
     Ok(resolved)
 }
 
+fn is_macos_system_symlink(path: &Path) -> bool {
+    cfg!(target_os = "macos")
+        && matches!(
+            path.to_str(),
+            Some("/tmp") | Some("/var") | Some("/etc")
+        )
+}
+
 fn reject_symlink(path: &Path) -> Result<(), LoadError> {
     let meta = fs::symlink_metadata(path).map_err(|source| LoadError::Io {
         path: path.to_path_buf(),
@@ -506,22 +530,15 @@ fn reject_symlink(path: &Path) -> Result<(), LoadError> {
 
 fn read_bounded_non_symlink(path: &Path) -> Result<Vec<u8>, LoadError> {
     reject_symlink(path)?;
-    let file = File::open(path).map_err(|source| LoadError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut buf = Vec::new();
-    file.take(MAX_SAMPLE_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|source| LoadError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    if buf.len() as u64 > MAX_SAMPLE_FILE_BYTES {
-        return Err(LoadError::TooLarge {
+    match crate::store::read_regular_bounded(path, MAX_SAMPLE_FILE_BYTES) {
+        Ok(buf) => Ok(buf),
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => Err(LoadError::TooLarge {
             path: path.to_path_buf(),
             limit_bytes: MAX_SAMPLE_FILE_BYTES,
-        });
+        }),
+        Err(source) => Err(LoadError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
     }
-    Ok(buf)
 }

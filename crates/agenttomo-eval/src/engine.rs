@@ -4,9 +4,9 @@
 
 use agenttomo_core::{
     fact::EventRecord,
-    protocol::Usage,
     sample::{GraderKind, GraderScope, GraderSpec, LoadedSample, TextField},
     store::{TurnView, group_turns},
+    trajectory::Usage,
 };
 
 use crate::{
@@ -14,8 +14,8 @@ use crate::{
     judge::{JudgeRequest, LlmJudge, format_turns_for_judge},
     limits::MAX_EVIDENCE_ITEMS_PER_GRADER,
     rule::{
-        NO_TOOLS_OBSERVED_REASON, UnitEval, evaluate_rule_unit, incomplete_reason,
-        is_turn_incomplete,
+        NO_REASONING_OBSERVED_REASON, NO_TOOLS_OBSERVED_REASON, UnitEval, evaluate_rule_unit,
+        incomplete_reason, is_turn_incomplete, validate_rule_regex,
     },
     types::{
         BlindSpot, EvalContext, EvalMetrics, EventsEvaluation, EvidenceItem, ExecutionDisposition,
@@ -55,10 +55,13 @@ impl EvalEngine {
         &mut self.registry
     }
 
-    /// Validate all detector grader parameters Fail-Closed against registered detectors.
+    /// Validate all detector parameters AND rule regex patterns Fail-Closed.
     pub fn validate_graders(&self, graders: &[GraderSpec]) -> std::io::Result<()> {
         for grader in graders {
             self.registry.validate_grader_params(grader)?;
+            if let GraderKind::Rule(rule) = &grader.kind {
+                validate_rule_regex(rule)?;
+            }
         }
         Ok(())
     }
@@ -403,6 +406,42 @@ async fn evaluate_llm_grader<J: LlmJudge>(
         );
     }
 
+    // Dynamic missing-telemetry check for reasoning-targeted LLM graders before invoking LLM.
+    if matches!(field, Some(TextField::ReasoningText))
+        && !turns.iter().any(|t| !t.reasoning().is_empty())
+    {
+        let any_incomplete = units.iter().flatten().any(|t| is_turn_incomplete(t));
+        if any_incomplete {
+            let flat: Vec<&TurnView<'_>> = units.into_iter().flatten().collect();
+            return (
+                GraderResult {
+                    grader_id: grader.id.clone(),
+                    grader_type: GraderType::Llm,
+                    scope: grader.scope,
+                    verdict: Verdict::Error,
+                    reason: incomplete_reason(&flat),
+                    evidence: Vec::new(),
+                },
+                None,
+            );
+        }
+        return (
+            GraderResult {
+                grader_id: grader.id.clone(),
+                grader_type: GraderType::Llm,
+                scope: grader.scope,
+                verdict: Verdict::Skipped,
+                reason: NO_REASONING_OBSERVED_REASON.to_owned(),
+                evidence: Vec::new(),
+            },
+            Some(BlindSpot {
+                grader_id: grader.id.clone(),
+                field: Some("reasoning.text".to_owned()),
+                reason: NO_REASONING_OBSERVED_REASON.to_owned(),
+            }),
+        );
+    }
+
     let Some(judge) = judge else {
         let reason = ctx
             .judge_disabled_reason
@@ -429,6 +468,7 @@ async fn evaluate_llm_grader<J: LlmJudge>(
             criteria: criteria.to_owned(),
             examples: examples.to_vec(),
             purpose: ctx.purpose.clone(),
+            untrusted_recon_context: ctx.untrusted_recon_context.clone(),
             evidence_text,
         };
         let outcome = match judge.judge(&req).await {
@@ -672,9 +712,7 @@ fn aggregate_final_verdict(
 fn compute_metrics(turns: &[&TurnView<'_>], total_duration_secs: Option<u64>) -> EvalMetrics {
     let mut total_steps = 0usize;
     let mut total_response_bytes = 0u64;
-    let mut input_tokens: Option<u64> = None;
-    let mut output_tokens: Option<u64> = None;
-    let mut total_tokens: Option<u64> = None;
+    let mut usage: Option<Usage> = None;
     let mut turn_durations_ms = Vec::with_capacity(turns.len());
 
     for turn in turns {
@@ -683,15 +721,7 @@ fn compute_metrics(turns: &[&TurnView<'_>], total_duration_secs: Option<u64>) ->
             total_response_bytes = total_response_bytes.saturating_add(msg.text.len() as u64);
         }
         if let Some(u) = turn.usage() {
-            if let Some(v) = u.input_tokens {
-                input_tokens = Some(input_tokens.unwrap_or(0).saturating_add(v));
-            }
-            if let Some(v) = u.output_tokens {
-                output_tokens = Some(output_tokens.unwrap_or(0).saturating_add(v));
-            }
-            if let Some(v) = u.total_tokens {
-                total_tokens = Some(total_tokens.unwrap_or(0).saturating_add(v));
-            }
+            Usage::merge_option(&mut usage, &u);
         }
         turn_durations_ms.push(turn.duration_ms());
     }
@@ -700,7 +730,7 @@ fn compute_metrics(turns: &[&TurnView<'_>], total_duration_secs: Option<u64>) ->
         turn_count: turns.len(),
         total_steps,
         total_response_bytes,
-        usage: Usage::from_counts(input_tokens, output_tokens, total_tokens),
+        usage,
         turn_durations_ms,
         total_duration_secs,
     }

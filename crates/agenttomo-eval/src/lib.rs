@@ -24,7 +24,7 @@ pub use engine::EvalEngine;
 pub use judge::{
     DisabledJudge, JudgeRequest, JudgeVerdict, LlmJudge, build_judge_prompts,
     build_judge_prompts_with_nonce, format_turns_for_judge, generate_judge_nonce,
-    parse_judge_verdict,
+    neutralize_tag_case_insensitive, parse_judge_verdict, strip_markdown_fence,
 };
 pub use report::{
     ReportMetaInput, ReportProfile, SampleReportItem, SingleAgentReport, build_single_agent_report,
@@ -38,5 +38,5 @@ pub use template::{
 pub use types::{
     BlindSpot, EvalContext, EvalMetrics, EventsEvaluation, EvidenceItem, ExecutionDisposition,
     GraderResult, GraderType, SampleEvaluation, StandardCoverage, SuiteEvaluation, SuiteSummary,
-    Verdict,
+    Verdict, VerdictCounts,
 };

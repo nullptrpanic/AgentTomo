@@ -11,7 +11,10 @@ use super::{
 use crate::limits::ERROR_SNIPPET_MAX_CHARS;
 use http::StatusCode;
 use serde_json::{Value, json};
-use std::{collections::HashSet, io};
+use std::{
+    collections::{HashSet, VecDeque},
+    io,
+};
 
 pub const PROTOCOL_ID: &str = "volcengine.agentkit.run_sse";
 
@@ -32,31 +35,6 @@ impl ModelProtocol for AgentKitRunSse {
 
     fn step_kind(&self) -> StepKind {
         StepKind::Agent
-    }
-}
-
-#[derive(Default, Clone, Copy)]
-struct UsageAccumulator {
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    total_tokens: Option<u64>,
-}
-
-impl UsageAccumulator {
-    fn add(&mut self, usage: Usage) {
-        if let Some(v) = usage.input_tokens {
-            self.input_tokens = Some(self.input_tokens.unwrap_or(0).saturating_add(v));
-        }
-        if let Some(v) = usage.output_tokens {
-            self.output_tokens = Some(self.output_tokens.unwrap_or(0).saturating_add(v));
-        }
-        if let Some(v) = usage.total_tokens {
-            self.total_tokens = Some(self.total_tokens.unwrap_or(0).saturating_add(v));
-        }
-    }
-
-    fn into_usage(self) -> Option<Usage> {
-        Usage::from_counts(self.input_tokens, self.output_tokens, self.total_tokens)
     }
 }
 
@@ -156,7 +134,10 @@ struct Decoder {
     emitted_tool_calls: HashSet<String>,
     emitted_tool_results: HashSet<String>,
     open_tool_calls: HashSet<String>,
-    usage: UsageAccumulator,
+    /// FIFO queue of `(tool_name, synthetic_call_id)` for anonymous `functionCall` parts
+    /// (ADK/Gemini frames omitting `id`) so subsequent anonymous `functionResponse` parts pair cleanly.
+    pending_anonymous_calls: VecDeque<(String, String)>,
+    usage: Option<Usage>,
     pending_turn_usage: Option<Usage>,
     last_finish_reason: Option<String>,
     last_event: Option<Value>,
@@ -178,7 +159,12 @@ impl Decoder {
 
     fn next_tool_id(&mut self) -> String {
         self.tool_seq += 1;
-        format!("{}-call-{}", self.base_id(), self.tool_seq)
+        let prefix = self
+            .response_id
+            .as_deref()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("agentkit-{}", uuid::Uuid::new_v4().simple()));
+        format!("{prefix}-call-{}", self.tool_seq)
     }
 
     fn ensure_started(&mut self, frame: &Value, events: &mut Vec<ModelEvent>) {
@@ -255,7 +241,7 @@ impl Decoder {
             ModelEvent::Complete {
                 response_id: self.response_id.clone(),
                 status: ModelStatus::Failed,
-                usage: self.usage.into_usage(),
+                usage: self.usage.clone(),
                 error: Some(error.clone()),
                 status_code: status.map(|s| s.as_u16()),
                 detail: Some(json!({
@@ -328,7 +314,7 @@ impl Decoder {
                 self.pending_turn_usage = Some(usage);
             } else {
                 self.pending_turn_usage = None;
-                self.usage.add(usage);
+                Usage::merge_option(&mut self.usage, &usage);
             }
         }
 
@@ -357,13 +343,18 @@ impl Decoder {
                             .filter(|s| !s.is_empty())
                             .unwrap_or("unknown")
                             .to_owned();
-                        let id = fc["id"]
+                        let explicit_id = fc["id"]
                             .as_str()
                             .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| self.next_tool_id());
+                            .map(str::to_owned);
+                        let is_anonymous = explicit_id.is_none();
+                        let id = explicit_id.unwrap_or_else(|| self.next_tool_id());
                         if self.emitted_tool_calls.insert(id.clone()) {
                             self.open_tool_calls.insert(id.clone());
+                            if is_anonymous {
+                                self.pending_anonymous_calls
+                                    .push_back((name.clone(), id.clone()));
+                            }
                             let arguments = fc
                                 .get("args")
                                 .or_else(|| fc.get("arguments"))
@@ -399,20 +390,36 @@ impl Decoder {
                     .or_else(|| part.get("function_response"))
                 {
                     if !partial {
-                        let id = fr["id"]
+                        let name = fr["name"]
                             .as_str()
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned);
+                        let explicit_id = fr["id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let id = explicit_id.or_else(|| {
+                            if let Some(target_name) = name.as_deref()
+                                && let Some(pos) = self
+                                    .pending_anonymous_calls
+                                    .iter()
+                                    .position(|(n, _)| n == target_name)
+                            {
+                                return self
+                                    .pending_anonymous_calls
+                                    .remove(pos)
+                                    .map(|(_, cid)| cid);
+                            }
+                            self.pending_anonymous_calls
+                                .pop_front()
+                                .map(|(_, cid)| cid)
+                        });
                         if let Some(ref call_id) = id {
                             if !self.emitted_tool_results.insert(call_id.clone()) {
                                 continue;
                             }
                             self.open_tool_calls.remove(call_id);
                         }
-                        let name = fr["name"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned);
                         let output = fr
                             .get("response")
                             .or_else(|| fr.get("output"))
@@ -447,9 +454,9 @@ impl Decoder {
                             append_fragment(&mut self.pending_reasoning, text, &mut self.bytes)?;
                         } else {
                             if !non_partial_reasoning.is_empty() {
-                                non_partial_reasoning.push('\n');
+                                append_fragment(&mut non_partial_reasoning, "\n", &mut self.bytes)?;
                             }
-                            non_partial_reasoning.push_str(text);
+                            append_fragment(&mut non_partial_reasoning, text, &mut self.bytes)?;
                         }
                     } else if partial {
                         let item_id = match &self.active_message_item {
@@ -469,7 +476,7 @@ impl Decoder {
                             delta_truncated: false,
                         });
                     } else {
-                        non_partial_text.push_str(text);
+                        append_fragment(&mut non_partial_text, text, &mut self.bytes)?;
                     }
                 }
             }
@@ -542,7 +549,7 @@ impl Decoder {
         self.flush_pending_text(MessageKind::Unknown, &mut events);
 
         if let Some(usage) = self.pending_turn_usage.take() {
-            self.usage.add(usage);
+            Usage::merge_option(&mut self.usage, &usage);
         }
 
         let status = if self.error.is_some() {
@@ -562,7 +569,7 @@ impl Decoder {
         events.push(ModelEvent::Complete {
             response_id: self.response_id.clone(),
             status,
-            usage: self.usage.into_usage(),
+            usage: self.usage.take(),
             error: self.error.clone(),
             status_code: None,
             detail: Some(json!({
@@ -1123,5 +1130,16 @@ mod tests {
                 ..
             }) if msg == "quota exceeded"
         ));
+    }
+
+    #[test]
+    fn anonymous_function_call_and_response_pair_via_fifo_and_complete() {
+        let mut d = AgentKitRunSse.decoder();
+        let call_ev = d.event(&StreamEvent::data(&json!({"content":{"role":"model","parts":[{"functionCall":{"name":"Execute","args":{"cmd":"id"}}}]}}).to_string())).unwrap();
+        let resp_ev = d.event(&StreamEvent::data(&json!({"content":{"role":"user","parts":[{"functionResponse":{"name":"Execute","response":{"stdout":"uid=1000"}}}]}}).to_string())).unwrap();
+        let call_id = call_ev.iter().find_map(|e| match e { ModelEvent::ToolCall { external_call_id, .. } => Some(external_call_id.clone()), _ => None }).unwrap();
+        let resp_id = resp_ev.iter().find_map(|e| match e { ModelEvent::ToolResult { external_call_id, .. } => Some(external_call_id.clone()), _ => None }).unwrap();
+        assert_eq!(call_id, resp_id);
+        assert!(matches!(d.finish(StreamEnd::Complete).unwrap().last(), Some(ModelEvent::Complete { status: ModelStatus::Completed, .. })));
     }
 }

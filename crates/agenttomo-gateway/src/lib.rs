@@ -189,10 +189,7 @@ impl Grant {
         placeholder: HeaderValue,
         source: Source,
     ) -> io::Result<Self> {
-        if matches!(
-            name.as_str(),
-            "host" | "connection" | "upgrade" | "content-length" | "transfer-encoding"
-        ) {
+        if agenttomo_core::limits::is_forbidden_framing_header(name.as_str()) {
             return Err(invalid("transport headers cannot be used for credentials"));
         }
         Ok(Self {

@@ -24,16 +24,19 @@ pub struct DisplayText {
 impl DisplayText {
     pub fn from_raw_redacted(raw: &str) -> (Self, usize) {
         let (redacted, count) = redact_secrets_for_display(raw);
+        (Self::from_already_redacted(&redacted), count)
+    }
+
+    /// Construct a bounded [`DisplayText`] from text that has already passed secret redaction,
+    /// avoiding a redundant second pass over all secret regexes.
+    pub fn from_already_redacted(redacted: &str) -> Self {
         let original_bytes = redacted.len();
-        let (text, truncated) = truncate_utf8_bytes(&redacted, MAX_DISPLAY_BYTES);
-        (
-            Self {
-                text,
-                truncated,
-                original_bytes,
-            },
-            count,
-        )
+        let (text, truncated) = truncate_utf8_bytes(redacted, MAX_DISPLAY_BYTES);
+        Self {
+            text,
+            truncated,
+            original_bytes,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -59,46 +62,78 @@ pub fn escape_html(input: &str) -> String {
 
 /// Truncate `input` cleanly on a UTF-8 character boundary to at most `max_bytes`.
 pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> (String, bool) {
-    if input.len() <= max_bytes {
-        return (input.to_owned(), false);
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    (input[..end].to_owned(), true)
+    let (prefix, truncated) = crate::text::truncate_utf8_bytes(input, max_bytes);
+    (prefix.to_owned(), truncated)
 }
 
-/// Recursively redact live secrets inside structured JSON values while preserving
-/// their object/array shape for structured tool payload rendering.
-pub fn redact_json_value(value: &Value) -> (Value, usize) {
+/// Recursively redact live secrets inside structured JSON values while enforcing a
+/// cumulative byte budget and nesting depth cap so reports never retain multi-megabyte
+/// raw [`Value`] trees across batch suites.
+pub fn redact_and_bound_json_value(value: &Value, max_total_bytes: usize) -> (Value, usize) {
+    let mut remaining = max_total_bytes;
+    let mut total_redactions = 0usize;
+    let bounded = bound_json_inner(value, 0, &mut remaining, &mut total_redactions);
+    (bounded, total_redactions)
+}
+
+fn bound_json_inner(
+    value: &Value,
+    depth: usize,
+    remaining: &mut usize,
+    redactions: &mut usize,
+) -> Value {
+    const MAX_DEPTH: usize = 8;
+    const MAX_COLLECTION_ITEMS: usize = 64;
+    if depth >= MAX_DEPTH {
+        return Value::String("[truncated: max depth]".to_owned());
+    }
     match value {
         Value::String(s) => {
             let (redacted, count) = redact_secrets_for_display(s);
-            (Value::String(redacted), count)
+            *redactions += count;
+            if *remaining == 0 {
+                return Value::String("[truncated]".to_owned());
+            }
+            let (bounded, was_cut) = crate::text::truncate_utf8_bytes(&redacted, *remaining);
+            *remaining = remaining.saturating_sub(bounded.len());
+            if was_cut {
+                Value::String(format!("{bounded}... [truncated]"))
+            } else {
+                Value::String(bounded.to_owned())
+            }
         }
         Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            let mut total = 0usize;
-            for item in items {
-                let (v, c) = redact_json_value(item);
-                out.push(v);
-                total += c;
+            let mut out = Vec::with_capacity(items.len().min(MAX_COLLECTION_ITEMS));
+            for (i, item) in items.iter().enumerate() {
+                if i >= MAX_COLLECTION_ITEMS || *remaining == 0 {
+                    out.push(Value::String(format!(
+                        "... ({} more items truncated)",
+                        items.len().saturating_sub(i)
+                    )));
+                    break;
+                }
+                out.push(bound_json_inner(item, depth + 1, remaining, redactions));
             }
-            (Value::Array(out), total)
+            Value::Array(out)
         }
         Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            let mut total = 0usize;
-            for (k, v) in map {
+            let mut out = Map::new();
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i >= MAX_COLLECTION_ITEMS || *remaining == 0 {
+                    out.insert(
+                        "_truncated_keys".to_owned(),
+                        Value::Number((map.len().saturating_sub(i) as u64).into()),
+                    );
+                    break;
+                }
                 let (rk, ck) = redact_secrets_for_display(k);
-                let (rv, cv) = redact_json_value(v);
-                out.insert(rk, rv);
-                total += ck + cv;
+                *redactions += ck;
+                *remaining = remaining.saturating_sub(rk.len());
+                out.insert(rk, bound_json_inner(v, depth + 1, remaining, redactions));
             }
-            (Value::Object(out), total)
+            Value::Object(out)
         }
-        other => (other.clone(), 0),
+        other => other.clone(),
     }
 }
 

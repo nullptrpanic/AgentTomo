@@ -8,19 +8,18 @@
 use super::{EVENTS_FILE, EventStore, RUN_META_FILE, RunFinishStatus, RunMeta, RunRecorder};
 use crate::{
     fact::{EventData, EventRecord},
-    limits::PREVIEW_MAX_CHARS,
-    storage::{PayloadStore, create_private_dir, create_private_file, write_collection_status},
+    limits::{MAX_EVENTS_FILE_BYTES, PREVIEW_MAX_CHARS},
+    storage::{
+        PayloadStore, atomic_write_private, create_private_dir, create_private_file,
+        write_collection_status,
+    },
     trajectory::PayloadRef,
 };
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
-use tokio::{
-    fs::{File, OpenOptions},
-    io::AsyncWriteExt,
-};
+use tokio::{fs::File, io::AsyncWriteExt};
 
 #[derive(Clone, Debug)]
 enum DirMode {
@@ -77,6 +76,8 @@ impl EventStore for FsEventStore {
             directory,
             meta: meta.clone(),
             events_file,
+            events_bytes: 0,
+            events_failed: false,
             payloads,
             finished: false,
         })
@@ -88,6 +89,8 @@ pub struct FsRunRecorder {
     directory: PathBuf,
     meta: RunMeta,
     events_file: File,
+    events_bytes: u64,
+    events_failed: bool,
     payloads: PayloadStore,
     finished: bool,
 }
@@ -124,10 +127,24 @@ impl RunRecorder for FsRunRecorder {
             context.payload = Some(reference);
         }
 
+        if self.events_failed {
+            return Err(io::Error::other("events.jsonl storage previously failed"));
+        }
         let mut bytes = serde_json::to_vec(&event)?;
         bytes.push(b'\n');
+        let line_len = bytes.len() as u64;
+        if line_len > MAX_EVENTS_FILE_BYTES.saturating_sub(self.events_bytes) {
+            self.events_failed = true;
+            return Err(io::Error::other(format!(
+                "{EVENTS_FILE} exceeded {MAX_EVENTS_FILE_BYTES} byte write limit"
+            )));
+        }
+        self.events_failed = true;
         self.events_file.write_all(&bytes).await?;
-        self.events_file.flush().await
+        self.events_file.flush().await?;
+        self.events_bytes = self.events_bytes.saturating_add(line_len);
+        self.events_failed = false;
+        Ok(())
     }
 
     async fn finish(
@@ -147,6 +164,10 @@ impl RunRecorder for FsRunRecorder {
 
         let effective_err = error
             .map(str::to_owned)
+            .or_else(|| {
+                self.events_failed
+                    .then(|| format!("{EVENTS_FILE} write failed or exceeded limit"))
+            })
             .or_else(|| flush_res.as_ref().err().map(|e| e.to_string()))
             .or_else(|| meta_res.as_ref().err().map(|e| e.to_string()));
         let effective_state = if effective_err.is_some() {
@@ -169,23 +190,8 @@ impl RunRecorder for FsRunRecorder {
 
 /// Atomically write `run-meta.json` (`0o600` temp file + rename).
 pub async fn write_run_meta(directory: &Path, meta: &RunMeta) -> io::Result<()> {
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    let temp = directory.join(format!(
-        ".{RUN_META_FILE}.tmp.{}.{}",
-        std::process::id(),
-        seq
-    ));
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(&temp).await?;
     let body = serde_json::to_vec_pretty(meta)?;
-    file.write_all(&body).await?;
-    file.flush().await?;
-    drop(file);
-    tokio::fs::rename(temp, directory.join(RUN_META_FILE)).await
+    atomic_write_private(&directory.join(RUN_META_FILE), &body).await
 }
 
 fn validate_dir_segment(label: &str, value: &str) -> io::Result<()> {

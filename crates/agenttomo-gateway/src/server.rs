@@ -324,6 +324,7 @@ async fn connect(
         .ok_or_else(|| invalid("CONNECT port is required"))?;
     if proxy.is_some() {
         let parsed = outbound::parse_ip_literal(host);
+        let mut pinned_ip = parsed;
         if !configured {
             let local = local_interface_ips()?;
             let allowed =
@@ -337,16 +338,24 @@ async fn connect(
                 if outbound::is_local_hostname(normalized) || !normalized.contains('.') {
                     return Err(invalid("proxied destination is restricted"));
                 }
-                if let Ok(Ok(resolved)) =
-                    timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port))).await
-                    && resolved.into_iter().any(|addr| !allowed(addr.ip()))
-                {
+                let resolved = timeout(
+                    Duration::from_secs(2),
+                    tokio::net::lookup_host((host, port)),
+                )
+                .await
+                .map_err(|_| invalid("proxied destination DNS lookup timed out"))?
+                .map_err(|_| invalid("proxied destination DNS resolution failed"))?;
+                let addrs: Vec<SocketAddr> = resolved.collect();
+                if addrs.is_empty() || addrs.iter().any(|addr| !allowed(addr.ip())) {
                     return Err(invalid("proxied destination is restricted"));
                 }
+                // Connect the upstream proxy to the verified public IP literal rather than
+                // re-resolving the hostname on the proxy (prevents DNS rebinding TOCTOU).
+                pinned_ip = Some(addrs[0].ip());
             }
         }
-        let ip = parsed.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        let domain = parsed.is_none().then_some(host);
+        let ip = pinned_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let domain = pinned_ip.is_none().then_some(host);
         outbound::connect(SocketAddr::new(ip, port), proxy, domain).await
     } else {
         let local = if configured {
@@ -840,6 +849,8 @@ mod tests {
             "localhost.localdomain:8080",
             "metadata.google.internal:80",
             "intranet:80",
+            // Unresolvable/NXDOMAIN hostnames must Fail-Closed in proxy mode (never bypass DNS SSRF check).
+            "nonexistent.invalid:443",
         ] {
             let authority: HttpAuthority = destination.parse().unwrap();
             assert!(

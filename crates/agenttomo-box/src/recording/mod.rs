@@ -11,8 +11,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{Value, json};
-use tokio::fs::{DirBuilder, File, OpenOptions};
+use serde_json::Value;
+use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 
 /// Raw observed sandbox event before sequencing and writing to `events.jsonl`.
@@ -42,12 +42,7 @@ pub fn default_output_dir() -> io::Result<PathBuf> {
 }
 
 pub async fn create_log(directory: &Path, name: &str) -> io::Result<File> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(directory.join(name))
-        .await
+    agenttomo_core::storage::create_private_file(directory, name).await
 }
 
 pub struct Recording {
@@ -69,29 +64,7 @@ impl Recording {
         exclude_task_trust: bool,
         excluded_paths: Vec<PathBuf>,
     ) -> io::Result<(Self, File)> {
-        if let Some(parent) = directory
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-        {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .await?;
-        }
-        DirBuilder::new()
-            .mode(0o700)
-            .create(directory)
-            .await
-            .map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "cannot create run directory {}: {error}",
-                        directory.display()
-                    ),
-                )
-            })?;
+        agenttomo_core::storage::create_private_dir(directory).await?;
         let mut command_log = create_log(directory, "command.txt").await?;
         command_log.write_all(command.as_encoded_bytes()).await?;
         command_log.flush().await?;
@@ -153,17 +126,6 @@ impl Recording {
     }
 
     pub async fn status(&self, state: &str, error: Option<&str>) -> io::Result<()> {
-        let temp = self.directory.join("collection-status.tmp");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)
-            .await?;
-        let status = json!({"state": state, "collector_pid": std::process::id(), "error": error});
-        file.write_all(&serde_json::to_vec(&status)?).await?;
-        file.flush().await?;
-        tokio::fs::rename(temp, self.directory.join("collection-status.json")).await
+        agenttomo_core::storage::write_collection_status(&self.directory, state, error).await
     }
 }

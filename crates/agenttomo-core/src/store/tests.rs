@@ -1,9 +1,9 @@
 use super::*;
 use crate::{
     fact::EventRecord,
-    protocol::{MessageKind, ModelEvent, ModelStatus, ToolExecution, ToolVisibility, Usage},
     trajectory::{
-        EventContext, PayloadRef, Scope, StepKind, TaskFinished, TaskStarted, TaskStatus,
+        EventContext, MessageKind, ModelEvent, ModelStatus, PayloadRef, Scope, StepKind,
+        TaskFinished, TaskStarted, TaskStatus, ToolExecution, ToolVisibility, Usage,
     },
 };
 use serde_json::json;
@@ -279,20 +279,19 @@ fn load_run_rejects_corrupt_out_of_bounds_payload_offset_and_symlinks() {
     }
 }
 
+fn block_on_ready<F: std::future::Future>(fut: F) -> F::Output {
+    use std::task::{Context, Poll, Waker};
+    let mut fut = std::pin::pin!(fut);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(out) => out,
+        Poll::Pending => panic!("MemoryEventStore future unexpectedly returned Pending"),
+    }
+}
+
 #[test]
 fn memory_event_store_groups_turns_and_enforces_run_budget() {
-    use std::task::{Context, Poll, Waker};
-
-    fn block_on_ready<F: std::future::Future>(fut: F) -> F::Output {
-        let mut fut = std::pin::pin!(fut);
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(out) => out,
-            Poll::Pending => panic!("MemoryEventStore future unexpectedly returned Pending"),
-        }
-    }
-
     let store = MemoryEventStore::with_max_run_bytes(512);
     let meta = RunMeta::ad_hoc("agentkit", 1_733_744_000);
     let mut rec = block_on_ready(store.open_run(&meta)).unwrap();
@@ -460,4 +459,51 @@ async fn fs_event_store_and_reader_round_trip_long_payload_losslessly_without_te
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].text, long_secret);
     assert!(msgs[0].text.ends_with("CANARY_TOKEN_AT_TAIL"));
+}
+
+#[test]
+fn memory_event_store_take_runs_with_active_recorder_never_panics() {
+    let store = MemoryEventStore::new();
+    let meta = |id: &str| RunMeta::for_sample("test", "p", id, "samples/p/s.json", 1);
+    let mut active = block_on_ready(store.open_run(&meta("s1"))).unwrap();
+    let mut done = block_on_ready(store.open_run(&meta("s2"))).unwrap();
+    let sc = scope("sess", "t1");
+    block_on_ready(active.record(EventRecord::task_started(
+        1, "test", 10, TaskStarted { scope: sc.clone(), turn_index: Some(0), prompt: "p1".into() },
+    ))).unwrap();
+    block_on_ready(done.finish(RunFinishStatus::Complete, 2, None)).unwrap();
+    drop(done);
+
+    assert_eq!(store.take_runs().len(), 2);
+    block_on_ready(active.record(EventRecord::task_finished(
+        2, "test", 20, TaskFinished { scope: sc, status: TaskStatus::Completed, error: None },
+    ))).unwrap();
+    block_on_ready(active.finish(RunFinishStatus::Complete, 3, None)).unwrap();
+}
+
+#[test]
+fn load_run_rejects_duplicate_offset_payload_oom_amplification() {
+    let dir = TempDir::new("payload-amp");
+    let blob = serde_json::to_vec(&"A".repeat(1024 * 1024)).unwrap();
+    fs::write(dir.0.join(PAYLOAD_FILE), &blob).unwrap();
+    fs::write(dir.0.join(COLLECTION_STATUS_FILE), r#"{"state":"complete","collector_pid":1,"error":null}"#).unwrap();
+    let sc = scope("s", "t");
+    let lines: String = (1..=260u64)
+        .map(|seq| {
+            let mut c = ctx(&sc, "st-1", None);
+            c.payload = Some(PayloadRef::complete_json(0, blob.len()));
+            let rec = EventRecord::model(
+                seq, "http_client", 1, c,
+                ModelEvent::Message {
+                    response_id: None, item_id: format!("m{seq}"), role: Some("assistant".into()),
+                    message_kind: MessageKind::Final, phase: None, finish_reason: None, text: String::new(),
+                },
+            );
+            format!("{}\n", serde_json::to_string(&rec).unwrap())
+        })
+        .collect();
+    fs::write(dir.0.join(EVENTS_FILE), lines).unwrap();
+    let err = load_run(&dir.0).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("cumulative resolved payloads exceed"));
 }

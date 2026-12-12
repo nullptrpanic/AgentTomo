@@ -52,24 +52,81 @@ pub async fn create_private_file(directory: &Path, name: &str) -> io::Result<Fil
     options.open(directory.join(name)).await
 }
 
-struct PayloadState {
+struct BlobState {
     file: File,
     offset: u64,
     failed: bool,
+    max_total_bytes: u64,
+}
+
+/// Cancel-safe append-only binary blob store with sticky failure semantics.
+///
+/// Marks `failed = true` *before* `write_all().await` and clears it only after
+/// both `write_all` and `flush` succeed and `offset` advances, so an async
+/// cancellation mid-write can never desynchronize subsequent recorded offsets.
+pub struct AppendBlobStore(Mutex<BlobState>);
+
+impl AppendBlobStore {
+    pub fn from_file(file: File, max_total_bytes: u64) -> Self {
+        Self(Mutex::new(BlobState {
+            file,
+            offset: 0,
+            failed: false,
+            max_total_bytes,
+        }))
+    }
+
+    pub async fn create(directory: &Path, name: &str, max_total_bytes: u64) -> io::Result<Self> {
+        Ok(Self::from_file(
+            create_private_file(directory, name).await?,
+            max_total_bytes,
+        ))
+    }
+
+    /// Append `bytes` atomically with respect to offset tracking and return the starting offset.
+    pub async fn append(&self, bytes: &[u8]) -> io::Result<u64> {
+        let mut inner = self.0.lock().await;
+        let BlobState {
+            file,
+            offset,
+            failed,
+            max_total_bytes,
+        } = &mut *inner;
+        if *failed {
+            return Err(io::Error::other("append blob storage previously failed"));
+        }
+        let len = bytes.len() as u64;
+        if len > max_total_bytes.saturating_sub(*offset) {
+            return Err(io::Error::other(format!(
+                "append blob storage budget exhausted ({max_total_bytes} bytes limit)"
+            )));
+        }
+        let start = *offset;
+        // Cancel-safety: arm sticky failure BEFORE awaiting write/flush so dropping
+        // the future mid-write permanently poisons the store instead of desyncing offsets.
+        *failed = true;
+        file.write_all(bytes).await?;
+        file.flush().await?;
+        *offset = start.saturating_add(len);
+        *failed = false;
+        Ok(start)
+    }
+
+    pub async fn offset(&self) -> u64 {
+        self.0.lock().await.offset
+    }
 }
 
 /// Append-only store for full semantic payloads (`agent-payloads.bin`), bounded
 /// by [`MAX_CONTENT`] per payload and [`DEFAULT_RUN_BUDGET_BYTES`] per run with
-/// sticky failure semantics.
-pub struct PayloadStore(Mutex<PayloadState>);
+/// cancel-safe sticky failure semantics.
+pub struct PayloadStore(AppendBlobStore);
 
 impl PayloadStore {
     pub async fn create(directory: &Path) -> io::Result<Self> {
-        Ok(Self(Mutex::new(PayloadState {
-            file: create_private_file(directory, PAYLOAD_FILE).await?,
-            offset: 0,
-            failed: false,
-        })))
+        Ok(Self(
+            AppendBlobStore::create(directory, PAYLOAD_FILE, RUN_BUDGET).await?,
+        ))
     }
 
     pub async fn save(&self, value: &Value) -> io::Result<PayloadRef> {
@@ -79,35 +136,56 @@ impl PayloadStore {
                 "semantic payload exceeded {MAX_CONTENT_MIB} MiB"
             )));
         }
-        let mut inner = self.0.lock().await;
-        let PayloadState {
-            file,
-            offset,
-            failed,
-        } = &mut *inner;
-        if *failed {
-            return Err(io::Error::other(
-                "semantic payload storage previously failed",
-            ));
-        }
-        if bytes.len() as u64 > RUN_BUDGET.saturating_sub(*offset) {
-            return Err(io::Error::other(format!(
-                "{DEFAULT_RUN_BUDGET_MIB} MiB semantic payload budget exhausted"
-            )));
-        }
-        let reference = PayloadRef::complete_json(*offset, bytes.len());
-        let result = async {
-            file.write_all(&bytes).await?;
-            file.flush().await
-        }
-        .await;
-        if let Err(error) = result {
-            *failed = true;
-            return Err(error);
-        }
-        *offset += bytes.len() as u64;
-        Ok(reference)
+        let offset = self.0.append(&bytes).await.map_err(|err| {
+            let msg = err.to_string();
+            if msg.contains("previously failed") {
+                io::Error::other("semantic payload storage previously failed")
+            } else if msg.contains("budget exhausted") {
+                io::Error::other(format!(
+                    "{DEFAULT_RUN_BUDGET_MIB} MiB semantic payload budget exhausted"
+                ))
+            } else {
+                err
+            }
+        })?;
+        Ok(PayloadRef::complete_json(offset, bytes.len()))
     }
+}
+
+/// Atomically write a private (`0o600`) file using a unique sibling temporary file
+/// (`.name.tmp.<pid>.<seq>`) and rename. Removes the temporary file on write failure.
+pub async fn atomic_write_private(path: &Path, body: &[u8]) -> io::Result<()> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let temp = path.with_file_name(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        seq
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&temp).await?;
+    let write_res = async {
+        file.write_all(body).await?;
+        file.flush().await
+    }
+    .await;
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(err);
+    }
+    if let Err(err) = tokio::fs::rename(&temp, path).await {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Atomically write `collection-status.json` matching `agenttomo-box` and
@@ -117,27 +195,12 @@ pub async fn write_collection_status(
     state: &str,
     error: Option<&str>,
 ) -> io::Result<()> {
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    let temp = directory.join(format!(
-        ".{COLLECTION_STATUS_FILE}.tmp.{}.{}",
-        std::process::id(),
-        seq
-    ));
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(&temp).await?;
     let body = serde_json::to_vec(&json!({
         "state": state,
         "collector_pid": std::process::id(),
         "error": error,
     }))?;
-    file.write_all(&body).await?;
-    file.flush().await?;
-    drop(file);
-    tokio::fs::rename(temp, directory.join(COLLECTION_STATUS_FILE)).await
+    atomic_write_private(&directory.join(COLLECTION_STATUS_FILE), &body).await
 }
 
 #[cfg(test)]
@@ -171,11 +234,7 @@ mod tests {
             .open("/dev/full")
             .await
             .unwrap();
-        let store = PayloadStore(Mutex::new(PayloadState {
-            file,
-            offset: 0,
-            failed: false,
-        }));
+        let store = PayloadStore(AppendBlobStore::from_file(file, RUN_BUDGET));
         assert!(store.save(&json!("payload")).await.is_err());
         assert!(
             store
@@ -185,7 +244,7 @@ mod tests {
                 .to_string()
                 .contains("previously failed")
         );
-        assert_eq!(store.0.lock().await.offset, 0);
+        assert_eq!(store.0.offset().await, 0);
     }
 
     #[tokio::test]

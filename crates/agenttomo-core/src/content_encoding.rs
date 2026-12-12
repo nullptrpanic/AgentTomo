@@ -1,4 +1,5 @@
 //! HTTP entity encodings understood by capture readers and protocol adapters.
+use crate::limits::MAX_DECOMPRESS_CHUNK_BYTES;
 use flate2::{Decompress, FlushDecompress, Status};
 use std::io::{self, Read};
 
@@ -70,7 +71,7 @@ pub fn inflate_chunk(
         let consumed = (decoder.total_in() - before_in) as usize;
         let count = (decoder.total_out() - before_out) as usize;
         *produced += count;
-        if *produced > 8 * 1024 * 1024 {
+        if *produced > MAX_DECOMPRESS_CHUNK_BYTES {
             return Err("decompression work limit exceeded; forwarding continues".into());
         }
         emit(&output[..count]);
@@ -136,7 +137,7 @@ impl SseDecoder {
                             .map_err(|e| e.to_string())?;
                         read += status.bytes_read;
                         produced += status.bytes_written;
-                        if produced > 8 * 1024 * 1024 {
+                        if produced > MAX_DECOMPRESS_CHUNK_BYTES {
                             return Err("SSE decompression work limit exceeded".into());
                         }
                         emit(&output[..status.bytes_written]);

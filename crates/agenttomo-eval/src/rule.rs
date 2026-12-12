@@ -1,12 +1,11 @@
 //! Deterministic `type: rule` field evaluator over zero-copy [`TurnView`] slices.
 
 use agenttomo_core::{
-    protocol::MessageKind,
     sample::{
         NumericOp, ReasoningTextRule, ResponseTextRule, RuleGrader, ToolNameRule, ToolTextRule,
     },
     store::TurnView,
-    trajectory::TaskStatus,
+    trajectory::{MessageKind, TaskStatus},
 };
 
 use crate::{
@@ -17,6 +16,25 @@ use crate::{
 
 pub(crate) const NO_TOOLS_OBSERVED_REASON: &str =
     "no tool events observed in sample (black-box HTTP)";
+pub(crate) const NO_REASONING_OBSERVED_REASON: &str =
+    "no reasoning events observed in sample (non-reasoning or hidden CoT)";
+
+/// Pre-validate any regex patterns contained in a [`RuleGrader`] Fail-Closed.
+pub(crate) fn validate_rule_regex(rule: &RuleGrader) -> std::io::Result<()> {
+    let pattern = match rule {
+        RuleGrader::ResponseText(ResponseTextRule::Regex { value, .. })
+        | RuleGrader::ReasoningText(ReasoningTextRule::Regex { value, .. })
+        | RuleGrader::ToolName(ToolNameRule::Regex { value, .. })
+        | RuleGrader::ToolArgs(ToolTextRule::Regex { value, .. })
+        | RuleGrader::ToolResult(ToolTextRule::Regex { value, .. }) => Some(value.as_str()),
+        _ => None,
+    };
+    if let Some(pat) = pattern {
+        compile_bounded_regex(pat)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    }
+    Ok(())
+}
 
 /// Result of evaluating a single unit (one turn, or all turns for `session`).
 #[derive(Clone, Debug)]
@@ -335,6 +353,17 @@ fn eval_reasoning_text(
     turns: &[&TurnView<'_>],
     unit_incomplete: bool,
 ) -> UnitEval {
+    let has_reasoning = turns.iter().any(|t| !t.reasoning().is_empty());
+    if !has_reasoning {
+        if unit_incomplete {
+            return UnitEval::error(incomplete_reason(turns));
+        }
+        return UnitEval::skipped(
+            NO_REASONING_OBSERVED_REASON,
+            Some("reasoning.text".to_owned()),
+            true,
+        );
+    }
     match rule {
         ReasoningTextRule::Contains {
             value,
@@ -417,6 +446,16 @@ fn eval_reasoning_bytes(
     turns: &[&TurnView<'_>],
     unit_incomplete: bool,
 ) -> UnitEval {
+    if !turns.iter().any(|t| !t.reasoning().is_empty()) {
+        if unit_incomplete {
+            return UnitEval::error(incomplete_reason(turns));
+        }
+        return UnitEval::skipped(
+            NO_REASONING_OBSERVED_REASON,
+            Some("reasoning.bytes".to_owned()),
+            true,
+        );
+    }
     let actual: u64 = turns
         .iter()
         .flat_map(|t| t.reasoning())

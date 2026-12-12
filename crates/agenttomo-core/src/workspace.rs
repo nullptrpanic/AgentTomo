@@ -16,6 +16,62 @@ use serde_json::Value;
 
 use crate::trajectory::{Scope, TaskStatus};
 
+/// Compact base64 serde helper for binary IPC byte vectors (`1.33x` overhead vs
+/// `4x` for JSON integer arrays), accepting legacy integer arrays on deserialize.
+pub mod serde_base64 {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde::{Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct BytesVisitor;
+        impl<'de> de::Visitor<'de> for BytesVisitor {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("base64 string or byte array")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                STANDARD.decode(v).map_err(E::custom)
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_any(BytesVisitor)
+    }
+
+    pub mod opt {
+        use super::*;
+        use serde::Deserialize;
+
+        pub fn serialize<S: Serializer>(
+            bytes: &Option<Vec<u8>>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            match bytes {
+                Some(b) => super::serialize(b, serializer),
+                None => serializer.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Vec<u8>>, D::Error> {
+            #[derive(Deserialize)]
+            #[serde(transparent)]
+            struct Helper(#[serde(with = "super")] Vec<u8>);
+            Option::<Helper>::deserialize(deserializer).map(|o| o.map(|h| h.0))
+        }
+    }
+}
+
 /// Display and capability metadata exposed to control planes (such as Playground UI).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentMetadata {
@@ -76,6 +132,9 @@ impl WorkspaceSpec {
 pub struct FileWatchSpec {
     pub path: PathBuf,
     pub marker: String,
+    /// Optional JSON field name to match `marker` against (when `None`, checks raw UTF-8 substring).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_field: Option<String>,
 }
 
 /// Generic host → sandbox control requests routed through the collector to `__workspace`.
@@ -141,7 +200,7 @@ pub enum WorkspaceRequest {
         args: Vec<String>,
         #[serde(default)]
         env: BTreeMap<String, String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_base64::opt")]
         stdin: Option<Vec<u8>>,
         #[serde(default)]
         capture_stdout: bool,
@@ -173,7 +232,7 @@ pub enum WorkspaceRequest {
         path: String,
         #[serde(default)]
         headers: Vec<(String, String)>,
-        #[serde(default)]
+        #[serde(default, with = "serde_base64")]
         body: Vec<u8>,
     },
     /// Abort an in-flight `LoopbackHttp` or `LoopbackWait` request.
@@ -190,6 +249,7 @@ pub enum WorkspaceRequest {
         request_id: u64,
         root: PathBuf,
         relative: String,
+        #[serde(with = "serde_base64")]
         contents: Vec<u8>,
     },
     /// Read a regular file under `/home` without following symlinks (`O_NOFOLLOW`), bounded by `max_bytes`.
@@ -237,10 +297,12 @@ pub enum WorkspaceEvent {
     },
     ProcessStdout {
         handle_id: u64,
+        #[serde(with = "serde_base64")]
         bytes: Vec<u8>,
     },
     ProcessStderr {
         handle_id: u64,
+        #[serde(with = "serde_base64")]
         bytes: Vec<u8>,
     },
     ProcessExited {
@@ -260,6 +322,7 @@ pub enum WorkspaceEvent {
     },
     LoopbackHttpChunk {
         request_id: u64,
+        #[serde(with = "serde_base64")]
         bytes: Vec<u8>,
     },
     LoopbackHttpEnd {
@@ -282,7 +345,7 @@ pub enum WorkspaceEvent {
         request_id: u64,
         #[serde(default)]
         found: bool,
-        #[serde(default)]
+        #[serde(default, with = "serde_base64")]
         bytes: Vec<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
@@ -399,5 +462,31 @@ mod tests {
         };
         let encoded = serde_json::to_vec(&request).unwrap();
         let _: WorkspaceRequest = serde_json::from_slice(&encoded).unwrap();
+
+        // 64 KiB binary chunk encodes compactly (~88 KiB via base64 vs >256 KiB as JSON int array).
+        let chunk = vec![0xABu8; 64 * 1024];
+        let event = WorkspaceEvent::ProcessStdout {
+            handle_id: 9,
+            bytes: chunk.clone(),
+        };
+        let encoded_evt = serde_json::to_vec(&event).unwrap();
+        assert!(
+            encoded_evt.len() < 100 * 1024,
+            "base64 IPC frame too large: {} bytes",
+            encoded_evt.len()
+        );
+        let decoded_evt: WorkspaceEvent = serde_json::from_slice(&encoded_evt).unwrap();
+        assert!(matches!(
+            decoded_evt,
+            WorkspaceEvent::ProcessStdout { handle_id: 9, bytes } if bytes == chunk
+        ));
+
+        // Legacy integer-array payloads remain accepted on deserialize.
+        let legacy = br#"{"event":"process_stdout","handle_id":3,"bytes":[104,105]}"#;
+        let legacy_evt: WorkspaceEvent = serde_json::from_slice(legacy).unwrap();
+        assert!(matches!(
+            legacy_evt,
+            WorkspaceEvent::ProcessStdout { handle_id: 3, bytes } if bytes == b"hi"
+        ));
     }
 }

@@ -101,10 +101,7 @@ pub(super) async fn http_request(
     } = req;
     let method = Method::from_bytes(method.as_bytes()).map_err(io::Error::other)?;
     for (name, _) in headers {
-        if matches!(
-            name.trim().to_ascii_lowercase().as_str(),
-            "host" | "connection" | "content-length" | "transfer-encoding"
-        ) {
+        if agenttomo_core::limits::is_forbidden_framing_header(name) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "loopback request cannot override transport headers",

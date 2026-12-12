@@ -41,6 +41,7 @@ struct State {
     active: HashMap<String, (String, String)>,
     calls: HashMap<(String, String), (String, Scope)>,
     results: std::collections::HashSet<(String, String)>,
+    returned_ids: std::collections::HashSet<String>,
     live: HashMap<u64, OwnedFd>,
     cancelled: std::collections::HashSet<(String, String)>,
 }
@@ -300,6 +301,17 @@ impl Hub {
             data["agent"] = serde_json::to_value(binding).unwrap();
         }
     }
+    pub fn begin_call(&self, scope: &Scope, external: &str) {
+        let mut state = self.state.lock().unwrap();
+        let key = (scope.session_id.clone(), external.to_owned());
+        if let Some((existing_id, existing_scope)) = state.calls.get(&key)
+            && existing_scope.task_id != scope.task_id
+            && state.returned_ids.contains(existing_id)
+        {
+            state.calls.remove(&key);
+            state.results.remove(&key);
+        }
+    }
     pub fn call(&self, scope: &Scope, external: &str, activate: bool) -> (String, Scope) {
         let mut state = self.state.lock().unwrap();
         let result = state
@@ -329,6 +341,7 @@ impl Hub {
     }
     pub fn returned(&self, scope: &Scope, tool: &str) {
         let mut state = self.state.lock().unwrap();
+        state.returned_ids.insert(tool.to_owned());
         if state
             .active
             .get(&scope.session_id)
@@ -342,6 +355,10 @@ impl Hub {
 impl agenttomo_core::observer::ToolTracker for Hub {
     fn first_result(&self, scope: &Scope, external_call_id: &str) -> bool {
         Hub::first_result(self, scope, external_call_id)
+    }
+
+    fn begin_call(&self, scope: &Scope, external_call_id: &str) {
+        Hub::begin_call(self, scope, external_call_id);
     }
 
     fn call(&self, scope: &Scope, external_call_id: &str, local_tool: bool) -> (String, Scope) {

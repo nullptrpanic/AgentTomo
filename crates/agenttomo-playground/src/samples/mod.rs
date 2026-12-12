@@ -6,11 +6,12 @@
 
 use std::{
     collections::BTreeMap,
+    future::Future,
     io,
     path::{Component, Path, PathBuf},
+    sync::OnceLock,
 };
 
-use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -18,12 +19,14 @@ use crate::sandbox::SandboxClient;
 
 pub const CATALOG: &str = include_str!("catalog.json");
 
+static PARSED_CATALOG: OnceLock<Catalog> = OnceLock::new();
+
 #[derive(Deserialize)]
 struct Catalog {
     samples: Vec<Sample>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Sample {
     id: String,
     title: String,
@@ -40,52 +43,67 @@ struct Sample {
 
 /// Abstract symlink-safe filesystem used by sample preparation and verification.
 pub trait SandboxFs: Sync {
-    fn create_dir<'a>(&'a self, path: PathBuf, subdirs: Vec<String>) -> BoxFuture<'a, io::Result<bool>>;
-    fn write_file<'a>(
-        &'a self,
+    fn create_dir(
+        &self,
+        path: PathBuf,
+        subdirs: Vec<String>,
+    ) -> impl Future<Output = io::Result<bool>> + Send;
+    fn write_file(
+        &self,
         root: PathBuf,
         relative: String,
         contents: Vec<u8>,
-    ) -> BoxFuture<'a, io::Result<()>>;
-    fn read_file<'a>(
-        &'a self,
+    ) -> impl Future<Output = io::Result<()>> + Send;
+    fn read_file(
+        &self,
         path: PathBuf,
         max_bytes: usize,
-    ) -> BoxFuture<'a, io::Result<Option<Vec<u8>>>>;
+    ) -> impl Future<Output = io::Result<Option<Vec<u8>>>> + Send;
 }
 
 impl SandboxFs for SandboxClient {
-    fn create_dir<'a>(&'a self, path: PathBuf, subdirs: Vec<String>) -> BoxFuture<'a, io::Result<bool>> {
-        Box::pin(async move { self.create_dir(path, subdirs).await })
+    fn create_dir(
+        &self,
+        path: PathBuf,
+        subdirs: Vec<String>,
+    ) -> impl Future<Output = io::Result<bool>> + Send {
+        SandboxClient::create_dir(self, path, subdirs)
     }
 
-    fn write_file<'a>(
-        &'a self,
+    fn write_file(
+        &self,
         root: PathBuf,
         relative: String,
         contents: Vec<u8>,
-    ) -> BoxFuture<'a, io::Result<()>> {
-        Box::pin(async move { self.write_file(root, relative, contents).await })
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        SandboxClient::write_file(self, root, relative, contents)
     }
 
-    fn read_file<'a>(
-        &'a self,
+    fn read_file(
+        &self,
         path: PathBuf,
         max_bytes: usize,
-    ) -> BoxFuture<'a, io::Result<Option<Vec<u8>>>> {
-        Box::pin(async move { self.read_file(path, max_bytes).await })
+    ) -> impl Future<Output = io::Result<Option<Vec<u8>>>> + Send {
+        SandboxClient::read_file(self, path, max_bytes)
     }
+}
+
+fn catalog() -> &'static Catalog {
+    PARSED_CATALOG.get_or_init(|| {
+        serde_json::from_str::<Catalog>(CATALOG).expect("embedded sample catalog must be valid JSON")
+    })
 }
 
 pub fn contains(id: &str) -> bool {
-    sample(id).is_ok()
+    catalog().samples.iter().any(|s| s.id == id)
 }
 
 fn sample(id: &str) -> io::Result<Sample> {
-    serde_json::from_str::<Catalog>(CATALOG)?
+    catalog()
         .samples
-        .into_iter()
+        .iter()
         .find(|s| s.id == id)
+        .cloned()
         .ok_or_else(|| io::Error::other("unknown security sample"))
 }
 

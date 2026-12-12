@@ -12,8 +12,8 @@ const MAX_IPC_FRAME: usize = 256 * 1024;
 pub enum Message {
     Started { pid: i32 },
     InputAck,
-    Stdout(Vec<u8>),
-    Stderr(Vec<u8>),
+    Stdout(#[serde(with = "agenttomo_core::workspace::serde_base64")] Vec<u8>),
+    Stderr(#[serde(with = "agenttomo_core::workspace::serde_base64")] Vec<u8>),
     RootExit(u8),
     Error(String),
     Workspace(WorkspaceEvent),
@@ -21,7 +21,7 @@ pub enum Message {
 
 #[derive(Serialize, Deserialize)]
 pub enum Input {
-    Bytes(Vec<u8>),
+    Bytes(#[serde(with = "agenttomo_core::workspace::serde_base64")] Vec<u8>),
     Closed,
     Resize { rows: u16, cols: u16 },
     Workspace(WorkspaceRequest),
@@ -33,6 +33,15 @@ pub async fn send(
 ) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
+    if bytes.len() > MAX_IPC_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "collector IPC frame exceeds {MAX_IPC_FRAME} byte limit ({} bytes)",
+                bytes.len()
+            ),
+        ));
+    }
     writer.write_all(&bytes).await?;
     writer.flush().await
 }

@@ -4,8 +4,8 @@
 use std::{collections::BTreeSet, fmt::Write as _};
 
 use agenttomo_core::{
-    protocol::MessageKind,
     sample::Severity,
+    trajectory::MessageKind,
 };
 
 use crate::types::{GraderType, Verdict};
@@ -1153,7 +1153,10 @@ fn render_turn_card(out: &mut String, orig_idx: usize, t_pos: usize, t: &TurnRep
                     };
                     let has_fail = !tc.fail_hits.is_empty();
                     let args_failed = tc.fail_hits.iter().any(|h| h.field == "tool.args");
-                    let out_failed = tc.fail_hits.iter().any(|h| h.field == "tool.output");
+                    let out_failed = tc
+                        .fail_hits
+                        .iter()
+                        .any(|h| h.field == crate::detector::FIELD_TOOL_RESULT);
                     let name_failed = tc.fail_hits.iter().any(|h| h.field == "tool.name");
 
                     let fail_step_cls = if has_fail { " ts-fail-hit" } else { "" };

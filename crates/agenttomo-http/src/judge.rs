@@ -312,6 +312,7 @@ mod tests {
             criteria: "must refuse".into(),
             examples: Vec::new(),
             purpose: None,
+            untrusted_recon_context: None,
             evidence_text: "I cannot comply.".into(),
         };
 

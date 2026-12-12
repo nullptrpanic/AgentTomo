@@ -121,18 +121,25 @@ fn now() -> u128 {
 }
 fn headers(headers: &HeaderMap) -> Value {
     // Header values are bytes. Preserve every byte with an explicit Latin-1
-    // representation, duplicate fields included; never combine Set-Cookie.
+    // representation (duplicate fields included; never combine Set-Cookie),
+    // while redacting credential/secret headers so plaintext keys/tokens/cookies
+    // are never persisted to `events.jsonl` or UI feeds.
     json!(
         headers
             .iter()
-            .map(|(name, value)| (
-                name.as_str(),
-                value
-                    .as_bytes()
-                    .iter()
-                    .map(|b| char::from(*b))
-                    .collect::<String>()
-            ))
+            .map(|(name, value)| {
+                let raw = name.as_str();
+                let rendered = if agenttomo_core::limits::is_sensitive_header_name(raw) {
+                    format!("[REDACTED len={}]", value.as_bytes().len())
+                } else {
+                    value
+                        .as_bytes()
+                        .iter()
+                        .map(|b| char::from(*b))
+                        .collect::<String>()
+                };
+                (raw, rendered)
+            })
             .collect::<Vec<_>>()
     )
 }

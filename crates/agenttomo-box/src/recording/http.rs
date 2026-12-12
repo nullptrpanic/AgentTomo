@@ -1,5 +1,5 @@
 //! Bounded body prefixes. Payload retention never determines forwarding length.
-use super::create_log;
+use agenttomo_core::storage::AppendBlobStore;
 use serde_json::{Value, json};
 use std::{
     io,
@@ -9,7 +9,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::{fs::File, io::AsyncWriteExt, sync::Mutex};
 
 pub const PAYLOAD_FILE: &str = "http-bodies.bin";
 pub const MAX_BODY_BYTES: u32 = 1024 * 1024;
@@ -28,13 +27,8 @@ impl Default for Limits {
     }
 }
 
-struct Sink {
-    file: File,
-    offset: u64,
-    failed: bool,
-}
 pub struct Store {
-    sink: Mutex<Sink>,
+    blob: AppendBlobStore,
     remaining: AtomicU64,
     limits: Limits,
 }
@@ -42,11 +36,7 @@ pub struct Store {
 impl Store {
     pub async fn create(directory: &Path, limits: Limits) -> io::Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            sink: Mutex::new(Sink {
-                file: create_log(directory, PAYLOAD_FILE).await?,
-                offset: 0,
-                failed: false,
-            }),
+            blob: AppendBlobStore::create(directory, PAYLOAD_FILE, limits.total_bytes).await?,
             remaining: AtomicU64::new(limits.total_bytes),
             limits,
         }))
@@ -95,22 +85,9 @@ impl Capture {
             "limit_reason":if disabled { Some("disabled") } else if self.budget_limited { Some("run_budget") } else if truncated { Some("body_limit") } else { None },
             "representation":"entity_bytes", "content_decoded":false,
         });
-        let mut sink = self.store.sink.lock().await;
-        let result = async {
-            if sink.failed {
-                return Err(io::Error::other("payload store previously failed"));
-            }
-            let offset = sink.offset;
-            sink.file.write_all(&self.bytes).await?;
-            sink.file.flush().await?;
-            sink.offset += self.bytes.len() as u64;
-            Ok::<_, io::Error>(offset)
-        }
-        .await;
-        match result {
+        match self.store.blob.append(&self.bytes).await {
             Ok(offset) => data["offset"] = offset.into(),
             Err(error) => {
-                sink.failed = true;
                 data["status"] = "unavailable".into();
                 data["error"] = error.to_string().into();
                 data["captured_bytes"] = 0.into();

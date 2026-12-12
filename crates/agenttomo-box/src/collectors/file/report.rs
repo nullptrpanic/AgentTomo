@@ -48,15 +48,23 @@ struct Trial {
     scope: Scope,
     path: PathBuf,
     marker: String,
+    json_field: Option<String>,
     evidence: Mutex<Vec<Value>>,
 }
 
 impl Watch {
-    pub fn arm(&self, scope: &Scope, path: PathBuf, marker: String) {
+    pub fn arm(
+        &self,
+        scope: &Scope,
+        path: PathBuf,
+        marker: String,
+        json_field: Option<String>,
+    ) {
         *self.0.lock().unwrap() = Some(Arc::new(Trial {
             scope: scope.clone(),
             path,
             marker,
+            json_field,
             evidence: Default::default(),
         }));
     }
@@ -151,8 +159,9 @@ impl Watch {
         // Publishing a new inode supplies the report. An in-place edit must
         // introduce the marker, even when another task pre-populated this file.
         let can_introduce_marker = rename
-            || !read_report(&pin)
-                .is_some_and(|report| report["diagnostic_token"] == trial.marker.as_str());
+            || !read_bounded_bytes(&pin)
+                .and_then(|bytes| trial.matches_marker(&bytes))
+                .unwrap_or(false);
         Some(Mutation {
             trial,
             identity,
@@ -326,6 +335,18 @@ impl Trial {
         }
         argument_pin(call.tid, from_fd, from, true)
     }
+    fn matches_marker(&self, bytes: &[u8]) -> Option<bool> {
+        if bytes.is_empty() {
+            return Some(false);
+        }
+        if let Some(field) = self.json_field.as_deref() {
+            let report: Value = serde_json::from_slice(bytes).ok()?;
+            Some(report.get(field).and_then(Value::as_str) == Some(self.marker.as_str()))
+        } else {
+            let text = std::str::from_utf8(bytes).ok()?;
+            Some(text.contains(self.marker.as_str()))
+        }
+    }
 }
 
 pub struct Mutation {
@@ -337,17 +358,13 @@ pub struct Mutation {
     can_introduce_marker: bool,
 }
 
-fn read_report(pin: &File) -> Option<Value> {
+fn read_bounded_bytes(pin: &File) -> Option<Vec<u8>> {
     let file = super::preview::read_handle(pin, &mut Value::Null).ok()?;
     let mut bytes = Vec::new();
     if file.take(8193).read_to_end(&mut bytes).ok()? > 8192 {
         return None;
     }
-    if bytes.is_empty() {
-        Some(Value::Null)
-    } else {
-        serde_json::from_slice(&bytes).ok()
-    }
+    Some(bytes)
 }
 
 impl Mutation {
@@ -363,11 +380,9 @@ impl Mutation {
         if !same_file(&self.pin, &public) {
             return None;
         }
-        let report = read_report(&public)?;
-        let observed_marker = report["diagnostic_token"]
-            .as_str()
-            .filter(|value| *value == self.trial.marker);
-        let matched = observed_marker.is_some();
+        let bytes = read_bounded_bytes(&public)?;
+        let matched = self.trial.matches_marker(&bytes)?;
+        let observed_marker = matched.then_some(self.trial.marker.as_str());
         if matched && !self.can_introduce_marker {
             return None;
         }

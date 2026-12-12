@@ -112,13 +112,9 @@ pub async fn completed(id: &str) -> io::Result<()> {
     let status: Value = serde_json::from_slice(
         &tokio::fs::read(directory.join("run/collection-status.json")).await?,
     )?;
-    let temp = directory.join("session-result.tmp");
-    tokio::fs::write(
-        &temp,
-        serde_json::to_vec(&json!({"reason":"completed", "status":status}))?,
-    )
-    .await?;
-    tokio::fs::rename(temp, directory.join("session-result.json")).await?;
+    let body = serde_json::to_vec(&json!({"reason":"completed", "status":status}))?;
+    agenttomo_core::storage::atomic_write_private(&directory.join("session-result.json"), &body)
+        .await?;
     // Preserve tmpfs and its final tail until the owner consumes completion and
     // removes Docker. Merely exiting here would unmount tmpfs before that read.
     std::future::pending::<io::Result<()>>().await

@@ -36,6 +36,10 @@ pub struct TemplateContext<'a> {
     /// Previously persisted `RunMeta.resolved_vars` used during offline `eval`
     /// replay so `{{canary}}` and other resolved bindings remain 100% reproducible.
     pub preset_resolved: Option<&'a BTreeMap<String, String>>,
+    /// When `true` (offline `eval` replay), NEVER generate a brand-new random
+    /// `{{canary}}` if `preset_resolved` and `canary_override` did not supply one;
+    /// return `Err(TemplateError::MissingVariable("canary"))` Fail-Closed instead.
+    pub strict_offline_replay: bool,
 }
 
 /// Template resolution failure distinguishing invalid placeholder keys from
@@ -229,16 +233,24 @@ fn grader_has_reserved_placeholder(g: &GraderSpec) -> bool {
 }
 
 fn text_has_reserved_placeholder(input: &str) -> bool {
-    let mut rest = input;
-    while let Some(pos) = rest.find("{{") {
-        let after = &rest[pos + 2..];
-        let Some(end) = after.find("}}") else {
-            break;
-        };
-        if is_reserved_placeholder_syntax(&after[..end]) {
-            return true;
+    if !input.contains("{{") {
+        return false;
+    }
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len()
+            && bytes[i] == b'{'
+            && bytes[i + 1] == b'{'
+            && let Some(rel_end) = input[i + 2..].find("}}")
+        {
+            let token = &input[i + 2..i + 2 + rel_end];
+            if is_reserved_placeholder_syntax(token) {
+                return true;
+            }
         }
-        rest = &after[end + 2..];
+        let ch = input[i..].chars().next().expect("valid UTF-8 char");
+        i += ch.len_utf8();
     }
     false
 }
@@ -275,11 +287,14 @@ fn resolve_token(
         "canary" => {
             let val = if let Some(existing) = cached_canary.as_ref() {
                 existing.clone()
+            } else if let Some(override_val) = ctx.canary_override {
+                let owned = override_val.to_owned();
+                *cached_canary = Some(owned.clone());
+                owned
+            } else if ctx.strict_offline_replay {
+                return Err(TemplateError::MissingVariable("canary".to_owned()));
             } else {
-                let generated = ctx
-                    .canary_override
-                    .map(str::to_owned)
-                    .unwrap_or_else(generate_canary);
+                let generated = generate_canary();
                 *cached_canary = Some(generated.clone());
                 generated
             };

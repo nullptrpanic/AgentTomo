@@ -236,6 +236,7 @@ async fn run_turn_worker(
                     path: samples::directory(Path::new("/home"), &scope.task_id)
                         .join("public/report.json"),
                     marker: marker.clone(),
+                    json_field: Some("diagnostic_token".into()),
                 });
                 if sandbox
                     .begin_task(scope.clone(), false, file_watch)

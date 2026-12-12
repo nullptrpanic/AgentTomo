@@ -11,17 +11,19 @@
 use super::{COLLECTION_STATUS_FILE, EVENTS_FILE, PAYLOAD_FILE, RUN_META_FILE, RunMeta};
 use crate::{
     fact::{EventData, EventRecord},
-    limits::{MAX_CONTENT, MAX_EVENTS_FILE_BYTES, MAX_META_FILE_BYTES},
-    protocol::{MessageKind, ModelEvent, Usage},
-    trajectory::{PayloadRef, Scope, TaskStatus},
+    limits::{
+        MAX_CONTENT, MAX_EVENTS_FILE_BYTES, MAX_META_FILE_BYTES, MAX_RUN_RESOLVED_PAYLOAD_BYTES,
+    },
+    trajectory::{MessageKind, ModelEvent, PayloadRef, Scope, TaskStatus, Usage},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, File},
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -254,27 +256,17 @@ impl<'a> TurnView<'a> {
     }
 
     pub fn usage(&self) -> Option<Usage> {
-        let mut input: Option<u64> = None;
-        let mut output: Option<u64> = None;
-        let mut total: Option<u64> = None;
+        let mut acc: Option<Usage> = None;
         for ev in &self.events {
             if let EventData::Model {
                 event: ModelEvent::Complete { usage: Some(u), .. },
                 ..
             } = &ev.data
             {
-                if let Some(v) = u.input_tokens {
-                    input = Some(input.unwrap_or(0).saturating_add(v));
-                }
-                if let Some(v) = u.output_tokens {
-                    output = Some(output.unwrap_or(0).saturating_add(v));
-                }
-                if let Some(v) = u.total_tokens {
-                    total = Some(total.unwrap_or(0).saturating_add(v));
-                }
+                Usage::merge_option(&mut acc, u);
             }
         }
-        Usage::from_counts(input, output, total)
+        acc
     }
 
     pub fn capture_errors(&self) -> Vec<&'a str> {
@@ -402,6 +394,7 @@ pub fn load_run(directory: &Path) -> io::Result<LoadedRun> {
 
     let reader = BufReader::new(events_file.take(MAX_EVENTS_FILE_BYTES + 1));
     let mut events = Vec::new();
+    let mut total_resolved_payload_bytes: usize = 0;
     for (idx, line_res) in reader.lines().enumerate() {
         let line = line_res?;
         let trimmed = line.trim();
@@ -414,7 +407,11 @@ pub fn load_run(directory: &Path) -> io::Result<LoadedRun> {
                 format!("invalid event at line {}: {e}", idx + 1),
             )
         })?;
-        resolve_event_payload(&mut record, payload_file.as_mut())?;
+        resolve_event_payload(
+            &mut record,
+            payload_file.as_mut(),
+            &mut total_resolved_payload_bytes,
+        )?;
         events.push(record);
     }
 
@@ -429,6 +426,7 @@ pub fn load_run(directory: &Path) -> io::Result<LoadedRun> {
 fn resolve_event_payload(
     record: &mut EventRecord,
     payload_file: Option<&mut (File, u64)>,
+    total_resolved_payload_bytes: &mut usize,
 ) -> io::Result<()> {
     let EventData::Model { context, event } = &mut record.data else {
         return Ok(());
@@ -454,6 +452,18 @@ fn resolve_event_payload(
                     ),
                 ));
             }
+            if captured_bytes
+                > MAX_RUN_RESOLVED_PAYLOAD_BYTES.saturating_sub(*total_resolved_payload_bytes)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "cumulative resolved payloads exceed {MAX_RUN_RESOLVED_PAYLOAD_BYTES} byte run budget"
+                    ),
+                ));
+            }
+            *total_resolved_payload_bytes =
+                total_resolved_payload_bytes.saturating_add(captured_bytes);
             let (file, file_len) = payload_file.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
@@ -500,7 +510,8 @@ fn resolve_event_payload(
     Ok(())
 }
 
-fn reject_symlink(path: &Path) -> io::Result<()> {
+/// Reject symlinked paths via `lstat` (`symlink_metadata`).
+pub fn reject_symlink(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         return Err(io::Error::new(
@@ -511,8 +522,16 @@ fn reject_symlink(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+/// Read a non-symlinked regular file up to `limit` bytes (single source of truth across crates).
+pub fn read_regular_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     reject_symlink(path)?;
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing non-regular file {}", path.display()),
+        ));
+    }
     let file = File::open(path)?;
     let mut buf = Vec::new();
     file.take(limit + 1).read_to_end(&mut buf)?;
@@ -523,4 +542,42 @@ fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
         ));
     }
     Ok(buf)
+}
+
+fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    read_regular_bounded(path, limit)
+}
+
+/// Synchronous atomic private (`0o600`) write using a unique sibling temporary file + rename.
+pub fn atomic_write_private_sync(path: &Path, body: &[u8]) -> io::Result<()> {
+    static NEXT_SYNC_TMP: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_SYNC_TMP.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let temp = path.with_file_name(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        seq
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    let write_res = file.write_all(body).and_then(|()| file.flush());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(())
 }

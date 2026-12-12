@@ -344,11 +344,5 @@ pub fn format_duration_short(dur: Duration) -> String {
 
 pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     let clean = text.replace(['\r', '\n'], " ");
-    let mut iter = clean.chars();
-    let head: String = iter.by_ref().take(max_chars).collect();
-    if iter.next().is_some() {
-        format!("{head}...")
-    } else {
-        head
-    }
+    agenttomo_eval::text::truncate_chars(&clean, max_chars)
 }

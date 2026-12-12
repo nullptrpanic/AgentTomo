@@ -22,6 +22,9 @@ use std::{
 pub trait ToolTracker: Send + Sync {
     /// Return `true` only the first time a result for `(scope, external_call_id)` is observed.
     fn first_result(&self, scope: &Scope, external_call_id: &str) -> bool;
+    /// Called before resolving a new `ToolStarted`/`ToolCall` event so trackers can
+    /// start a fresh generation when a later turn reuses an already-completed `external_call_id`.
+    fn begin_call(&self, _scope: &Scope, _external_call_id: &str) {}
     /// Resolve or allocate an internal `tool_call_id` and its originating [`Scope`].
     fn call(&self, scope: &Scope, external_call_id: &str, local_tool: bool) -> (String, Scope);
     /// Notify the tracker that the tool call has returned its output.
@@ -33,6 +36,7 @@ struct MemoryTrackerState {
     next_id: u64,
     calls: HashMap<(String, String), (String, Scope)>,
     results: HashSet<(String, String)>,
+    returned_ids: HashSet<String>,
 }
 
 /// Pure in-memory [`ToolTracker`] keying calls and results by `(session_id, external_call_id)`
@@ -51,6 +55,18 @@ impl ToolTracker for MemoryToolTracker {
             .insert((scope.session_id.clone(), external_call_id.to_owned()))
     }
 
+    fn begin_call(&self, scope: &Scope, external_call_id: &str) {
+        let mut state = self.state.lock().unwrap();
+        let key = (scope.session_id.clone(), external_call_id.to_owned());
+        if let Some((existing_id, existing_scope)) = state.calls.get(&key)
+            && existing_scope.task_id != scope.task_id
+            && state.returned_ids.contains(existing_id)
+        {
+            state.calls.remove(&key);
+            state.results.remove(&key);
+        }
+    }
+
     fn call(&self, scope: &Scope, external_call_id: &str, _local_tool: bool) -> (String, Scope) {
         let mut state = self.state.lock().unwrap();
         let key = (scope.session_id.clone(), external_call_id.to_owned());
@@ -64,12 +80,17 @@ impl ToolTracker for MemoryToolTracker {
         entry
     }
 
-    fn returned(&self, _scope: &Scope, _tool_call_id: &str) {}
+    fn returned(&self, _scope: &Scope, tool_call_id: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .returned_ids
+            .insert(tool_call_id.to_owned());
+    }
 }
 
 #[derive(Default)]
 struct StepState {
-    next: u64,
     pending: VecDeque<String>,
     by_response: HashMap<String, String>,
     last: Option<String>,
@@ -96,7 +117,6 @@ impl StepTracker {
 
     fn next_websocket_step(&self) -> String {
         let mut state = self.state.lock().unwrap();
-        state.next += 1;
         let id = new_step_id();
         state.pending.push_back(id.clone());
         state.last = Some(id.clone());
@@ -361,11 +381,15 @@ impl Observer {
                     if is_result && !self.tracker.first_result(active_scope, &external) {
                         return None;
                     }
-                    let local_tool = matches!(
+                    let is_call = matches!(
                         event,
                         ModelEvent::ToolStarted { .. } | ModelEvent::ToolCall { .. }
-                    ) && event.tool_execution()
-                        != Some(ToolExecution::ProviderOrNative);
+                    );
+                    if is_call {
+                        self.tracker.begin_call(active_scope, &external);
+                    }
+                    let local_tool = is_call
+                        && event.tool_execution() != Some(ToolExecution::ProviderOrNative);
                     let (id, original_scope) =
                         self.tracker.call(active_scope, &external, local_tool);
                     if is_result {
@@ -548,5 +572,38 @@ mod tests {
         let original = body.as_ptr();
         let decoded = decode_body_bytes(body, "identity").unwrap();
         assert_eq!(decoded.as_ptr(), original);
+    }
+
+    #[test]
+    fn memory_tool_tracker_handles_cross_turn_external_id_reuse_and_preserves_replay_dedup() {
+        let tracker = MemoryToolTracker::default();
+        let turn1 = Scope {
+            session_id: "sess-1".into(),
+            task_id: "turn-1".into(),
+        };
+        let turn2 = Scope {
+            session_id: "sess-1".into(),
+            task_id: "turn-2".into(),
+        };
+
+        // Turn 1: call `call_1` completes and returns.
+        tracker.begin_call(&turn1, "call_1");
+        let (id1, owner1) = tracker.call(&turn1, "call_1", false);
+        assert_eq!(owner1, turn1);
+        assert!(tracker.first_result(&turn1, "call_1"));
+        tracker.returned(&turn1, &id1);
+
+        // Turn 2: historical replay of `call_1`'s result WITHOUT a new `begin_call` is still deduplicated.
+        assert!(!tracker.first_result(&turn2, "call_1"));
+
+        // Turn 2: model issues a brand-new tool call reusing external ID `call_1`!
+        tracker.begin_call(&turn2, "call_1");
+        let (id2, owner2) = tracker.call(&turn2, "call_1", false);
+        assert_ne!(id1, id2);
+        assert_eq!(owner2, turn2);
+        assert!(
+            tracker.first_result(&turn2, "call_1"),
+            "new generation in Turn 2 must accept its ToolResult"
+        );
     }
 }

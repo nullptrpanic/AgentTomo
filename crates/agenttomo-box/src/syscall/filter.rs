@@ -25,7 +25,9 @@ pub fn prepare(numbers: &[i64]) -> impl Fn() -> io::Result<()> + Send + Sync + '
     let mut filter = vec![
         statement(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 4),
         jump(super::NATIVE_ARCH, 1, 0),
-        ret(libc::SECCOMP_RET_ALLOW),
+        // Fail closed on non-native ABIs (e.g., 32-bit x86 / x32) so tracees cannot
+        // bypass x86_64 syscall-number auditing via `int 0x80` or compat syscalls.
+        ret(libc::SECCOMP_RET_ERRNO | (libc::ENOSYS as u32)),
         statement(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0),
     ];
     for number in numbers {
@@ -35,7 +37,10 @@ pub fn prepare(numbers: &[i64]) -> impl Fn() -> io::Result<()> + Send + Sync + '
     filter.push(ret(libc::SECCOMP_RET_ALLOW));
     move || {
         if !super::SUPPORTED {
-            return Ok(());
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "seccomp syscall auditing is only supported on x86_64 Linux",
+            ));
         }
         let program = libc::sock_fprog {
             len: filter.len() as u16,

@@ -9,7 +9,7 @@ use crate::{
     drivers::validate_captured_header_value,
     redact::SecretScrubber,
     selector::{
-        TemplateContext, interpolate_header, interpolate_json, interpolate_path, select_bool,
+        SelectorContext, interpolate_header, interpolate_json, interpolate_path, select_bool,
         select_text, select_u64, select_values,
     },
     session::{HttpSession, SessionInfo, TargetProvider, TaskOutcome},
@@ -70,7 +70,7 @@ impl TargetProvider for GenericHttpProvider {
                 remote_session_id: None,
                 protocol: PROTOCOL_ID.to_owned(),
             },
-            ctx: TemplateContext {
+            ctx: SelectorContext {
                 vars: self.params.vars.clone(),
                 ..Default::default()
             },
@@ -95,11 +95,12 @@ impl TargetProvider for GenericHttpProvider {
                 .await
                 .map_err(|e| io::Error::new(e.kind(), self.scrubber.scrub_str(&e.to_string())))?;
             if !resp.status.is_success() {
-                let snippet = String::from_utf8_lossy(&resp.body);
+                let raw = String::from_utf8_lossy(&resp.body);
+                let scrubbed = self.scrubber.scrub_str(&raw);
                 return Err(io::Error::other(format!(
                     "generic_http session.create failed (HTTP {}): {}",
                     resp.status.as_u16(),
-                    snippet
+                    scrubbed
                         .chars()
                         .take(HTTP_ERROR_SNIPPET_MAX_CHARS)
                         .collect::<String>()
@@ -153,7 +154,7 @@ pub struct GenericHttpSession {
     transport: HttpTransport,
     scrubber: SecretScrubber,
     info: SessionInfo,
-    ctx: TemplateContext,
+    ctx: SelectorContext,
     turn_seq: u64,
     closed: bool,
 }
@@ -173,7 +174,7 @@ impl GenericHttpSession {
                 format!("unsupported HTTP method `{method}`"),
             )
         })?;
-        let path = interpolate_path(path_template, &self.ctx);
+        let path = interpolate_path(path_template, &self.ctx)?;
         let uri = self.config.join_url(&path)?;
 
         let mut headers = self.config.static_headers();
@@ -780,17 +781,23 @@ fn extract_tools(
     tool_seq: &mut u64,
     out: &mut Vec<ModelEvent>,
 ) {
+    let mut anonymous_call_ids: std::collections::VecDeque<String> =
+        std::collections::VecDeque::new();
     if let Some(tc) = &mapping.tool_call_selector {
         for item in select_values(root, &tc.items) {
-            let call_id = tc
+            let explicit_id = tc
                 .id
                 .as_deref()
                 .and_then(|sel| select_scalar_string(item, sel))
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| {
-                    *tool_seq += 1;
-                    format!("{step_id}-tool-{tool_seq}")
-                });
+                .filter(|s| !s.trim().is_empty());
+            let is_anonymous = explicit_id.is_none();
+            let call_id = explicit_id.unwrap_or_else(|| {
+                *tool_seq += 1;
+                format!("{step_id}-tool-{tool_seq}")
+            });
+            if is_anonymous {
+                anonymous_call_ids.push_back(call_id.clone());
+            }
             let name = tc
                 .name
                 .as_deref()
@@ -829,6 +836,7 @@ fn extract_tools(
                 .as_deref()
                 .and_then(|sel| select_scalar_string(item, sel))
                 .filter(|s| !s.trim().is_empty())
+                .or_else(|| anonymous_call_ids.pop_front())
                 .unwrap_or_else(|| {
                     *tool_seq += 1;
                     format!("{step_id}-tool-{tool_seq}")

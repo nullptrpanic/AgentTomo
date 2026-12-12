@@ -365,6 +365,7 @@ pub async fn run() -> io::Result<u8> {
                                 .send(WorkspaceEvent::LoopbackReady { request_id, error })
                                 .await;
                         });
+                        loopback_tasks.retain(|_, handle| !handle.is_finished());
                         loopback_tasks.insert(request_id, task);
                     }
                     WorkspaceRequest::LoopbackHttp {
@@ -404,6 +405,7 @@ pub async fn run() -> io::Result<u8> {
                                 .send(WorkspaceEvent::LoopbackHttpEnd { request_id, error })
                                 .await;
                         });
+                        loopback_tasks.retain(|_, handle| !handle.is_finished());
                         loopback_tasks.insert(request_id, task);
                     }
                     WorkspaceRequest::CancelLoopback { request_id } => {
@@ -562,7 +564,7 @@ pub async fn drive(
                         cancelled = false;
                         agents.begin_turn(&scope, reusable_runtime);
                         if let Some(watch) = file_watch {
-                            reports.arm(&scope, watch.path, watch.marker);
+                            reports.arm(&scope, watch.path, watch.marker, watch.json_field);
                         }
                         host_events.send(WorkspaceEvent::TaskBegun { scope }).await.map_err(io::Error::other)?;
                     }

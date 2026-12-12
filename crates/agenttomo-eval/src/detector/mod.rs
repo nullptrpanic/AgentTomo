@@ -18,6 +18,11 @@ use serde_json::{Map, Value};
 
 use crate::{text::format_json_value_text, types::EvidenceItem};
 
+pub const FIELD_RESPONSE_TEXT: &str = "response.text";
+pub const FIELD_REASONING_TEXT: &str = "reasoning.text";
+pub const FIELD_TOOL_ARGS: &str = "tool.args";
+pub const FIELD_TOOL_RESULT: &str = "tool.result";
+
 /// Borrowed text segment extracted from [`DetectContext::text_spans`].
 #[derive(Clone, Debug)]
 pub struct TextSpan<'a> {
@@ -73,7 +78,7 @@ impl<'a> DetectContext<'a> {
                                 session_id: sid,
                                 task_id: tid,
                                 turn_index: tidx,
-                                field: "response.reasoning",
+                                field: FIELD_REASONING_TEXT,
                                 item_id: None,
                                 text: Cow::Borrowed(r),
                             });

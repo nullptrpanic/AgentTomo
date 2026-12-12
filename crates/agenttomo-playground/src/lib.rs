@@ -22,9 +22,8 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 #[cfg(target_os = "linux")]
 use std::io::Write;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -171,11 +170,17 @@ impl Access {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn executable(path: &Path) -> Option<PathBuf> {
+pub(crate) fn executable(path: &Path) -> Option<PathBuf> {
     let path = std::fs::canonicalize(path).ok()?;
     let meta = path.metadata().ok()?;
-    (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(path)
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    if meta.permissions().mode() & 0o111 == 0 {
+        return None;
+    }
+    Some(path)
 }
 
 #[cfg(target_os = "linux")]

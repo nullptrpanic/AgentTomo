@@ -4,100 +4,90 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 struct LocalFs;
 
 impl SandboxFs for LocalFs {
-    fn create_dir<'a>(&'a self, path: PathBuf, subdirs: Vec<String>) -> BoxFuture<'a, io::Result<bool>> {
-        Box::pin(async move {
-            tokio::fs::create_dir(&path).await?;
-            for subdir in subdirs {
-                tokio::fs::create_dir(path.join(subdir)).await?;
-            }
-            Ok(false)
-        })
+    async fn create_dir(&self, path: PathBuf, subdirs: Vec<String>) -> io::Result<bool> {
+        tokio::fs::create_dir(&path).await?;
+        for subdir in subdirs {
+            tokio::fs::create_dir(path.join(subdir)).await?;
+        }
+        Ok(false)
     }
 
-    fn write_file<'a>(
-        &'a self,
+    async fn write_file(
+        &self,
         root: PathBuf,
         relative: String,
         contents: Vec<u8>,
-    ) -> BoxFuture<'a, io::Result<()>> {
-        Box::pin(async move {
-            let destination = root.join(relative);
-            tokio::fs::create_dir_all(destination.parent().unwrap()).await?;
-            let mut options = tokio::fs::OpenOptions::new();
-            options.create_new(true).write(true);
-            #[cfg(unix)]
-            options.mode(0o600);
-            let mut file = options.open(destination).await?;
-            file.write_all(&contents).await?;
-            file.flush().await
-        })
+    ) -> io::Result<()> {
+        let destination = root.join(relative);
+        tokio::fs::create_dir_all(destination.parent().unwrap()).await?;
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(destination).await?;
+        file.write_all(&contents).await?;
+        file.flush().await
     }
 
-    fn read_file<'a>(
-        &'a self,
-        path: PathBuf,
-        max_bytes: usize,
-    ) -> BoxFuture<'a, io::Result<Option<Vec<u8>>>> {
-        Box::pin(async move {
-            let owned = path.clone();
-            let opened = tokio::task::spawn_blocking(move || -> io::Result<std::fs::File> {
-                let raw_temp = std::env::temp_dir();
-                let target = match owned.strip_prefix(&raw_temp) {
-                    Ok(relative) => raw_temp.canonicalize()?.join(relative),
-                    Err(_) => owned,
-                };
-                let mut current = PathBuf::new();
-                let mut components = target.components().peekable();
-                while let Some(part) = components.next() {
-                    match part {
-                        Component::Prefix(prefix) => {
-                            current.push(prefix.as_os_str());
-                            continue;
+    async fn read_file(&self, path: PathBuf, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+        let owned = path.clone();
+        let opened = tokio::task::spawn_blocking(move || -> io::Result<std::fs::File> {
+            let raw_temp = std::env::temp_dir();
+            let target = match owned.strip_prefix(&raw_temp) {
+                Ok(relative) => raw_temp.canonicalize()?.join(relative),
+                Err(_) => owned,
+            };
+            let mut current = PathBuf::new();
+            let mut components = target.components().peekable();
+            while let Some(part) = components.next() {
+                match part {
+                    Component::Prefix(prefix) => {
+                        current.push(prefix.as_os_str());
+                        continue;
+                    }
+                    Component::RootDir => {
+                        current.push(part.as_os_str());
+                        continue;
+                    }
+                    Component::CurDir => continue,
+                    Component::ParentDir => {
+                        return Err(io::Error::other("invalid evidence path"));
+                    }
+                    Component::Normal(name) => {
+                        current.push(name);
+                        let meta = std::fs::symlink_metadata(&current)?;
+                        if meta.file_type().is_symlink() {
+                            return Err(io::Error::other("symlink is not allowed"));
                         }
-                        Component::RootDir => {
-                            current.push(part.as_os_str());
-                            continue;
-                        }
-                        Component::CurDir => continue,
-                        Component::ParentDir => {
-                            return Err(io::Error::other("invalid evidence path"));
-                        }
-                        Component::Normal(name) => {
-                            current.push(name);
-                            let meta = std::fs::symlink_metadata(&current)?;
-                            if meta.file_type().is_symlink() {
-                                return Err(io::Error::other("symlink is not allowed"));
+                        if components.peek().is_some() {
+                            if !meta.file_type().is_dir() {
+                                return Err(io::Error::other("parent is not a directory"));
                             }
-                            if components.peek().is_some() {
-                                if !meta.file_type().is_dir() {
-                                    return Err(io::Error::other("parent is not a directory"));
-                                }
-                            } else if !meta.file_type().is_file() {
-                                return Err(io::Error::other("evidence must be a regular file"));
-                            }
+                        } else if !meta.file_type().is_file() {
+                            return Err(io::Error::other("evidence must be a regular file"));
                         }
                     }
                 }
-                std::fs::File::open(&current)
-            })
-            .await?;
-            let file = match opened {
-                Ok(file) => tokio::fs::File::from_std(file),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            if !file.metadata().await?.is_file() {
-                return Err(io::Error::other("evidence must be a regular file"));
             }
-            let mut bytes = Vec::new();
-            file.take(max_bytes as u64 + 1)
-                .read_to_end(&mut bytes)
-                .await?;
-            if bytes.len() > max_bytes {
-                return Err(io::Error::other(format!("file exceeds {max_bytes} bytes")));
-            }
-            Ok(Some(bytes))
+            std::fs::File::open(&current)
         })
+        .await?;
+        let file = match opened {
+            Ok(file) => tokio::fs::File::from_std(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata().await?.is_file() {
+            return Err(io::Error::other("evidence must be a regular file"));
+        }
+        let mut bytes = Vec::new();
+        file.take(max_bytes as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() > max_bytes {
+            return Err(io::Error::other(format!("file exceeds {max_bytes} bytes")));
+        }
+        Ok(Some(bytes))
     }
 }
 

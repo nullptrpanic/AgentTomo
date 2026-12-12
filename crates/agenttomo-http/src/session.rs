@@ -264,7 +264,11 @@ impl TurnEvents {
     }
 
     pub fn add_tool_call(&mut self, name: impl Into<String>, arguments: Value) -> String {
-        let call_id = self.next_id("call");
+        let call_id = format!(
+            "call-{}-{}",
+            uuid::Uuid::new_v4().simple(),
+            self.next_id("n")
+        );
         self.events.push(ModelEvent::ToolCall {
             response_id: None,
             external_call_id: Some(call_id.clone()),
@@ -365,16 +369,16 @@ pub trait HttpSession: Send {
 
 #[derive(Default)]
 struct UsageAccumulator {
-    latest: Option<Usage>,
+    total: Option<Usage>,
 }
 
 impl UsageAccumulator {
     fn observe(&mut self, usage: &Usage) {
-        self.latest = Some(usage.clone());
+        Usage::merge_option(&mut self.total, usage);
     }
 
     fn into_usage(self) -> Option<Usage> {
-        self.latest
+        self.total
     }
 }
 

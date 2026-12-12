@@ -17,7 +17,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{Interest, unix::AsyncFd},
@@ -84,6 +84,36 @@ pub async fn run(
     Ok(())
 }
 
+#[derive(Default)]
+struct DropLimiter {
+    last_emit: Option<Instant>,
+    suppressed: u64,
+}
+
+impl DropLimiter {
+    async fn emit_if_ready(
+        &mut self,
+        events: &mpsc::Sender<Observation>,
+        key: Key,
+        id: u64,
+        stage: &'static str,
+        error: &'static str,
+    ) -> io::Result<()> {
+        let now = Instant::now();
+        if self.last_emit.is_some_and(|p| now.saturating_duration_since(p) < Duration::from_secs(1)) {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return Ok(());
+        }
+        self.last_emit = Some(now);
+        let suppressed = std::mem::take(&mut self.suppressed);
+        emit(
+            events,
+            event(key, id, None, "network.udp.error", json!({"stage": stage, "error": error, "suppressed_drops": suppressed})),
+        )
+        .await
+    }
+}
+
 async fn serve(
     socket: std::net::UdpSocket,
     reply: OwnedFd,
@@ -99,6 +129,8 @@ async fn serve(
     let mut routes: HashMap<Key, Route> = HashMap::new();
     let mut tasks = JoinSet::new();
     let mut stopping = false;
+    let mut capacity_drops = DropLimiter::default();
+    let mut queue_drops = DropLimiter::default();
     loop {
         let packet = if stopping {
             match socket::datagram(local.as_raw_fd(), &mut buffer) {
@@ -152,7 +184,9 @@ async fn serve(
         if !routes.contains_key(&key) {
             let id = ids.fetch_add(1, Ordering::Relaxed);
             if routes.len() >= 1024 {
-                emit(&events, event(key, id, None, "network.udp.error", json!({"stage":"capacity", "error":"UDP flow limit reached; datagram dropped"}))).await?;
+                capacity_drops
+                    .emit_if_ready(&events, key, id, "capacity", "UDP flow limit reached; datagram dropped")
+                    .await?;
                 continue;
             }
             let (sender, receiver) = mpsc::channel(64);
@@ -190,7 +224,15 @@ async fn serve(
             route.sender.try_send(datagram).is_err()
         };
         if failed {
-            emit(&events, event(key, route.flow_id.load(Ordering::Relaxed), None, "network.udp.error", json!({"stage":"queue", "error":"UDP flow queue unavailable; datagram dropped"}))).await?;
+            queue_drops
+                .emit_if_ready(
+                    &events,
+                    key,
+                    route.flow_id.load(Ordering::Relaxed),
+                    "queue",
+                    "UDP flow queue unavailable; datagram dropped",
+                )
+                .await?;
         }
         // Give flow workers a chance to drain their queues during ready bursts.
         tokio::task::consume_budget().await;

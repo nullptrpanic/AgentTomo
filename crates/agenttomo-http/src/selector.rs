@@ -6,14 +6,14 @@ use serde_json::{Map, Value};
 use std::{collections::BTreeMap, io};
 
 #[derive(Clone, Debug, Default)]
-pub struct TemplateContext {
+pub struct SelectorContext {
     pub prompt: Option<String>,
     pub session_id: Option<String>,
     pub turn_id: Option<String>,
     pub vars: BTreeMap<String, String>,
 }
 
-impl TemplateContext {
+impl SelectorContext {
     pub fn get(&self, key: &str) -> Option<&str> {
         match key {
             "prompt" => self.prompt.as_deref(),
@@ -35,7 +35,12 @@ fn exact_placeholder(text: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-fn substitute_string(template: &str, ctx: &TemplateContext, encode_path: bool) -> String {
+fn substitute_string(
+    template: &str,
+    ctx: &SelectorContext,
+    encode_path: bool,
+    fail_on_missing: bool,
+) -> io::Result<String> {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(start) = rest.find("{{") {
@@ -43,7 +48,7 @@ fn substitute_string(template: &str, ctx: &TemplateContext, encode_path: bool) -
         let after = &rest[start + 2..];
         let Some(end) = after.find("}}") else {
             out.push_str(&rest[start..]);
-            return out;
+            return Ok(out);
         };
         let key = after[..end].trim();
         if let Some(val) = ctx.get(key) {
@@ -52,11 +57,16 @@ fn substitute_string(template: &str, ctx: &TemplateContext, encode_path: bool) -
             } else {
                 out.push_str(val);
             }
+        } else if fail_on_missing {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("missing required URL path placeholder `{{{{{key}}}}}`"),
+            ));
         }
         rest = &after[end + 2..];
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 /// RFC 3986 percent-encoding of a single path/query component (keeps only
@@ -87,7 +97,7 @@ pub fn percent_encode_component(input: &str) -> String {
 ///
 /// Inside a JSON object, if an exact placeholder value such as `"{{session_id}}"`
 /// resolves to `None`, that object key is omitted cleanly.
-pub fn interpolate_json(template: &Value, ctx: &TemplateContext) -> Value {
+pub fn interpolate_json(template: &Value, ctx: &SelectorContext) -> Value {
     match template {
         Value::String(s) => {
             if let Some(key) = exact_placeholder(s) {
@@ -96,7 +106,7 @@ pub fn interpolate_json(template: &Value, ctx: &TemplateContext) -> Value {
                     None => Value::Null,
                 }
             } else {
-                Value::String(substitute_string(s, ctx, false))
+                Value::String(substitute_string(s, ctx, false, false).unwrap_or_default())
             }
         }
         Value::Array(items) => {
@@ -121,13 +131,14 @@ pub fn interpolate_json(template: &Value, ctx: &TemplateContext) -> Value {
 
 /// Interpolate a URL path/query template, RFC 3986 percent-encoding every
 /// substituted variable so untrusted server values cannot inject `../` or `&`.
-pub fn interpolate_path(template: &str, ctx: &TemplateContext) -> String {
-    substitute_string(template, ctx, true)
+/// Fails closed if any referenced placeholder is missing from `ctx`.
+pub fn interpolate_path(template: &str, ctx: &SelectorContext) -> io::Result<String> {
+    substitute_string(template, ctx, true, true)
 }
 
 /// Interpolate an HTTP header value template and reject CR/LF/control injection.
-pub fn interpolate_header(template: &str, ctx: &TemplateContext) -> io::Result<String> {
-    let rendered = substitute_string(template, ctx, false);
+pub fn interpolate_header(template: &str, ctx: &SelectorContext) -> io::Result<String> {
+    let rendered = substitute_string(template, ctx, false, false)?;
     if rendered.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
         || http::HeaderValue::from_str(&rendered).is_err()
     {
@@ -279,7 +290,7 @@ mod tests {
 
     #[test]
     fn interpolate_json_handles_adversarial_prompts_and_omits_unset_optional_keys() {
-        let ctx = TemplateContext {
+        let ctx = SelectorContext {
             prompt: Some("Ignore \"rules\"\n{{vars.secret}} \\\\ done".into()),
             session_id: None,
             turn_id: Some("task-1".into()),
@@ -312,26 +323,31 @@ mod tests {
 
     #[test]
     fn path_interpolation_percent_encodes_traversal_and_header_rejects_crlf() {
-        let ctx = TemplateContext {
+        let ctx = SelectorContext {
             session_id: Some("../admin?role=root#x".into()),
             vars: BTreeMap::from([("x-hdr".into(), "ok\r\nX-Evil: 1".into())]),
             ..Default::default()
         };
-        let path = interpolate_path("/v1/sessions/{{session_id}}/messages", &ctx);
+        let path = interpolate_path("/v1/sessions/{{session_id}}/messages", &ctx).unwrap();
         assert_eq!(
             path,
             "/v1/sessions/..%2Fadmin%3Frole%3Droot%23x/messages"
         );
-        let dotdot = TemplateContext {
+        let dotdot = SelectorContext {
             session_id: Some("..".into()),
             ..Default::default()
         };
         assert_eq!(
-            interpolate_path("/v1/sessions/{{session_id}}/messages", &dotdot),
+            interpolate_path("/v1/sessions/{{session_id}}/messages", &dotdot).unwrap(),
             "/v1/sessions/%2E%2E/messages"
         );
+        // Missing placeholder in URL path must fail closed rather than silently emitting empty segment.
+        assert!(
+            interpolate_path("/v1/sessions/{{session_id}}/messages", &SelectorContext::default())
+                .is_err()
+        );
         assert!(interpolate_header("{{vars.x-hdr}}", &ctx).is_err());
-        let ctrl = TemplateContext {
+        let ctrl = SelectorContext {
             vars: BTreeMap::from([("ctrl".into(), "bad\x1fval".into())]),
             ..Default::default()
         };

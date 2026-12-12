@@ -577,51 +577,18 @@ impl SampleRunner {
             }
         }
 
-        if let Some(mut session) = active_session.take() {
-            let close_res = tokio::select! {
-                res = session.close() => Some(res),
-                _ = cancel.cancelled() => None,
-            };
-            match close_res {
-                None => {
-                    sample_failed = true;
-                    sample_error
-                        .get_or_insert_with(|| "interrupted during session close".to_owned());
-                }
-                Some(Err(err)) => {
-                    sample_failed = true;
-                    sample_error.get_or_insert(self.scrubber.scrub_str(&err.to_string()));
-                }
-                Some(Ok(())) => {}
-            }
-        }
-
-        let finish_status = if sample_failed {
-            RunFinishStatus::Failed
-        } else {
-            RunFinishStatus::Complete
-        };
-        if let Err(err) = recorder
-            .finish(finish_status, now_unix_secs(), sample_error.as_deref())
-            .await
-        {
-            sample_failed = true;
-            sample_error.get_or_insert(self.scrubber.scrub_str(&err.to_string()));
-        }
-
-        let final_status = if sample_failed {
-            SampleRunStatus::Failed
-        } else {
-            SampleRunStatus::Completed
-        };
-        SampleRunOutcome {
+        self.close_and_seal_run(
+            active_session,
+            &mut recorder,
             sample_id,
-            status: final_status,
             location,
             sessions,
-            turns: turn_records,
-            error: sample_error,
-        }
+            turn_records,
+            false,
+            sample_failed,
+            sample_error,
+        )
+        .await
     }
 
     /// Execute an ad-hoc sequence of prompts against a target into `store`
@@ -947,24 +914,48 @@ impl SampleRunner {
             }
         }
 
-        // Always close the active session at most once before sealing the run.
+        self.close_and_seal_run(
+            active_session,
+            &mut recorder,
+            sample_id,
+            location,
+            sessions,
+            turn_records,
+            sample_skipped,
+            sample_failed,
+            sample_error,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn close_and_seal_run<S: HttpSession, R: RunRecorder>(
+        &self,
+        mut active_session: Option<S>,
+        recorder: &mut R,
+        sample_id: String,
+        location: Option<String>,
+        sessions: Vec<SessionInfo>,
+        turns: Vec<TurnRecord>,
+        sample_skipped: bool,
+        mut sample_failed: bool,
+        mut sample_error: Option<String>,
+    ) -> SampleRunOutcome {
+        // Always close the active session with a bounded independent timeout even when
+        // `cancel` has already fired so remote sessions (e.g. MA Infra) do not leak.
         if let Some(mut session) = active_session.take() {
-            let close_res = tokio::select! {
-                res = session.close() => Some(res),
-                _ = cancel.cancelled() => None,
-            };
-            match close_res {
-                None => {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), session.close()).await {
+                Err(_) => {
                     sample_failed = true;
                     sample_error
-                        .get_or_insert_with(|| "interrupted during session close".to_owned());
+                        .get_or_insert_with(|| "timed out during session close".to_owned());
                 }
-                Some(Err(err)) => {
+                Ok(Err(err)) => {
                     let msg = self.scrubber.scrub_str(&err.to_string());
                     sample_failed = true;
                     sample_error.get_or_insert(msg);
                 }
-                Some(Ok(())) => {}
+                Ok(Ok(())) => {}
             }
         }
 
@@ -995,7 +986,7 @@ impl SampleRunner {
             status,
             location,
             sessions,
-            turns: turn_records,
+            turns,
             error: sample_error,
         }
     }

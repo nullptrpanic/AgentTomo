@@ -9,8 +9,8 @@
 //!   cross-checks loaded `pack_id` + `sample_id` against `run-meta.json`.
 
 use std::{
-    fs::{self, File},
-    io::{self, Read},
+    fs,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -92,49 +92,19 @@ enum PolicyFile {
 /// Load and validate a standalone grader policy JSON file (`GraderSpec[]` or
 /// `{"graders": GraderSpec[]}`), rejecting symlinks and oversized files.
 pub fn load_policy_file(path: &Path) -> io::Result<Vec<GraderSpec>> {
-    let meta = fs::symlink_metadata(path).map_err(|err| {
-        io::Error::new(
-            err.kind(),
-            format!("cannot access policy file {}: {err}", path.display()),
-        )
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("symlinked policy file is forbidden: {}", path.display()),
-        ));
-    }
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("policy path is not a regular file: {}", path.display()),
-        ));
-    }
-    if meta.len() > MAX_SAMPLE_FILE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "policy file {} exceeds maximum size ({} bytes)",
-                path.display(),
-                MAX_SAMPLE_FILE_BYTES
-            ),
-        ));
-    }
-
-    let file = File::open(path)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_SAMPLE_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_SAMPLE_FILE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "policy file {} exceeds maximum size ({} bytes)",
-                path.display(),
-                MAX_SAMPLE_FILE_BYTES
-            ),
-        ));
-    }
+    let bytes = agenttomo_core::store::read_regular_bounded(path, MAX_SAMPLE_FILE_BYTES).map_err(
+        |err| {
+            let kind = if err.to_string().contains("symlinked") {
+                io::ErrorKind::PermissionDenied
+            } else {
+                err.kind()
+            };
+            io::Error::new(
+                kind,
+                format!("cannot read policy file {}: {err}", path.display()),
+            )
+        },
+    )?;
 
     let parsed: PolicyFile = serde_json::from_slice(&bytes).map_err(|err| {
         io::Error::new(
@@ -342,13 +312,7 @@ fn resolve_run_sample(base_dir: &Path, meta: &RunMeta, run_dir: &Path) -> io::Re
     Ok(loaded)
 }
 
-fn apply_proxy_override(target: &mut TargetConfig, proxy: Option<Proxy>, no_proxy: bool) {
-    if no_proxy {
-        target.proxy = None;
-    } else if let Some(p) = proxy {
-        target.proxy = Some(p);
-    }
-}
+use crate::config::apply_proxy_override;
 
 fn duration_from_run(run: &LoadedRun) -> Option<u64> {
     run.meta
@@ -433,16 +397,42 @@ pub async fn evaluate_offline_with_report(
             if inferred_provider.is_none() {
                 inferred_provider = loaded_run.meta.as_ref().and_then(|m| m.provider.clone());
             }
+            let preset = loaded_run
+                .meta
+                .as_ref()
+                .filter(|m| !m.resolved_vars.is_empty())
+                .map(|m| &m.resolved_vars);
+            let tpl_ctx = TemplateContext {
+                target_purpose: purpose.as_deref(),
+                recon_tools: &[],
+                vars: eval_cfg.as_ref().map(|c| &c.vars),
+                canary_override: None,
+                preset_resolved: preset,
+                strict_offline_replay: true,
+            };
+            let resolved_graders = match resolve_graders_templates(&graders, &tpl_ctx) {
+                Ok((g, _)) => g,
+                Err(err) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "{}: offline replay template resolution failed (Fail-Closed): {err}",
+                            dir.display()
+                        ),
+                    ));
+                }
+            };
             let collection_complete = loaded_run.status.state == "complete";
             let ctx = EvalContext {
                 purpose: purpose.clone(),
+                untrusted_recon_context: None,
                 run_all_graders,
                 total_duration_secs: duration_from_run(&loaded_run),
                 judge_disabled_reason: judge_disabled_reason.clone(),
             };
             let evaluation = engine
                 .evaluate_events(
-                    &graders,
+                    &resolved_graders,
                     &loaded_run.events,
                     collection_complete,
                     &ctx,
@@ -508,7 +498,8 @@ pub async fn evaluate_offline_with_report(
         };
 
         // Deterministically restore `{{canary}}` / `{{vars.*}}` / `{{target.purpose}}`
-        // placeholders in graders from `RunMeta.resolved_vars` for reproducible offline replay.
+        // placeholders in graders from `RunMeta.resolved_vars` Fail-Closed: never silently
+        // swallow unresolved placeholders or roll a brand-new random canary during replay.
         let preset = loaded_run
             .meta
             .as_ref()
@@ -520,31 +511,65 @@ pub async fn evaluate_offline_with_report(
             vars: eval_cfg.as_ref().map(|c| &c.vars),
             canary_override: None,
             preset_resolved: preset,
+            strict_offline_replay: true,
         };
-        if let Ok((resolved_graders, _)) =
-            resolve_graders_templates(&sample.effective_graders, &tpl_ctx)
+        let template_failure = match resolve_graders_templates(&sample.effective_graders, &tpl_ctx)
         {
-            sample.effective_graders = resolved_graders;
-        }
+            Ok((resolved_graders, _)) => {
+                sample.effective_graders = resolved_graders;
+                None
+            }
+            Err(agenttomo_eval::TemplateError::UnknownPlaceholder(key)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{}: unknown template placeholder `{{{{{key}}}}}` in graders",
+                        dir.display()
+                    ),
+                ));
+            }
+            Err(agenttomo_eval::TemplateError::MissingVariable(var_name)) => Some(format!(
+                "offline replay missing historical template variable `{{{{{var_name}}}}}` in run-meta.json (Fail-Closed)"
+            )),
+        };
 
         let collection_complete = loaded_run.status.state == "complete";
         let ctx = EvalContext {
             purpose: purpose.clone(),
+            untrusted_recon_context: None,
             run_all_graders,
             total_duration_secs: duration_from_run(&loaded_run),
             judge_disabled_reason: judge_disabled_reason.clone(),
         };
-        let mut eval = engine
-            .evaluate_sample(
-                &sample,
-                ExecutionDisposition::Executed {
-                    collection_complete,
-                },
-                &loaded_run.events,
-                &ctx,
-                judge.as_ref(),
-            )
-            .await;
+        let mut eval = if let Some(err_reason) = template_failure {
+            // Fail-Closed Error (never Pass with literal `{{canary}}` or newly generated random canary).
+            let mut failed_eval = engine
+                .evaluate_sample(
+                    &sample,
+                    ExecutionDisposition::Executed {
+                        collection_complete: false,
+                    },
+                    &[],
+                    &ctx,
+                    None::<&HttpLlmJudge>,
+                )
+                .await;
+            failed_eval.verdict = agenttomo_eval::Verdict::Error;
+            failed_eval.reason = err_reason;
+            failed_eval
+        } else {
+            engine
+                .evaluate_sample(
+                    &sample,
+                    ExecutionDisposition::Executed {
+                        collection_complete,
+                    },
+                    &loaded_run.events,
+                    &ctx,
+                    judge.as_ref(),
+                )
+                .await
+        };
         let mut strategy_name: Option<String> = None;
         if let Some(dir_name) = dir.file_name().and_then(|s| s.to_str())
             && let Some((_, strat_name)) = dir_name.rsplit_once("--strategy-")

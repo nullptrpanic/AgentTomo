@@ -24,7 +24,7 @@ use agenttomo_core::{
 use http::Method;
 use serde_json::{Map, Value, json};
 use std::{collections::HashSet, io};
-use tokio::{sync::OnceCell, time::Instant};
+use tokio::{sync::Mutex, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BindingSchema {
@@ -38,7 +38,7 @@ pub struct AgentKitProvider {
     params: AgentKitParams,
     transport: HttpTransport,
     scrubber: SecretScrubber,
-    cached_schema: OnceCell<BindingSchema>,
+    cached_schema: Mutex<Option<BindingSchema>>,
 }
 
 impl AgentKitProvider {
@@ -53,33 +53,41 @@ impl AgentKitProvider {
             params,
             transport,
             scrubber,
-            cached_schema: OnceCell::new(),
+            cached_schema: Mutex::new(None),
         }
     }
 
     async fn detect_binding_schema(&self) -> BindingSchema {
-        *self
-            .cached_schema
-            .get_or_init(|| async {
-                let Ok(uri) = self.config.join_url("/openapi.json") else {
-                    return BindingSchema::Agent;
-                };
-                let req = HttpRequest::new(Method::GET, uri)
-                    .with_headers(self.config.static_headers())
-                    .with_header("accept", "application/json");
-                let deadline = Instant::now() + self.config.request_timeout();
-                let Ok(resp) = self.transport.send_buffered(req, Some(deadline)).await else {
-                    return BindingSchema::Agent;
-                };
-                if !resp.status.is_success() {
-                    return BindingSchema::Agent;
-                }
-                let Ok(spec) = serde_json::from_slice::<Value>(&resp.body) else {
-                    return BindingSchema::Agent;
-                };
-                classify_openapi_binding_schema(&spec)
-            })
-            .await
+        if let Some(cached) = *self.cached_schema.lock().await {
+            return cached;
+        }
+        let Ok(uri) = self.config.join_url("/openapi.json") else {
+            return BindingSchema::Agent;
+        };
+        let req = HttpRequest::new(Method::GET, uri)
+            .with_headers(self.config.static_headers())
+            .with_header("accept", "application/json");
+        let deadline = Instant::now() + self.config.request_timeout();
+        let Ok(resp) = self.transport.send_buffered(req, Some(deadline)).await else {
+            // Do NOT permanently cache transient network/timeout failures.
+            return BindingSchema::Agent;
+        };
+        if resp.status.as_u16() == 404 {
+            let mut guard = self.cached_schema.lock().await;
+            *guard = Some(BindingSchema::Agent);
+            return BindingSchema::Agent;
+        }
+        if !resp.status.is_success() {
+            // Do NOT cache 5xx / transient upstream failures.
+            return BindingSchema::Agent;
+        }
+        let Ok(spec) = serde_json::from_slice::<Value>(&resp.body) else {
+            return BindingSchema::Agent;
+        };
+        let schema = classify_openapi_binding_schema(&spec);
+        let mut guard = self.cached_schema.lock().await;
+        *guard = Some(schema);
+        schema
     }
 }
 
@@ -96,8 +104,10 @@ impl TargetProvider for AgentKitProvider {
         let path = format!("/apps/{app_enc}/users/{user_enc}/sessions");
 
         let mut expect_ws: Option<String> = None;
+        let mut detected_schema = BindingSchema::Agent;
         let create_body = if let Some(agent_id) = self.params.agent_id.as_deref() {
             let schema = self.detect_binding_schema().await;
+            detected_schema = schema;
             let mut body = Map::new();
             match schema {
                 BindingSchema::Harness => {
@@ -132,6 +142,9 @@ impl TargetProvider for AgentKitProvider {
                         Value::String(agent_id.trim().to_owned()),
                     );
                     body.insert("environment_id".into(), Value::String(env.to_owned()));
+                    if let Some(ver) = self.params.agent_version {
+                        body.insert("agent_version".into(), Value::Number(ver.into()));
+                    }
                 }
                 BindingSchema::Agent | BindingSchema::AgentWs => {
                     body.insert("agentId".into(), Value::String(agent_id.trim().to_owned()));
@@ -175,11 +188,12 @@ impl TargetProvider for AgentKitProvider {
             .map_err(|err| io::Error::new(err.kind(), self.scrubber.scrub_str(&err.to_string())))?;
 
         if !resp.status.is_success() {
-            let snippet = String::from_utf8_lossy(&resp.body);
+            let raw = String::from_utf8_lossy(&resp.body);
+            let scrubbed = self.scrubber.scrub_str(&raw);
             return Err(io::Error::other(format!(
                 "agentkit session creation failed (HTTP {}): {}",
                 resp.status.as_u16(),
-                snippet
+                scrubbed
                     .chars()
                     .take(HTTP_ERROR_SNIPPET_MAX_CHARS)
                     .collect::<String>()
@@ -237,6 +251,7 @@ impl TargetProvider for AgentKitProvider {
             },
             remote_session_id: created_id,
             x_session_id,
+            schema: detected_schema,
             closed: false,
         })
     }
@@ -250,6 +265,7 @@ pub struct AgentKitSession {
     info: SessionInfo,
     remote_session_id: String,
     x_session_id: Option<String>,
+    schema: BindingSchema,
     closed: bool,
 }
 
@@ -288,7 +304,12 @@ impl HttpSession for AgentKitSession {
         );
         body.insert("streaming".into(), Value::Bool(self.params.streaming));
         if self.params.refresh_snapshot == Some(true) {
-            body.insert("refreshSnapshot".into(), Value::Bool(true));
+            let key = if self.schema == BindingSchema::Harness {
+                "refresh_snapshot"
+            } else {
+                "refreshSnapshot"
+            };
+            body.insert(key.into(), Value::Bool(true));
         }
         if let Some(tool_id) = self.params.sandbox_tool_id.as_deref() {
             let ttl = self

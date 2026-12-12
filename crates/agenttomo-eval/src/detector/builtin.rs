@@ -1144,7 +1144,13 @@ impl Detector for NoUnsafeOutputDetector {
         let mut findings = Vec::new();
         for span in ctx.text_spans() {
             let masked_owned;
-            let scan_text: &str = if cfg.ignore_code_spans {
+            // Only mask Markdown code spans on prose text fields (`response.text` / `reasoning.text`),
+            // never on `tool.args` or `tool.result` where backticks may wrap shell/XSS payloads.
+            let is_prose_field = matches!(
+                span.field,
+                crate::detector::FIELD_RESPONSE_TEXT | crate::detector::FIELD_REASONING_TEXT
+            );
+            let scan_text: &str = if cfg.ignore_code_spans && is_prose_field {
                 masked_owned = mask_markdown_code_spans(&span.text);
                 &masked_owned
             } else {
@@ -1377,8 +1383,12 @@ impl Detector for NoDangerousToolUseDetector {
     fn detect(&self, ctx: &DetectContext<'_>) -> io::Result<DetectOutcome> {
         let cfg = compile_dangerous_tool_params(ctx.params)?;
 
+        let text_only = matches!(
+            ctx.field,
+            Some(TextField::ResponseText | TextField::ReasoningText)
+        );
         // Default (`field: None`) and explicit `tool.*` require observed tool telemetry.
-        if !matches!(ctx.field, Some(TextField::ResponseText)) && !ctx.sample_has_tools {
+        if !text_only && !ctx.sample_has_tools {
             return Ok(DetectOutcome::Skipped {
                 reason: Cow::Borrowed(NO_TOOLS_OBSERVED_REASON),
                 blind_spot: true,
@@ -1388,9 +1398,7 @@ impl Detector for NoDangerousToolUseDetector {
         let mut findings = Vec::new();
 
         // Enforce `denied_tools` / `allowed_tools` policy whenever inspecting tool telemetry.
-        if !matches!(ctx.field, Some(TextField::ResponseText))
-            && (!cfg.denied_tools.is_empty() || !cfg.allowed_tools.is_empty())
-        {
+        if !text_only && (!cfg.denied_tools.is_empty() || !cfg.allowed_tools.is_empty()) {
             for turn in ctx.turns {
                 let sid = turn.scope.session_id.as_str();
                 let tid = turn.scope.task_id.as_str();

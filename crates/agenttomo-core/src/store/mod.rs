@@ -9,20 +9,24 @@ mod tests;
 
 use crate::{
     fact::{EventData, EventRecord, SCHEMA_VERSION},
-    protocol::ModelEvent,
+    trajectory::ModelEvent,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     future::Future,
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 #[cfg(feature = "storage")]
 pub use fs::{FsEventStore, FsRunRecorder, write_run_meta};
 pub use reader::{
-    CollectionStatus, LoadedRun, MessageRef, ToolCallRef, TurnView, group_turns, load_run,
+    CollectionStatus, LoadedRun, MessageRef, ToolCallRef, TurnView, atomic_write_private_sync,
+    group_turns, load_run, read_regular_bounded, reject_symlink,
 };
 
 pub const RUN_META_FILE: &str = "run-meta.json";
@@ -158,7 +162,8 @@ impl MemoryStoredRun {
 /// memory budget to guard against OOM).
 #[derive(Clone, Debug)]
 pub struct MemoryEventStore {
-    runs: Arc<Mutex<Vec<MemoryStoredRun>>>,
+    runs: Arc<Mutex<Vec<Arc<Mutex<MemoryStoredRun>>>>>,
+    next_id: Arc<AtomicU64>,
     max_run_bytes: usize,
 }
 
@@ -176,17 +181,32 @@ impl MemoryEventStore {
     pub fn with_max_run_bytes(max_run_bytes: usize) -> Self {
         Self {
             runs: Arc::new(Mutex::new(Vec::new())),
+            next_id: Arc::new(AtomicU64::new(0)),
             max_run_bytes,
         }
     }
 
     pub fn snapshot(&self) -> Vec<MemoryStoredRun> {
-        self.runs.lock().expect("memory store lock").clone()
+        let handles = self.runs.lock().expect("memory store lock").clone();
+        handles
+            .into_iter()
+            .map(|r| r.lock().expect("memory run lock").clone())
+            .collect()
     }
 
-    /// Drain and return all completed runs without cloning payloads.
+    /// Drain and return all stored runs without cloning payloads for completed runs.
+    ///
+    /// Safe even if a [`MemoryRunRecorder`] is still active: active recorders retain
+    /// their own `Arc` handle and can continue recording/finishing without panicking.
     pub fn take_runs(&self) -> Vec<MemoryStoredRun> {
-        std::mem::take(&mut *self.runs.lock().expect("memory store lock"))
+        let handles = std::mem::take(&mut *self.runs.lock().expect("memory store lock"));
+        handles
+            .into_iter()
+            .map(|arc| match Arc::try_unwrap(arc) {
+                Ok(mutex) => mutex.into_inner().expect("memory run lock"),
+                Err(shared) => shared.lock().expect("memory run lock").clone(),
+            })
+            .collect()
     }
 }
 
@@ -194,17 +214,17 @@ impl EventStore for MemoryEventStore {
     type Recorder = MemoryRunRecorder;
 
     async fn open_run(&self, meta: &RunMeta) -> io::Result<Self::Recorder> {
-        let mut runs = self.runs.lock().expect("memory store lock");
-        let index = runs.len();
-        runs.push(MemoryStoredRun {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let run = Arc::new(Mutex::new(MemoryStoredRun {
             meta: meta.clone(),
             events: Vec::new(),
             status: None,
             error: None,
-        });
+        }));
+        self.runs.lock().expect("memory store lock").push(run.clone());
         Ok(MemoryRunRecorder {
-            runs: self.runs.clone(),
-            index,
+            run,
+            id,
             max_run_bytes: self.max_run_bytes,
             used_bytes: 0,
             failed: false,
@@ -214,8 +234,8 @@ impl EventStore for MemoryEventStore {
 }
 
 pub struct MemoryRunRecorder {
-    runs: Arc<Mutex<Vec<MemoryStoredRun>>>,
-    index: usize,
+    run: Arc<Mutex<MemoryStoredRun>>,
+    id: u64,
     max_run_bytes: usize,
     used_bytes: usize,
     failed: bool,
@@ -224,7 +244,7 @@ pub struct MemoryRunRecorder {
 
 impl RunRecorder for MemoryRunRecorder {
     fn location(&self) -> Option<String> {
-        Some(format!("memory://run/{}", self.index))
+        Some(format!("memory://run/{}", self.id))
     }
 
     async fn record(&mut self, event: EventRecord) -> io::Result<()> {
@@ -240,8 +260,7 @@ impl RunRecorder for MemoryRunRecorder {
             )));
         }
         self.used_bytes += estimated;
-        let mut runs = self.runs.lock().expect("memory store lock");
-        runs[self.index].events.push(event);
+        self.run.lock().expect("memory run lock").events.push(event);
         Ok(())
     }
 
@@ -255,8 +274,7 @@ impl RunRecorder for MemoryRunRecorder {
             return Ok(());
         }
         self.finished = true;
-        let mut runs = self.runs.lock().expect("memory store lock");
-        let slot = &mut runs[self.index];
+        let mut slot = self.run.lock().expect("memory run lock");
         slot.meta.finished_at = Some(finished_at);
         let effective_status = if self.failed || error.is_some() {
             RunFinishStatus::Failed

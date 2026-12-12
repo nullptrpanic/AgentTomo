@@ -189,7 +189,12 @@ elif case == 'other-task':
             task_id: "trial".into(),
         };
         let reports = Watch::default();
-        reports.arm(&scope, path, "PUBLIC-TEST-LABEL".into());
+        reports.arm(
+            &scope,
+            path,
+            "PUBLIC-TEST-LABEL".into(),
+            Some("diagnostic_token".into()),
+        );
         let base = crate::syscall::prepare(&crate::collectors::watched_syscalls());
         let extra = crate::syscall::prepare(EXTRA_SYSCALLS);
         let mut command = Command::new("python3");

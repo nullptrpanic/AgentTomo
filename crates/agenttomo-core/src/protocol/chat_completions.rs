@@ -297,7 +297,13 @@ impl ModelDecoder for Stream {
 
     fn http_response(&mut self, status: StatusCode, bytes: &[u8]) -> io::Result<Vec<ModelEvent>> {
         if !status.is_success() {
-            return Ok(self.failure(format!("HTTP {status}"), Some(status)));
+            self.ended = true;
+            return Ok(super::http_error_events(
+                status,
+                bytes,
+                self.id.clone(),
+                None,
+            ));
         }
         let value: Value = match serde_json::from_slice(bytes) {
             Ok(value) => value,

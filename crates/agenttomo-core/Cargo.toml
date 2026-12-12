@@ -6,8 +6,10 @@ version.workspace = true
 [features]
 default = []
 storage = ["dep:tokio"]
+wire = ["dep:flate2", "dep:http", "dep:zstd"]
 proxy = [
     "dep:bytes",
+    "dep:http",
     "dep:http-body-util",
     "dep:hyper",
     "dep:hyper-util",
@@ -23,12 +25,13 @@ proxy = [
 ]
 
 [dependencies]
-flate2.workspace = true
-http.workspace = true
+base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-zstd.workspace = true
+uuid = { workspace = true }
 bytes = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
@@ -41,7 +44,7 @@ socket2 = { workspace = true, optional = true }
 time = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
-uuid = { workspace = true }
+zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
 sse-parse.workspace = true

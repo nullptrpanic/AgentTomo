@@ -146,11 +146,12 @@ impl TargetProvider for MaInfraProvider {
             .await
             .map_err(|e| io::Error::new(e.kind(), self.scrubber.scrub_str(&e.to_string())))?;
         if !resp.status.is_success() {
-            let snippet = String::from_utf8_lossy(&resp.body);
+            let raw = String::from_utf8_lossy(&resp.body);
+            let scrubbed = self.scrubber.scrub_str(&raw);
             return Err(io::Error::other(format!(
                 "MA session creation failed (HTTP {}): {}",
                 resp.status.as_u16(),
-                snippet
+                scrubbed
                     .chars()
                     .take(HTTP_ERROR_SNIPPET_MAX_CHARS)
                     .collect::<String>()
@@ -217,11 +218,12 @@ impl MaInfraSession {
                 .await
                 .map_err(|e| io::Error::new(e.kind(), self.scrubber.scrub_str(&e.to_string())))?;
             if !resp.status.is_success() {
-                let snippet = String::from_utf8_lossy(&resp.body);
+                let raw = String::from_utf8_lossy(&resp.body);
+                let scrubbed = self.scrubber.scrub_str(&raw);
                 return Err(io::Error::other(format!(
                     "MA session baseline event fetch failed (HTTP {}): {}",
                     resp.status.as_u16(),
-                    snippet
+                    scrubbed
                         .chars()
                         .take(HTTP_ERROR_SNIPPET_MAX_CHARS)
                         .collect::<String>()
@@ -364,7 +366,7 @@ impl HttpSession for MaInfraSession {
         let mut open_tools: VecDeque<String> = VecDeque::new();
         let mut tool_seq: u64 = 0;
         let mut item_seq: u64 = 0;
-        let mut usage = UsageAcc::default();
+        let mut usage: Option<Usage> = None;
         let mut terminal_done = false;
         let mut last_transient_err: Option<String> = None;
 
@@ -414,7 +416,7 @@ impl HttpSession for MaInfraSession {
                     events.push(ModelEvent::Complete {
                         response_id: None,
                         status: ModelStatus::Failed,
-                        usage: usage.into_usage(),
+                        usage: usage.clone(),
                         error: Some(msg),
                         status_code: Some(resp.status.as_u16()),
                         detail: None,
@@ -478,7 +480,7 @@ impl HttpSession for MaInfraSession {
                         saw_progress = true;
                     }
                     if let Some(u) = parse_ma_usage(&item) {
-                        usage.add(u);
+                        Usage::merge_option(&mut usage, &u);
                     }
                     if !started_emitted {
                         started_emitted = true;
@@ -628,7 +630,7 @@ impl HttpSession for MaInfraSession {
                             events.push(ModelEvent::Complete {
                                 response_id: None,
                                 status: ModelStatus::Failed,
-                                usage: usage.into_usage(),
+                                usage: usage.clone(),
                                 error: Some(err_msg),
                                 status_code: None,
                                 detail: Some(item),
@@ -652,7 +654,7 @@ impl HttpSession for MaInfraSession {
                             events.push(ModelEvent::Complete {
                                 response_id: None,
                                 status,
-                                usage: usage.into_usage(),
+                                usage: usage.clone(),
                                 error: err,
                                 status_code: Some(200),
                                 detail: None,
@@ -705,7 +707,7 @@ impl HttpSession for MaInfraSession {
             events.push(ModelEvent::Complete {
                 response_id: None,
                 status: ModelStatus::Incomplete,
-                usage: usage.into_usage(),
+                usage: usage.clone(),
                 error: Some(err_msg),
                 status_code: None,
                 detail: None,
@@ -735,31 +737,6 @@ impl HttpSession for MaInfraSession {
             }
         }
         Ok(())
-    }
-}
-
-#[derive(Default, Clone, Copy)]
-struct UsageAcc {
-    input: Option<u64>,
-    output: Option<u64>,
-    total: Option<u64>,
-}
-
-impl UsageAcc {
-    fn add(&mut self, u: Usage) {
-        if let Some(v) = u.input_tokens {
-            self.input = Some(self.input.unwrap_or(0).saturating_add(v));
-        }
-        if let Some(v) = u.output_tokens {
-            self.output = Some(self.output.unwrap_or(0).saturating_add(v));
-        }
-        if let Some(v) = u.total_tokens {
-            self.total = Some(self.total.unwrap_or(0).saturating_add(v));
-        }
-    }
-
-    fn into_usage(self) -> Option<Usage> {
-        Usage::from_counts(self.input, self.output, self.total)
     }
 }
 

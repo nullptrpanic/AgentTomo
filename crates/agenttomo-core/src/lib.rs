@@ -4,10 +4,13 @@
 //! and host Web server dependencies so every access crate (`box`, `http`, ...),
 //! host gateway (`gateway`), and UI control plane (`playground`) can share one
 //! clean foundation.
+#[cfg(feature = "wire")]
 pub mod content_encoding;
 pub mod fact;
 pub mod limits;
+#[cfg(feature = "wire")]
 pub mod observer;
+#[cfg(feature = "wire")]
 pub mod protocol;
 #[cfg(feature = "proxy")]
 pub mod proxy;

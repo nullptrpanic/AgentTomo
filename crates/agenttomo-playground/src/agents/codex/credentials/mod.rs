@@ -14,6 +14,8 @@ use std::{
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, SystemTime},
 };
 fn invalid(message: &str) -> io::Error {
     io::Error::other(message)
@@ -49,17 +51,32 @@ struct Login {
     path: PathBuf,
     account: Option<String>,
     chatgpt: bool,
+    cache: Mutex<Option<(u64, SystemTime, Value)>>,
 }
 impl Login {
-    fn header(&self) -> io::Result<HeaderValue> {
-        let Self {
-            path,
-            account,
-            chatgpt,
-        } = self;
+    fn new(path: PathBuf, account: Option<String>, chatgpt: bool) -> Self {
+        Self { path, account, chatgpt, cache: Mutex::new(None) }
+    }
+
+    fn load_auth(&self) -> io::Result<Value> {
+        let meta = std::fs::metadata(&self.path).map_err(|_| {
+            invalid("cannot read the host Codex login; sign in on the host and retry")
+        })?;
+        let steady = meta.modified().ok().filter(|mtime| {
+            SystemTime::now()
+                .duration_since(*mtime)
+                .is_ok_and(|age| age >= Duration::from_secs(1))
+        });
+        if let Some(mtime) = steady
+            && let Some((len, cached_mtime, auth)) = self.cache.lock().unwrap().as_ref()
+            && *len == meta.len()
+            && *cached_mtime == mtime
+        {
+            return Ok(auth.clone());
+        }
         use std::io::Read;
         let mut bytes = Vec::new();
-        std::fs::File::open(path)
+        std::fs::File::open(&self.path)
             .and_then(|file| file.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes))
             .map_err(|_| {
                 invalid("cannot read the host Codex login; sign in on the host and retry")
@@ -69,16 +86,24 @@ impl Login {
         }
         let auth: Value =
             serde_json::from_slice(&bytes).map_err(|_| invalid("invalid host Codex login"))?;
+        if let Some(mtime) = steady {
+            *self.cache.lock().unwrap() = Some((meta.len(), mtime, auth.clone()));
+        }
+        Ok(auth)
+    }
+
+    fn header(&self) -> io::Result<HeaderValue> {
+        let auth = self.load_auth()?;
         let mode = validate_auth_record(&auth)?;
         let current_chatgpt =
             mode == Some("chatgpt") || (mode.is_none() && auth["tokens"].is_object());
-        if current_chatgpt != *chatgpt {
+        if current_chatgpt != self.chatgpt {
             return Err(invalid(
                 "host Codex authentication mode changed; open a new Playground session",
             ));
         }
-        let value = if *chatgpt {
-            if auth["tokens"]["account_id"].as_str() != account.as_deref() {
+        let value = if self.chatgpt {
+            if auth["tokens"]["account_id"].as_str() != self.account.as_deref() {
                 return Err(invalid(
                     "host Codex account changed; open a new Playground session",
                 ));
@@ -300,11 +325,11 @@ pub fn prepare(
                 URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?),
                 marker()
             );
-            let source = Login {
-                path: home.join("auth.json"),
-                account: tokens["account_id"].as_str().map(str::to_owned),
-                chatgpt: true,
-            };
+            let source = Login::new(
+                home.join("auth.json"),
+                tokens["account_id"].as_str().map(str::to_owned),
+                true,
+            );
             let access = builder.bind(
                 &scopes.chatgpt,
                 "authorization",
@@ -325,11 +350,7 @@ pub fn prepare(
             .as_str()
             .filter(|key| !key.is_empty())
         {
-            let source = Login {
-                path: home.join("auth.json"),
-                account: None,
-                chatgpt: false,
-            };
+            let source = Login::new(home.join("auth.json"), None, false);
             sanitized["OPENAI_API_KEY"] = builder
                 .bind(
                     &scopes.keys,

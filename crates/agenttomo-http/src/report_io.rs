@@ -2,10 +2,9 @@
 //! target-profile loading, and atomic `0600` file persistence.
 
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Write},
+    fs,
+    io,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use agenttomo_eval::ReportProfile;
@@ -83,60 +82,18 @@ pub fn write_html_report_atomic(path: &Path, html: &str) -> io::Result<PathBuf> 
         .unwrap_or_else(|| Path::new("."));
 
     ensure_safe_report_dir(parent)?;
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid report filename: {}", path.display()),
-            )
-        })?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let tmp_path = parent.join(format!(
-        ".{file_name}.{}.{nanos}.tmp",
-        std::process::id()
-    ));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-
-    let write_res = (|| -> io::Result<()> {
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(html.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
+    agenttomo_core::store::atomic_write_private_sync(path, html.as_bytes())?;
     Ok(path.to_path_buf())
 }
 
 fn is_macos_system_tmp_symlink(path: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
-        if path == Path::new("/tmp")
-            && let Ok(target) = fs::read_link(path)
-        {
-            return target == Path::new("private/tmp") || target == Path::new("/private/tmp");
+        if matches!(
+            path.to_str(),
+            Some("/tmp") | Some("/var") | Some("/etc")
+        ) {
+            return true;
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -145,65 +102,35 @@ fn is_macos_system_tmp_symlink(path: &Path) -> bool {
 }
 
 fn ensure_safe_report_dir(dir: &Path) -> io::Result<()> {
-    if dir.is_relative() {
-        // Reject symlinks on any existing component along a relative output dir.
-        let mut cur = PathBuf::new();
-        for comp in dir.components() {
-            cur.push(comp);
-            if let Ok(meta) = fs::symlink_metadata(&cur) {
-                if meta.file_type().is_symlink() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "symlinked report output directory is forbidden: {}",
-                            cur.display()
-                        ),
-                    ));
-                }
-                if !meta.is_dir() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "report directory component is not a directory: {}",
-                            cur.display()
-                        ),
-                    ));
-                }
-            }
+    // Reject symlinks on EVERY existing component along both relative and absolute
+    // paths (exempting OS-level macOS `/tmp`/`/var`/`/etc` root symlinks).
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            std::path::Component::RootDir | std::path::Component::Prefix(_)
+        ) {
+            continue;
         }
-    } else {
-        // For absolute paths, inspect the target dir or its nearest existing ancestor
-        // (avoiding false rejections on OS-level parent symlinks such as macOS `/var`).
-        let mut cur = dir.to_path_buf();
-        loop {
-            match fs::symlink_metadata(&cur) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() && !is_macos_system_tmp_symlink(&cur) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!(
-                                "symlinked report output directory is forbidden: {}",
-                                cur.display()
-                            ),
-                        ));
-                    }
-                    if !meta.file_type().is_symlink() && !meta.is_dir() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "report directory component is not a directory: {}",
-                                cur.display()
-                            ),
-                        ));
-                    }
-                    break;
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    if !cur.pop() {
-                        break;
-                    }
-                }
-                Err(err) => return Err(err),
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() && !is_macos_system_tmp_symlink(&cur) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "symlinked report output directory is forbidden: {}",
+                        cur.display()
+                    ),
+                ));
+            }
+            if !meta.file_type().is_symlink() && !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "report directory component is not a directory: {}",
+                        cur.display()
+                    ),
+                ));
             }
         }
     }
@@ -301,12 +228,9 @@ pub fn sanitize_filename_slug(label: &str) -> String {
     }
 }
 
-/// Current Unix epoch seconds.
+/// Current Unix epoch seconds (delegated to `agenttomo-core`).
 pub fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    agenttomo_core::fact::now_unix_secs()
 }
 
 /// Format Unix epoch seconds as `YYYY-MM-DD HH:MM:SS UTC` (pure std).
@@ -345,6 +269,7 @@ fn unix_secs_to_utc_parts(unix_secs: u64) -> (i64, u32, u32, u32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use crate::config::EvalConfig;
     use serde_json::json;
 

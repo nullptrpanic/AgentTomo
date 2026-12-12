@@ -20,16 +20,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, fs, io, path::Path, time::Duration};
 
-pub(crate) const FORBIDDEN_FRAMING_HEADERS: &[&str] = &[
-    "host",
-    "content-length",
-    "transfer-encoding",
-    "connection",
-    "proxy-connection",
-    "te",
-    "upgrade",
-    "keep-alive",
-];
+pub use agenttomo_core::limits::{FORBIDDEN_FRAMING_HEADERS, is_sensitive_header_name};
+
+/// Apply CLI `--proxy` / `--no-proxy` overrides cleanly to any [`TargetConfig`].
+pub fn apply_proxy_override(target: &mut TargetConfig, proxy: Option<Proxy>, no_proxy: bool) {
+    if no_proxy {
+        target.proxy = None;
+    } else if let Some(p) = proxy {
+        target.proxy = Some(p);
+    }
+}
 
 pub const PROVIDER_CHAT_COMPLETIONS: &str = "chat_completions";
 pub const PROVIDER_RESPONSES: &str = "responses";
@@ -646,16 +646,6 @@ pub struct ParsedBaseUrl {
     pub port: u16,
     pub authority: Authority,
     pub base_path: String,
-}
-
-/// Returns `true` when an HTTP header name is treated as carrying sensitive credentials.
-pub fn is_sensitive_header_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "authorization" | "proxy-authorization" | "cookie"
-    ) || lower.ends_with("-key")
-        || lower.ends_with("-token")
 }
 
 impl TargetConfig {

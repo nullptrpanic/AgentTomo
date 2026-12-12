@@ -14,6 +14,32 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+const MAX_TOTAL_CONNECTIONS: usize = 256;
+const MAX_CONNECTIONS_PER_OWNER: usize = 64;
+
+struct OwnerSlot(Arc<Mutex<HashMap<String, usize>>>, String);
+impl OwnerSlot {
+    fn acquire(counts: &Arc<Mutex<HashMap<String, usize>>>, owner: String) -> Option<Self> {
+        let mut map = counts.lock().unwrap();
+        let n = map.entry(owner.clone()).or_insert(0);
+        (*n < MAX_CONNECTIONS_PER_OWNER).then(|| {
+            *n += 1;
+            Self(counts.clone(), owner)
+        })
+    }
+}
+impl Drop for OwnerSlot {
+    fn drop(&mut self) {
+        let mut map = self.0.lock().unwrap();
+        if let Some(n) = map.get_mut(&self.1) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.1);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Peers(Arc<Mutex<HashMap<String, HashSet<IpAddr>>>>);
 impl Peers {
@@ -51,13 +77,6 @@ impl Peers {
     }
     pub fn remove(&self, container: &str) {
         self.0.lock().unwrap().remove(container);
-    }
-    fn allows(&self, ip: IpAddr) -> bool {
-        self.0
-            .lock()
-            .unwrap()
-            .values()
-            .any(|peers| peers.contains(&ip))
     }
     fn owner(&self, ip: IpAddr) -> Option<String> {
         self.0
@@ -126,13 +145,21 @@ async fn credential_relay(
     shutdown: CancellationToken,
 ) {
     let mut connections = JoinSet::new();
+    let owner_counts: Arc<Mutex<HashMap<String, usize>>> = Default::default();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
-            accepted = agenttomo_box::network::socket::accept(&listener), if connections.len() < 256 => {
+            accepted = agenttomo_box::network::socket::accept(&listener), if connections.len() < MAX_TOTAL_CONNECTIONS => {
                 let Ok((client, source)) = accepted else { break };
                 let Some(owner) = peers.owner(source.ip()) else { continue };
-                connections.spawn(gateway.clone().serve(client, owner, proxy.clone(), shutdown.child_token()));
+                let Some(slot) = OwnerSlot::acquire(&owner_counts, owner.clone()) else { continue };
+                let gateway = gateway.clone();
+                let proxy = proxy.clone();
+                let token = shutdown.child_token();
+                connections.spawn(async move {
+                    let _slot = slot;
+                    gateway.serve(client, owner, proxy, token).await;
+                });
             },
             _ = connections.join_next(), if !connections.is_empty() => {},
         }
@@ -166,14 +193,17 @@ async fn relay(
     shutdown: CancellationToken,
 ) {
     let mut connections = JoinSet::new();
+    let owner_counts: Arc<Mutex<HashMap<String, usize>>> = Default::default();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
-            accepted = agenttomo_box::network::socket::accept(&listener), if connections.len() < 256 => {
+            accepted = agenttomo_box::network::socket::accept(&listener), if connections.len() < MAX_TOTAL_CONNECTIONS => {
                 let Ok((mut client, source)) = accepted else { break };
-                if !peers.allows(source.ip()) { continue }
+                let Some(owner) = peers.owner(source.ip()) else { continue };
+                let Some(slot) = OwnerSlot::acquire(&owner_counts, owner) else { continue };
                 let targets = targets.clone();
                 connections.spawn(async move {
+                    let _slot = slot;
                     if let Ok(Ok(mut upstream)) = tokio::time::timeout(std::time::Duration::from_secs(15), TcpStream::connect(&targets[..])).await {
                         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                     }

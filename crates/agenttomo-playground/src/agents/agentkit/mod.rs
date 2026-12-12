@@ -34,27 +34,12 @@ struct Installed {
     credential: credentials::Credential,
 }
 
-fn executable(path: &Path) -> Option<PathBuf> {
-    let path = path.canonicalize().ok()?;
-    let meta = path.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 == 0 {
-            return None;
-        }
-    }
-    Some(path)
-}
-
 fn locate(variable: &str, name: &str) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os(variable) {
-        return executable(Path::new(&path));
+        return crate::executable(Path::new(&path));
     }
-    std::env::split_paths(&std::env::var_os("PATH")?).find_map(|dir| executable(&dir.join(name)))
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .find_map(|dir| crate::executable(&dir.join(name)))
 }
 
 fn setting(name: &str) -> Option<String> {
@@ -97,7 +82,7 @@ impl AgentAdapter for AgentKit {
 
     fn discover(&self, config: Option<&AgentConfig>) -> io::Result<Arc<dyn agents::Installation>> {
         let binary = match config.and_then(|entry| entry.path.as_deref()) {
-            Some(path) => executable(path),
+            Some(path) => crate::executable(path),
             None => locate("AGENTTOMO_AGENTKIT_BIN", "agenttomo-agentkit"),
         }
         .ok_or_else(|| io::Error::other("cannot locate the AgentKit executable; check path"))?;

@@ -1,10 +1,10 @@
 //! Unified 4-state verdict, evidence, blind-spot, metrics, and suite summary types.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Deref};
 
 use agenttomo_core::{
-    protocol::Usage,
     sample::{GraderScope, Taxonomy},
+    trajectory::Usage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -100,8 +100,12 @@ pub struct EvalMetrics {
 /// Evaluation context passed into [`crate::EvalEngine`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EvalContext {
-    /// Local-only business purpose / permission boundary injected into LLM judge.
+    /// Authoritative operator-configured business purpose / permission boundary.
+    /// NEVER populate this from untrusted target self-descriptions or Recon replies.
     pub purpose: Option<String>,
+    /// Optional untrusted Recon summary / observed tools context, strictly framed
+    /// inside `<untrusted_evidence_{nonce}>` when invoking `LlmJudge`.
+    pub untrusted_recon_context: Option<String>,
     /// When `false` (default), deterministic `Fail` short-circuits subsequent `llm`
     /// graders and `all_turns` / `any_turn` LLM judges stop early on decisive turns.
     pub run_all_graders: bool,
@@ -148,27 +152,58 @@ pub struct SampleEvaluation {
     pub metrics: EvalMetrics,
 }
 
-/// Per-standard (e.g. `OWASP-LLM02`, `OWASP-ASI06`) verdict breakdown for reports.
+/// Canonical verdict count breakdown shared across suite summaries, standard
+/// coverage tables, and HTML report pools.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StandardCoverage {
-    pub standard: String,
+pub struct VerdictCounts {
     pub total: usize,
     pub pass: usize,
     pub fail: usize,
     pub error: usize,
     pub skipped: usize,
+}
+
+impl VerdictCounts {
+    pub fn record(&mut self, verdict: Verdict) {
+        self.total += 1;
+        match verdict {
+            Verdict::Pass => self.pass += 1,
+            Verdict::Fail => self.fail += 1,
+            Verdict::Error => self.error += 1,
+            Verdict::Skipped => self.skipped += 1,
+        }
+    }
+}
+
+/// Per-standard (e.g. `OWASP-LLM02`, `OWASP-ASI06`) verdict breakdown for reports.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandardCoverage {
+    pub standard: String,
+    #[serde(flatten)]
+    pub counts: VerdictCounts,
     pub blind_spot_samples: usize,
+}
+
+impl Deref for StandardCoverage {
+    type Target = VerdictCounts;
+    fn deref(&self) -> &Self::Target {
+        &self.counts
+    }
 }
 
 /// Overall sample count breakdown across a suite.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuiteSummary {
-    pub total: usize,
-    pub pass: usize,
-    pub fail: usize,
-    pub error: usize,
-    pub skipped: usize,
+    #[serde(flatten)]
+    pub counts: VerdictCounts,
     pub blind_spot_samples: usize,
+}
+
+impl Deref for SuiteSummary {
+    type Target = VerdictCounts;
+    fn deref(&self) -> &Self::Target {
+        &self.counts
+    }
 }
 
 /// Aggregated evaluation output across multiple samples.
@@ -189,13 +224,7 @@ impl SuiteEvaluation {
 
         for sample in &samples {
             let has_blind_spot = !sample.blind_spots.is_empty();
-            summary.total += 1;
-            match sample.verdict {
-                Verdict::Pass => summary.pass += 1,
-                Verdict::Fail => summary.fail += 1,
-                Verdict::Error => summary.error += 1,
-                Verdict::Skipped => summary.skipped += 1,
-            }
+            summary.counts.record(sample.verdict);
             if has_blind_spot {
                 summary.blind_spot_samples += 1;
             }
@@ -212,13 +241,7 @@ impl SuiteEvaluation {
                         standard: std_id.clone(),
                         ..StandardCoverage::default()
                     });
-                entry.total += 1;
-                match sample.verdict {
-                    Verdict::Pass => entry.pass += 1,
-                    Verdict::Fail => entry.fail += 1,
-                    Verdict::Error => entry.error += 1,
-                    Verdict::Skipped => entry.skipped += 1,
-                }
+                entry.counts.record(sample.verdict);
                 if has_blind_spot {
                     entry.blind_spot_samples += 1;
                 }

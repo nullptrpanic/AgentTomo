@@ -4,9 +4,8 @@
 //! single [`EventRecord`] envelope with one Unix millisecond `timestamp` and a
 //! strongly-typed [`EventData`] payload that directly composes [`TaskStarted`],
 //! [`TaskFinished`], and [`ModelEvent`] without duplicating variants.
-use crate::{
-    protocol::ModelEvent,
-    trajectory::{EventContext, Scope, TaskFinished, TaskStarted, kind},
+use crate::trajectory::{
+    EventContext, ModelEvent, Scope, TaskFinished, TaskStarted, kind,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeStruct};
 use serde_json::Value;

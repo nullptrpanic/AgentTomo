@@ -4,7 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-agenttomo-core = { workspace = true, features = ["proxy", "storage"] }
+agenttomo-core = { workspace = true, features = ["proxy", "storage", "wire"] }
 axum.workspace = true
 clap.workspace = true
 futures-util.workspace = true
@@ -25,9 +25,9 @@ serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true
-zstd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rcgen.workspace = true
 tokio-tungstenite.workspace = true
 tower.workspace = true
+zstd.workspace = true

@@ -4,7 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
-agenttomo-core = { workspace = true, features = ["proxy", "storage"] }
+agenttomo-core = { workspace = true, features = ["proxy", "storage", "wire"] }
 agenttomo-eval = { workspace = true }
 bytes.workspace = true
 clap.workspace = true
@@ -16,7 +16,7 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sse-parse.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-rustls.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true

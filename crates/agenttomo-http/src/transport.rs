@@ -506,16 +506,20 @@ impl HttpTransport {
                             response.status().as_u16()
                         )));
                     }
-                    if attempt < max_retries && self.is_retryable_status(response.status()) {
-                        let retry_after = parse_retry_after(response.headers());
-                        if let Some(wait) = self.compute_retry_delay(attempt, retry_after, deadline)
-                        {
-                            drop(response);
-                            drop(driver);
-                            sleep(wait).await;
-                            attempt += 1;
-                            continue;
-                        }
+                    let retry_after = parse_retry_after(response.headers());
+                    if attempt < max_retries
+                        && self.is_retryable_status(
+                            response.status(),
+                            post_send_retryable,
+                            retry_after.is_some(),
+                        )
+                        && let Some(wait) = self.compute_retry_delay(attempt, retry_after, deadline)
+                    {
+                        drop(response);
+                        drop(driver);
+                        sleep(wait).await;
+                        attempt += 1;
+                        continue;
                     }
                     return Ok((response, driver));
                 }
@@ -621,7 +625,24 @@ impl HttpTransport {
         Ok((response, driver))
     }
 
-    fn is_retryable_status(&self, status: StatusCode) -> bool {
+    fn is_retryable_status(
+        &self,
+        status: StatusCode,
+        post_send_retryable: bool,
+        has_retry_after: bool,
+    ) -> bool {
+        if !post_send_retryable {
+            // Non-idempotent POST to stateful targets must NEVER retry 408/502/504/524
+            // because the backend may have already executed side effects; only retry explicit
+            // pre-execution backpressure (`429` or `503` with `Retry-After`), or `500` when
+            // explicitly opted into stateless retries via `with_retry_on_500(true)`.
+            return match status.as_u16() {
+                429 => true,
+                503 => has_retry_after,
+                500 => self.retry_on_500,
+                _ => false,
+            };
+        }
         match status.as_u16() {
             408 | 429 | 502 | 503 | 504 | 524 => true,
             500 => self.retry_on_500,
@@ -1297,6 +1318,8 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok4",
                 // Call 5 (max_retries = 0 -> returns 429 verbatim in 1 hit)
                 "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4\r\n\r\nrate",
+                // Call 6 (stateful target POST 502 -> NOT retried, returned verbatim in 1 hit)
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 6\r\n\r\nbad-gw",
             ];
             for raw in responses {
                 let (mut sock, _) = listener.accept().await.unwrap();
@@ -1350,13 +1373,21 @@ mod tests {
 
         let no_retry_t = target_t.clone().with_retry_count(0);
         let r5 = no_retry_t
-            .send_buffered(HttpRequest::new(Method::POST, uri), None)
+            .send_buffered(HttpRequest::new(Method::POST, uri.clone()), None)
             .await
             .unwrap();
         assert_eq!(r5.status, StatusCode::TOO_MANY_REQUESTS);
 
+        // Stateful target POST MUST NOT retry HTTP 502 (backend may already have side effects).
+        let r6 = target_t
+            .send_buffered(HttpRequest::new(Method::POST, uri), None)
+            .await
+            .unwrap();
+        assert_eq!(r6.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(r6.body, b"bad-gw");
+
         server.await.unwrap();
-        assert_eq!(hits.load(Ordering::SeqCst), 8);
+        assert_eq!(hits.load(Ordering::SeqCst), 9);
 
         // 2. Mid-stream 2xx SSE disconnect MUST NEVER retry!
         let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

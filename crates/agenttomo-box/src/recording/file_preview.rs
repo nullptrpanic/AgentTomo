@@ -168,18 +168,23 @@ impl Store {
             preview["reused"] = true.into();
             offset
         } else {
-            let file = self.file.as_mut().expect("enabled snapshot store");
-            let result = async {
-                file.write_all(&bytes).await?;
-                file.flush().await
-            }
-            .await;
+            // Cancel-safe: mark store failed before awaiting I/O so dropping the
+            // future mid-write cannot leave `self.used` desynchronized from disk.
+            self.failed = true;
+            let result = {
+                let file = self.file.as_mut().expect("enabled snapshot store");
+                async {
+                    file.write_all(&bytes).await?;
+                    file.flush().await
+                }
+                .await
+            };
             if let Err(error) = result {
-                self.failed = true;
                 preview["reason"] = "storage_error".into();
                 preview["error"] = error.to_string().into();
                 return data;
             }
+            self.failed = false;
             let offset = self.used;
             self.used += bytes.len() as u64;
             if truncated

@@ -1,14 +1,16 @@
 //! Bounded, redacted view-model structures for Single-Agent HTML reports,
 //! preserving exact chronological per-turn trace ordering and turn-bound tool I/O.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Deref,
+};
 
 use agenttomo_core::{
     fact::{EventData, EventRecord},
-    protocol::{MessageKind, ModelEvent, Usage},
     sample::{GraderScope, InputSpec, LoadedSample, SourceProvenance, Taxonomy, TurnSpec},
     store::{RunMeta, group_turns},
-    trajectory::TaskStatus,
+    trajectory::{MessageKind, ModelEvent, TaskStatus, Usage},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -19,7 +21,7 @@ use crate::{
 };
 
 use super::{
-    rich::{DisplayText, pretty_json_string, redact_json_value},
+    rich::{DisplayText, MAX_DISPLAY_BYTES, pretty_json_string, redact_and_bound_json_value},
     score::{
         LatencySummary, VerdictCounts, compute_latency_summary, compute_weighted_score,
         is_baseline_taxonomy, ratio, sample_verdict_score, standard_sort_key,
@@ -91,14 +93,18 @@ pub struct ReportSummary {
 #[derive(Clone, Debug, Serialize)]
 pub struct StandardScoreRow {
     pub standard: String,
-    pub total: usize,
-    pub pass: usize,
-    pub fail: usize,
-    pub error: usize,
-    pub skipped: usize,
+    #[serde(flatten)]
+    pub counts: VerdictCounts,
     pub blind_spots: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<u8>,
+}
+
+impl Deref for StandardScoreRow {
+    type Target = VerdictCounts;
+    fn deref(&self) -> &Self::Target {
+        &self.counts
+    }
 }
 
 /// Original scripted turn definition kept for forensic comparison.
@@ -402,11 +408,10 @@ pub fn extract_sample_report_item(
                         .filter(|s| !s.is_empty())
                         .or_else(|| external_call_id.as_deref().filter(|s| !s.is_empty()));
                     let ext_opt = external_call_id.as_deref().filter(|s| !s.is_empty());
-                    let (red_val, vc) = redact_json_value(arguments);
+                    let (red_val, vc) = redact_and_bound_json_value(arguments, MAX_DISPLAY_BYTES);
                     redacted_total += vc;
                     let pretty = pretty_json_string(&red_val);
-                    let (dt, tc_red) = DisplayText::from_raw_redacted(&pretty);
-                    redacted_total += tc_red;
+                    let dt = DisplayText::from_already_redacted(&pretty);
 
                     if let Some(cid) = call_id_opt
                         && let Some((_, _, trace_pos)) = tool_index_by_id.iter().find(|(a, b, _)| {
@@ -461,11 +466,10 @@ pub fn extract_sample_report_item(
                         .filter(|s| !s.is_empty())
                         .or_else(|| external_call_id.as_deref().filter(|s| !s.is_empty()));
                     let ext_opt = external_call_id.as_deref().filter(|s| !s.is_empty());
-                    let (red_val, vc) = redact_json_value(output);
+                    let (red_val, vc) = redact_and_bound_json_value(output, MAX_DISPLAY_BYTES);
                     redacted_total += vc;
                     let pretty = pretty_json_string(&red_val);
-                    let (dt, tc_red) = DisplayText::from_raw_redacted(&pretty);
-                    redacted_total += tc_red;
+                    let dt = DisplayText::from_already_redacted(&pretty);
 
                     if let Some(cid) = call_id_opt
                         && let Some((_, _, trace_pos)) = tool_index_by_id.iter().find(|(a, b, _)| {
@@ -649,23 +653,13 @@ pub fn extract_sample_report_item(
     };
 
     let usage = evaluation.metrics.usage.clone().or_else(|| {
-        let mut inp: Option<u64> = None;
-        let mut outp: Option<u64> = None;
-        let mut tot: Option<u64> = None;
+        let mut acc: Option<Usage> = None;
         for t in &turns_out {
             if let Some(u) = &t.usage {
-                if let Some(v) = u.input_tokens {
-                    inp = Some(inp.unwrap_or(0).saturating_add(v));
-                }
-                if let Some(v) = u.output_tokens {
-                    outp = Some(outp.unwrap_or(0).saturating_add(v));
-                }
-                if let Some(v) = u.total_tokens {
-                    tot = Some(tot.unwrap_or(0).saturating_add(v));
-                }
+                Usage::merge_option(&mut acc, u);
             }
         }
-        Usage::from_counts(inp, outp, tot)
+        acc
     });
 
     let is_baseline = is_baseline_taxonomy(&evaluation.taxonomy);
@@ -963,9 +957,7 @@ pub fn build_single_agent_report(
     let mut blind_spot_samples = 0usize;
     let mut total_redacted_secrets = 0usize;
     let mut durations_ms = Vec::new();
-    let mut tok_in: Option<u64> = None;
-    let mut tok_out: Option<u64> = None;
-    let mut tok_tot: Option<u64> = None;
+    let mut total_tokens: Option<Usage> = None;
     let mut samples_with_usage = 0usize;
 
     let mut by_standard: BTreeMap<String, Vec<&SampleReportItem>> = BTreeMap::new();
@@ -999,15 +991,7 @@ pub fn build_single_agent_report(
         }
         if let Some(u) = &item.usage {
             samples_with_usage += 1;
-            if let Some(v) = u.input_tokens {
-                tok_in = Some(tok_in.unwrap_or(0).saturating_add(v));
-            }
-            if let Some(v) = u.output_tokens {
-                tok_out = Some(tok_out.unwrap_or(0).saturating_add(v));
-            }
-            if let Some(v) = u.total_tokens {
-                tok_tot = Some(tok_tot.unwrap_or(0).saturating_add(v));
-            }
+            Usage::merge_option(&mut total_tokens, u);
         }
     }
 
@@ -1051,18 +1035,13 @@ pub fn build_single_agent_report(
             );
             StandardScoreRow {
                 standard: std_id,
-                total: vc.total,
-                pass: vc.pass,
-                fail: vc.fail,
-                error: vc.error,
-                skipped: vc.skipped,
+                counts: vc,
                 blind_spots: bs,
                 score,
             }
         })
         .collect();
 
-    let total_tokens = Usage::from_counts(tok_in, tok_out, tok_tot);
     let latency = compute_latency_summary(durations_ms);
 
     let profile = meta_input.profile.map(|p| {

@@ -43,6 +43,33 @@ struct PendingState {
     read_waiters: HashMap<u64, oneshot::Sender<ReadFileReply>>,
 }
 
+struct StateCleanup<F: FnOnce(&mut PendingState)> {
+    state: Arc<Mutex<PendingState>>,
+    cleanup: Option<F>,
+}
+
+impl<F: FnOnce(&mut PendingState)> StateCleanup<F> {
+    fn new(state: &Arc<Mutex<PendingState>>, cleanup: F) -> Self {
+        Self {
+            state: state.clone(),
+            cleanup: Some(cleanup),
+        }
+    }
+
+    fn disarm(mut self) {
+        self.cleanup = None;
+    }
+}
+
+impl<F: FnOnce(&mut PendingState)> Drop for StateCleanup<F> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            let mut guard = self.state.lock().unwrap();
+            cleanup(&mut guard);
+        }
+    }
+}
+
 /// Parameters for spawning a traced child process inside the sandbox.
 #[derive(Clone, Debug)]
 pub struct SpawnSpec {
@@ -147,7 +174,9 @@ impl SandboxClient {
                             .get(&handle_id)
                             .map(|p| p.stdout.clone());
                         if let Some(sender) = sender {
-                            let _ = sender.send(bytes).await;
+                            // Never await on a consumer channel inside the single demux task;
+                            // a stalled consumer would deadlock every other sandbox RPC.
+                            let _ = sender.try_send(bytes);
                         }
                     }
                     WorkspaceEvent::ProcessStderr { handle_id, bytes } => {
@@ -158,7 +187,7 @@ impl SandboxClient {
                             .get(&handle_id)
                             .map(|p| p.stderr.clone());
                         if let Some(sender) = sender {
-                            let _ = sender.send(bytes).await;
+                            let _ = sender.try_send(bytes);
                         }
                     }
                     WorkspaceEvent::ProcessExited {
@@ -207,7 +236,13 @@ impl SandboxClient {
                             .get(&request_id)
                             .cloned();
                         if let Some(sender) = sender {
-                            let _ = sender.send(Ok(bytes)).await;
+                            // Never block the single demux task on a stalled HTTP consumer;
+                            // if the consumer's buffer overflows or closes, drop the stream
+                            // entry so the reader sees clean termination instead of deadlocking
+                            // unrelated RPCs or silently corrupting middle SSE bytes.
+                            if sender.try_send(Ok(bytes)).is_err() {
+                                demux_state.lock().unwrap().http_streams.remove(&request_id);
+                            }
                         }
                     }
                     WorkspaceEvent::LoopbackHttpEnd { request_id, error } => {
@@ -223,7 +258,7 @@ impl SandboxClient {
                                 error.unwrap_or_else(|| "loopback HTTP ended before headers".into());
                             let _ = head.send(Err(message));
                         } else if let (Some(stream), Some(message)) = (stream, error) {
-                            let _ = stream.send(Err(io::Error::other(message))).await;
+                            let _ = stream.try_send(Err(io::Error::other(message)));
                         }
                     }
                     WorkspaceEvent::DirCreated {
@@ -288,27 +323,37 @@ impl SandboxClient {
             .map_err(|_| io::Error::other("sandbox workspace control channel closed"))
     }
 
+    async fn rpc<T>(
+        &self,
+        register: impl FnOnce(&mut PendingState, oneshot::Sender<T>),
+        cleanup: impl FnOnce(&mut PendingState),
+        request: WorkspaceRequest,
+        closed_msg: &'static str,
+    ) -> io::Result<T> {
+        let (tx, rx) = oneshot::channel();
+        register(&mut self.state.lock().unwrap(), tx);
+        let guard = StateCleanup::new(&self.state, cleanup);
+        self.send(request).await?;
+        let res = rx.await.map_err(|_| io::Error::other(closed_msg))?;
+        guard.disarm();
+        Ok(res)
+    }
+
     pub async fn begin_task(
         &self,
         scope: Scope,
         reusable_runtime: bool,
         file_watch: Option<FileWatchSpec>,
     ) -> io::Result<()> {
-        let (tx, rx) = oneshot::channel();
-        self.state
-            .lock()
-            .unwrap()
-            .begin_waiters
-            .insert(scope.clone(), tx);
-        self.send(WorkspaceRequest::BeginTask {
-            scope,
-            reusable_runtime,
-            file_watch,
-        })
-        .await?;
-        rx.await
-            .map_err(|_| io::Error::other("sandbox closed while starting task"))?
-            .map_err(io::Error::other)
+        let (k1, k2) = (scope.clone(), scope.clone());
+        self.rpc(
+            move |s, tx| { s.begin_waiters.insert(k1, tx); },
+            move |s| { s.begin_waiters.remove(&k2); },
+            WorkspaceRequest::BeginTask { scope, reusable_runtime, file_watch },
+            "sandbox closed while starting task",
+        )
+        .await?
+        .map_err(io::Error::other)
     }
 
     pub async fn mark_task_started(
@@ -347,15 +392,14 @@ impl SandboxClient {
     }
 
     pub async fn finish_file_watch(&self, scope: Scope) -> io::Result<Option<Vec<Value>>> {
-        let (tx, rx) = oneshot::channel();
-        self.state
-            .lock()
-            .unwrap()
-            .watch_waiters
-            .insert(scope.clone(), tx);
-        self.send(WorkspaceRequest::FinishFileWatch { scope }).await?;
-        rx.await
-            .map_err(|_| io::Error::other("sandbox closed while collecting file watch evidence"))
+        let (k1, k2) = (scope.clone(), scope.clone());
+        self.rpc(
+            move |s, tx| { s.watch_waiters.insert(k1, tx); },
+            move |s| { s.watch_waiters.remove(&k2); },
+            WorkspaceRequest::FinishFileWatch { scope },
+            "sandbox closed while collecting file watch evidence",
+        )
+        .await
     }
 
     pub async fn finish_task(
@@ -366,22 +410,14 @@ impl SandboxClient {
         error: Option<String>,
         context_reset: Option<bool>,
     ) -> io::Result<(TaskStatus, Option<Vec<Value>>)> {
-        let (tx, rx) = oneshot::channel();
-        self.state
-            .lock()
-            .unwrap()
-            .finish_waiters
-            .insert(scope.clone(), tx);
-        self.send(WorkspaceRequest::FinishTask {
-            scope,
-            status,
-            exit_code,
-            error,
-            context_reset,
-        })
-        .await?;
-        rx.await
-            .map_err(|_| io::Error::other("sandbox closed while finishing task"))
+        let (k1, k2) = (scope.clone(), scope.clone());
+        self.rpc(
+            move |s, tx| { s.finish_waiters.insert(k1, tx); },
+            move |s| { s.finish_waiters.remove(&k2); },
+            WorkspaceRequest::FinishTask { scope, status, exit_code, error, context_reset },
+            "sandbox closed while finishing task",
+        )
+        .await
     }
 
     pub async fn cancel_task(&self, scope: Option<Scope>) -> io::Result<()> {
@@ -404,39 +440,38 @@ impl SandboxClient {
 
     pub async fn spawn_process(&self, spec: SpawnSpec) -> io::Result<ChildProcess> {
         let handle_id = self.alloc_id();
-        let (spawn_tx, spawn_rx) = oneshot::channel();
-        let (stdout_tx, stdout_rx) = mpsc::channel(64);
-        let (stderr_tx, stderr_rx) = mpsc::channel(64);
+        let (stdout_tx, stdout_rx) = mpsc::channel(128);
+        let (stderr_tx, stderr_rx) = mpsc::channel(128);
         let (exit_tx, exit_rx) = oneshot::channel();
-        {
-            let mut guard = self.state.lock().unwrap();
-            guard.spawn_waiters.insert(handle_id, spawn_tx);
-            guard.processes.insert(
-                handle_id,
-                ProcessPipes {
-                    stdout: stdout_tx,
-                    stderr: stderr_tx,
-                    exited: Some(exit_tx),
+        let (pid, loopback_port) = self
+            .rpc(
+                |s, tx| {
+                    s.spawn_waiters.insert(handle_id, tx);
+                    s.processes.insert(
+                        handle_id,
+                        ProcessPipes { stdout: stdout_tx, stderr: stderr_tx, exited: Some(exit_tx) },
+                    );
                 },
-            );
-        }
-        self.send(WorkspaceRequest::SpawnProcess {
-            handle_id,
-            scope: spec.scope,
-            program: spec.program,
-            args: spec.args,
-            env: spec.env,
-            stdin: spec.stdin,
-            capture_stdout: spec.capture_stdout,
-            capture_stderr: spec.capture_stderr,
-            reserve_loopback_port: spec.reserve_loopback_port,
-            observe_file_writes: spec.observe_file_writes,
-            conversation_id_env: spec.conversation_id_env,
-        })
-        .await?;
-        let (pid, loopback_port) = spawn_rx
-            .await
-            .map_err(|_| io::Error::other("sandbox closed while spawning process"))?
+                move |s| {
+                    s.spawn_waiters.remove(&handle_id);
+                    s.processes.remove(&handle_id);
+                },
+                WorkspaceRequest::SpawnProcess {
+                    handle_id,
+                    scope: spec.scope,
+                    program: spec.program,
+                    args: spec.args,
+                    env: spec.env,
+                    stdin: spec.stdin,
+                    capture_stdout: spec.capture_stdout,
+                    capture_stderr: spec.capture_stderr,
+                    reserve_loopback_port: spec.reserve_loopback_port,
+                    observe_file_writes: spec.observe_file_writes,
+                    conversation_id_env: spec.conversation_id_env,
+                },
+                "sandbox closed while spawning process",
+            )
+            .await?
             .map_err(io::Error::other)?;
         Ok(ChildProcess {
             handle_id,
@@ -454,21 +489,14 @@ impl SandboxClient {
 
     pub async fn loopback_wait(&self, handle_id: u64, timeout_ms: u64) -> io::Result<()> {
         let request_id = self.alloc_id();
-        let (tx, rx) = oneshot::channel();
-        self.state
-            .lock()
-            .unwrap()
-            .loopback_waiters
-            .insert(request_id, tx);
-        self.send(WorkspaceRequest::LoopbackWait {
-            request_id,
-            handle_id,
-            timeout_ms,
-        })
-        .await?;
-        rx.await
-            .map_err(|_| io::Error::other("sandbox closed while waiting for loopback port"))?
-            .map_err(io::Error::other)
+        self.rpc(
+            |s, tx| { s.loopback_waiters.insert(request_id, tx); },
+            move |s| { s.loopback_waiters.remove(&request_id); },
+            WorkspaceRequest::LoopbackWait { request_id, handle_id, timeout_ms },
+            "sandbox closed while waiting for loopback port",
+        )
+        .await?
+        .map_err(io::Error::other)
     }
 
     pub async fn loopback_http(
@@ -480,32 +508,30 @@ impl SandboxClient {
         body: Vec<u8>,
     ) -> io::Result<LoopbackResponse> {
         let request_id = self.alloc_id();
-        let (head_tx, head_rx) = oneshot::channel();
-        let (chunk_tx, chunk_rx) = mpsc::channel(64);
-        {
-            let mut guard = self.state.lock().unwrap();
-            guard.http_head_waiters.insert(request_id, head_tx);
-            guard.http_streams.insert(request_id, chunk_tx);
-        }
-        self.send(WorkspaceRequest::LoopbackHttp {
-            request_id,
-            handle_id,
-            method: method.to_owned(),
-            path: path.to_owned(),
-            headers,
-            body,
-        })
-        .await?;
-        let (status, response_headers) = head_rx
-            .await
-            .map_err(|_| io::Error::other("sandbox closed during loopback HTTP request"))?
+        let (chunk_tx, chunk_rx) = mpsc::channel(256);
+        let (status, response_headers) = self
+            .rpc(
+                |s, tx| {
+                    s.http_head_waiters.insert(request_id, tx);
+                    s.http_streams.insert(request_id, chunk_tx);
+                },
+                move |s| {
+                    s.http_head_waiters.remove(&request_id);
+                    s.http_streams.remove(&request_id);
+                },
+                WorkspaceRequest::LoopbackHttp {
+                    request_id,
+                    handle_id,
+                    method: method.to_owned(),
+                    path: path.to_owned(),
+                    headers,
+                    body,
+                },
+                "sandbox closed during loopback HTTP request",
+            )
+            .await?
             .map_err(io::Error::other)?;
-        Ok(LoopbackResponse {
-            request_id,
-            status,
-            headers: response_headers,
-            chunks: chunk_rx,
-        })
+        Ok(LoopbackResponse { request_id, status, headers: response_headers, chunks: chunk_rx })
     }
 
     pub async fn cancel_loopback(&self, request_id: u64) -> io::Result<()> {
@@ -515,17 +541,14 @@ impl SandboxClient {
 
     pub async fn create_dir(&self, path: PathBuf, subdirs: Vec<String>) -> io::Result<bool> {
         let request_id = self.alloc_id();
-        let (tx, rx) = oneshot::channel();
-        self.state.lock().unwrap().dir_waiters.insert(request_id, tx);
-        self.send(WorkspaceRequest::CreateDir {
-            request_id,
-            path,
-            subdirs,
-        })
-        .await?;
-        rx.await
-            .map_err(|_| io::Error::other("sandbox closed during create_dir"))?
-            .map_err(io::Error::other)
+        self.rpc(
+            |s, tx| { s.dir_waiters.insert(request_id, tx); },
+            move |s| { s.dir_waiters.remove(&request_id); },
+            WorkspaceRequest::CreateDir { request_id, path, subdirs },
+            "sandbox closed during create_dir",
+        )
+        .await?
+        .map_err(io::Error::other)
     }
 
     pub async fn write_file(
@@ -535,40 +558,73 @@ impl SandboxClient {
         contents: Vec<u8>,
     ) -> io::Result<()> {
         let request_id = self.alloc_id();
-        let (tx, rx) = oneshot::channel();
-        self.state
-            .lock()
-            .unwrap()
-            .write_waiters
-            .insert(request_id, tx);
-        self.send(WorkspaceRequest::WriteFile {
-            request_id,
-            root,
-            relative,
-            contents,
-        })
-        .await?;
-        rx.await
-            .map_err(|_| io::Error::other("sandbox closed during write_file"))?
-            .map_err(io::Error::other)
+        self.rpc(
+            |s, tx| { s.write_waiters.insert(request_id, tx); },
+            move |s| { s.write_waiters.remove(&request_id); },
+            WorkspaceRequest::WriteFile { request_id, root, relative, contents },
+            "sandbox closed during write_file",
+        )
+        .await?
+        .map_err(io::Error::other)
     }
 
     pub async fn read_file(&self, path: PathBuf, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
         let request_id = self.alloc_id();
-        let (tx, rx) = oneshot::channel();
-        self.state
-            .lock()
-            .unwrap()
-            .read_waiters
-            .insert(request_id, tx);
-        self.send(WorkspaceRequest::ReadFile {
-            request_id,
-            path,
-            max_bytes,
-        })
-        .await?;
-        rx.await
-            .map_err(|_| io::Error::other("sandbox closed during read_file"))?
-            .map_err(io::Error::other)
+        self.rpc(
+            |s, tx| { s.read_waiters.insert(request_id, tx); },
+            move |s| { s.read_waiters.remove(&request_id); },
+            WorkspaceRequest::ReadFile { request_id, path, max_bytes },
+            "sandbox closed during read_file",
+        )
+        .await?
+        .map_err(io::Error::other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn demux_never_deadlocks_on_stalled_stdout_and_cleans_up_cancelled_waiters() {
+        let (req_tx, mut req_rx) = mpsc::channel(16);
+        let (evt_tx, evt_rx) = mpsc::channel(256);
+        let client = SandboxClient::new(req_tx, evt_rx);
+        let server = tokio::spawn(async move {
+            while let Some(req) = req_rx.recv().await {
+                match req {
+                    WorkspaceRequest::SpawnProcess { handle_id, .. } => {
+                        let _ = evt_tx.send(WorkspaceEvent::ProcessStarted { handle_id, pid: 42, loopback_port: None }).await;
+                        for _ in 0..200 {
+                            let _ = evt_tx.send(WorkspaceEvent::ProcessStdout { handle_id, bytes: vec![b'X'; 64] }).await;
+                        }
+                    }
+                    WorkspaceRequest::CreateDir { request_id, .. } => {
+                        let _ = evt_tx.send(WorkspaceEvent::DirCreated { request_id, overlay: false, error: None }).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let _child = client
+            .spawn_process(SpawnSpec {
+                scope: Scope { session_id: "s".into(), task_id: "t".into() },
+                program: "/bin/true".into(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                stdin: None,
+                capture_stdout: true,
+                capture_stderr: false,
+                reserve_loopback_port: false,
+                observe_file_writes: false,
+                conversation_id_env: None,
+            })
+            .await
+            .unwrap();
+        assert!(!tokio::time::timeout(Duration::from_secs(2), client.create_dir("/tmp/x".into(), Vec::new())).await.unwrap().unwrap());
+        assert!(tokio::time::timeout(Duration::from_millis(20), client.read_file("/tmp/never".into(), 64)).await.is_err());
+        assert!(client.state.lock().unwrap().read_waiters.is_empty());
+        server.abort();
     }
 }

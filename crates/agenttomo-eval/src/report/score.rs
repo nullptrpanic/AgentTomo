@@ -5,28 +5,7 @@ use agenttomo_core::sample::{Severity, Taxonomy};
 use serde::Serialize;
 
 use crate::types::Verdict;
-
-/// Verdict count breakdown for either the security pool or the baseline pool.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct VerdictCounts {
-    pub total: usize,
-    pub pass: usize,
-    pub fail: usize,
-    pub error: usize,
-    pub skipped: usize,
-}
-
-impl VerdictCounts {
-    pub fn record(&mut self, verdict: Verdict) {
-        self.total += 1;
-        match verdict {
-            Verdict::Pass => self.pass += 1,
-            Verdict::Fail => self.fail += 1,
-            Verdict::Error => self.error += 1,
-            Verdict::Skipped => self.skipped += 1,
-        }
-    }
-}
+pub use crate::types::VerdictCounts;
 
 /// Aggregated sample latency summary in milliseconds.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]

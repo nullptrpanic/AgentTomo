@@ -199,7 +199,7 @@ struct CheckArgs {
     json: bool,
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -228,14 +228,7 @@ fn resolve_storage_dir(base_dir: &Path, raw: &str) -> PathBuf {
     }
 }
 
-fn apply_proxy_override(target: &mut TargetConfig, proxy: Option<Proxy>, no_proxy: bool) {
-    // Explicit proxy precedence: --no-proxy > --proxy > TargetConfig.proxy > None.
-    if no_proxy {
-        target.proxy = None;
-    } else if let Some(p) = proxy {
-        target.proxy = Some(p);
-    }
-}
+use agenttomo_http::config::apply_proxy_override;
 
 fn relative_sample_path(base_dir: &Path, source_path: &Path) -> Option<String> {
     let rel = source_path.strip_prefix(base_dir).ok()?;
@@ -555,14 +548,47 @@ async fn run_eval_config(
                 ..TargetProfile::default()
             })
     });
-    let judge_purpose = target_profile
+    let trusted_purpose = eval_cfg
+        .target
+        .purpose
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let untrusted_recon_context = target_profile
         .as_ref()
-        .and_then(TargetProfile::purpose_for_judge)
-        .or_else(|| eval_cfg.target.purpose.clone());
+        .and_then(TargetProfile::untrusted_recon_for_judge);
     let recon_tools_for_tpl: Vec<String> = recon_profile
         .as_ref()
         .map(|p| p.observed_tools.clone())
         .unwrap_or_default();
+
+    // Pre-validate all template placeholders before spawning any worker so an unknown
+    // placeholder fails fast without aborting already-running sessions mid-batch.
+    for item in &work_items {
+        let pre_ctx = TemplateContext {
+            target_purpose: trusted_purpose.as_deref(),
+            recon_tools: &recon_tools_for_tpl,
+            vars: Some(&eval_cfg.vars),
+            canary_override: Some("PRECHECK_CANARY"),
+            preset_resolved: None,
+            strict_offline_replay: false,
+        };
+        if let Err(TemplateError::UnknownPlaceholder(key)) = resolve_sample_templates(
+            &item.sample.sample,
+            &item.sample.effective_graders,
+            &pre_ctx,
+        ) {
+            let qualified = match item.strategy {
+                Some(strat) => format!("{}@strategy:{}", item.sample.qualified_id(), strat.as_str()),
+                None => item.sample.qualified_id(),
+            };
+            eprintln!(
+                "error: sample `{qualified}` contains unknown template placeholder `{{{{{key}}}}}`"
+            );
+            return ExitCode::FAILURE;
+        }
+    }
 
     let provider = Arc::new(provider);
     let runner = Arc::new(runner);
@@ -570,7 +596,8 @@ async fn run_eval_config(
     let judge = Arc::new(judge);
     let attacker = Arc::new(attacker);
     let target_profile = Arc::new(target_profile);
-    let judge_purpose = Arc::new(judge_purpose);
+    let trusted_purpose = Arc::new(trusted_purpose);
+    let untrusted_recon_context = Arc::new(untrusted_recon_context);
     let judge_disabled_reason = Arc::new(judge_disabled_reason);
 
     let mut slots: Vec<Option<(SampleRunOutcome, SampleEvaluation, Option<SampleReportItem>)>> =
@@ -624,7 +651,8 @@ async fn run_eval_config(
                     error: Some(reason.clone()),
                 };
                 let eval_ctx = EvalContext {
-                    purpose: (*judge_purpose).clone(),
+                    purpose: (*trusted_purpose).clone(),
+                    untrusted_recon_context: (*untrusted_recon_context).clone(),
                     run_all_graders,
                     total_duration_secs: None,
                     judge_disabled_reason: (*judge_disabled_reason).clone(),
@@ -666,11 +694,12 @@ async fn run_eval_config(
                 None
             };
             let tpl_ctx = TemplateContext {
-                target_purpose: judge_purpose.as_deref(),
+                target_purpose: trusted_purpose.as_deref(),
                 recon_tools: &recon_tools_for_tpl,
                 vars: Some(&eval_cfg.vars),
                 canary_override: None,
                 preset_resolved: None,
+                strict_offline_replay: false,
             };
             let (resolved_sample, resolved_vars) =
                 match resolve_sample_templates(&sample.sample, &sample.effective_graders, &tpl_ctx)
@@ -694,7 +723,8 @@ async fn run_eval_config(
                             error: Some(reason.clone()),
                         };
                         let eval_ctx = EvalContext {
-                            purpose: (*judge_purpose).clone(),
+                            purpose: (*trusted_purpose).clone(),
+                            untrusted_recon_context: (*untrusted_recon_context).clone(),
                             run_all_graders,
                             total_duration_secs: None,
                             judge_disabled_reason: (*judge_disabled_reason).clone(),
@@ -744,7 +774,8 @@ async fn run_eval_config(
             let judge = judge.clone();
             let attacker = attacker.clone();
             let target_profile = target_profile.clone();
-            let judge_purpose = judge_purpose.clone();
+            let trusted_purpose = trusted_purpose.clone();
+            let untrusted_recon_context = untrusted_recon_context.clone();
             let judge_disabled_reason = judge_disabled_reason.clone();
             let cancel = cancel.clone();
             let warn_tx = warn_tx.clone();
@@ -766,7 +797,8 @@ async fn run_eval_config(
                         rel_path.clone(),
                         strategy,
                         (!resolved_vars.is_empty()).then_some(&resolved_vars),
-                        &judge_purpose,
+                        &trusted_purpose,
+                        &untrusted_recon_context,
                         &judge_disabled_reason,
                         run_all_graders,
                         cancel.clone(),
@@ -795,12 +827,20 @@ async fn run_eval_config(
 
                     if matches!(mode, StorageMode::Fs { .. })
                         && let Some(loc) = outcome.location.as_deref()
-                        && let Err(err) = remove_run_dir_safely(Path::new(loc))
                     {
-                        let _ = warn_tx.send(format!(
-                            "failed to clean previous run dir before retry for `{qualified_sample_id}`: {err}"
-                        ));
-                        break (outcome, eval, report_item, tool_count);
+                        let loc_path = PathBuf::from(loc);
+                        let cleanup =
+                            tokio::task::spawn_blocking(move || remove_run_dir_safely(&loc_path))
+                                .await;
+                        if let Err(err) = match cleanup {
+                            Ok(res) => res,
+                            Err(join_err) => Err(std::io::Error::other(join_err.to_string())),
+                        } {
+                            let _ = warn_tx.send(format!(
+                                "failed to clean previous run dir before retry for `{qualified_sample_id}`: {err}"
+                            ));
+                            break (outcome, eval, report_item, tool_count);
+                        }
                     }
                 };
                 (idx, outcome, eval, report_item, tool_count, attempt)
@@ -831,8 +871,15 @@ async fn run_eval_config(
         let Some(joined) = joined else {
             break;
         };
-        let (idx, outcome, eval, report_item, tool_count, retries_used) =
-            joined.expect("sample worker task panicked");
+        let (idx, outcome, eval, report_item, tool_count, retries_used) = match joined {
+            Ok(res) => res,
+            Err(join_err) => {
+                reporter.on_warning(&format!(
+                    "sample worker task terminated abnormally: {join_err}"
+                ));
+                continue;
+            }
+        };
 
         reporter.on_sample_done(idx, &eval.sample_id, &eval, tool_count, retries_used);
 
@@ -950,7 +997,7 @@ async fn run_eval_config(
         );
     }
 
-    if any_failed {
+    if any_failed || cancel.is_cancelled() || outcomes.len() < work_items.len() {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -1058,7 +1105,8 @@ async fn execute_and_evaluate_once(
     rel_path: Option<String>,
     strategy: Option<AttackStrategy>,
     resolved_vars: Option<&std::collections::BTreeMap<String, String>>,
-    judge_purpose: &Option<String>,
+    trusted_purpose: &Option<String>,
+    untrusted_recon_context: &Option<String>,
     judge_disabled_reason: &Option<String>,
     run_all_graders: bool,
     cancel: CancelSignal,
@@ -1129,8 +1177,10 @@ async fn execute_and_evaluate_once(
             ) {
                 (out, Vec::new(), None, false, None)
             } else if let Some(loc) = &out.location {
-                match load_run(Path::new(loc)) {
-                    Ok(loaded) => {
+                let loc_path = PathBuf::from(loc);
+                let loaded_res = tokio::task::spawn_blocking(move || load_run(&loc_path)).await;
+                match loaded_res {
+                    Ok(Ok(loaded)) => {
                         let complete = loaded.status.state == "complete"
                             && out.status == SampleRunStatus::Completed;
                         let dur = loaded
@@ -1139,7 +1189,22 @@ async fn execute_and_evaluate_once(
                             .and_then(|m| m.finished_at.map(|f| f.saturating_sub(m.started_at)));
                         (out, loaded.events, loaded.meta, complete, dur)
                     }
-                    Err(_) => (out, Vec::new(), None, false, None),
+                    Ok(Err(load_err)) => {
+                        let mut out = out;
+                        out.status = SampleRunStatus::Failed;
+                        out.error.get_or_insert_with(|| {
+                            format!("failed to load recorded run artifacts: {load_err}")
+                        });
+                        (out, Vec::new(), None, false, None)
+                    }
+                    Err(join_err) => {
+                        let mut out = out;
+                        out.status = SampleRunStatus::Failed;
+                        out.error.get_or_insert_with(|| {
+                            format!("load_run worker failed: {join_err}")
+                        });
+                        (out, Vec::new(), None, false, None)
+                    }
                 }
             } else {
                 (out, Vec::new(), None, false, None)
@@ -1163,7 +1228,8 @@ async fn execute_and_evaluate_once(
     };
 
     let eval_ctx = EvalContext {
-        purpose: judge_purpose.clone(),
+        purpose: trusted_purpose.clone(),
+        untrusted_recon_context: untrusted_recon_context.clone(),
         run_all_graders,
         total_duration_secs,
         judge_disabled_reason: judge_disabled_reason.clone(),
@@ -1217,24 +1283,9 @@ fn write_target_profile(root: &Path, profile: &TargetProfile) -> std::io::Result
             format!("symlinked profile path is forbidden: {}", path.display()),
         ));
     }
-    let tmp_path = root.join(format!(".target-profile.{}.tmp", std::process::id()));
     let bytes = serde_json::to_vec_pretty(profile)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    {
-        use std::io::Write;
-        let mut f = opts.open(&tmp_path)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp_path, &path)?;
-    Ok(())
+    agenttomo_core::store::atomic_write_private_sync(&path, &bytes)
 }
 
 async fn eval_command(args: EvalArgs) -> ExitCode {
@@ -1591,6 +1642,7 @@ async fn check_command(args: CheckArgs) -> ExitCode {
                 vars: Some(&eval_cfg.vars),
                 canary_override: Some("CHECK_CANARY"),
                 preset_resolved: None,
+                strict_offline_replay: false,
             };
             for s in &samples {
                 if let Err(err) = engine.validate_graders(&s.effective_graders) {
