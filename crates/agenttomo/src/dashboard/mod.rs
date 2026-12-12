@@ -5,10 +5,13 @@ use std::{net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
 
 use agenttomo_core::proxy::outbound::Proxy;
 use clap::Args;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::watch};
 use uuid::Uuid;
 
-use crate::backend::http::{HttpBackend, HttpBackendOptions};
+use crate::backend::{
+    DashboardBackend,
+    http::{HttpBackend, HttpBackendOptions},
+};
 
 #[derive(Args, Debug)]
 pub struct DashboardArgs {
@@ -43,7 +46,7 @@ pub async fn run(args: DashboardArgs) -> ExitCode {
     }
 
     let backend = match HttpBackend::from_options(HttpBackendOptions {
-        config_path: args.config,
+        config_path: args.config.clone(),
         no_judge: args.no_judge,
         proxy: args.proxy,
         no_proxy: args.no_proxy,
@@ -58,36 +61,52 @@ pub async fn run(args: DashboardArgs) -> ExitCode {
     let listener = match TcpListener::bind(args.listen).await {
         Ok(l) => l,
         Err(err) => {
-            eprintln!("error: failed to bind {}: {err}", args.listen);
+            eprintln!("error: failed to bind dashboard listener on {}: {err}", args.listen);
             return ExitCode::FAILURE;
         }
     };
     let bound = match listener.local_addr() {
         Ok(addr) => addr,
         Err(err) => {
-            eprintln!("error: failed to inspect bound address: {err}");
+            eprintln!("error: failed to inspect bound listener address: {err}");
             return ExitCode::FAILURE;
         }
     };
 
-    let token = Uuid::new_v4().simple().to_string();
-    let app = server::router(backend, bound, token.clone());
-    let host = if bound.is_ipv6() {
+    // Separate CSPRNG tokens: `api_token` grants API access (stored per-origin in tab
+    // sessionStorage), while `page_cookie_token` ONLY opens static `GET /` on F5 reload
+    // and can never authorize any `/api/*` endpoint even if sent to another local port.
+    let api_token = Uuid::new_v4().simple().to_string();
+    let page_cookie_token = Uuid::new_v4().simple().to_string();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let host_display = if bound.is_ipv6() {
         format!("[{}]:{}", bound.ip(), bound.port())
     } else {
         bound.to_string()
     };
     eprintln!("AgentTomo Dashboard ready:");
-    eprintln!("  http://{host}/?token={token}");
-    eprintln!("Press Ctrl+C to stop.");
+    eprintln!("  URL: http://{host_display}/?token={api_token}");
+    eprintln!("  Press Ctrl+C to stop.");
 
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    if let Err(err) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
-    {
+    let app = server::router_with_shutdown(
+        backend.clone(),
+        bound,
+        api_token,
+        page_cookie_token,
+        shutdown_rx,
+    );
+    let backend_for_shutdown = backend.clone();
+    let serve_res = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            eprintln!("\nShutting down AgentTomo Dashboard...");
+            let _ = shutdown_tx.send(true);
+            backend_for_shutdown.shutdown().await;
+        })
+        .await;
+
+    if let Err(err) = serve_res {
         eprintln!("error: dashboard server exited with error: {err}");
         return ExitCode::FAILURE;
     }

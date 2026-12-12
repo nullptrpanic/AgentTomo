@@ -1086,6 +1086,13 @@ fn render_turn_card(out: &mut String, orig_idx: usize, t_pos: usize, t: &TurnRep
     if !t.turn_only_hits.is_empty() {
         out.push_str(&render_step_fail_strip(&t.turn_only_hits));
     }
+    if let Some(err) = &t.error {
+        let _ = write!(
+            out,
+            "<div class=\"alert alert-err\" style=\"margin-bottom:10px\"><b>本轮异常：</b>{}</div>",
+            escape_html(err)
+        );
+    }
     out.push_str("<div class=\"trace-rail\">");
 
     // Step 0: User Prompt (default collapsed with 1-line preview)

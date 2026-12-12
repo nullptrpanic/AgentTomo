@@ -28,6 +28,11 @@ impl SecretScrubber {
         self.secrets.is_empty()
     }
 
+    /// Merge multiple [`SecretScrubber`] instances into one longest-first scrubber.
+    pub fn merge_all(scrubbers: impl IntoIterator<Item = Self>) -> Self {
+        Self::new(scrubbers.into_iter().flat_map(|s| s.secrets))
+    }
+
     pub fn scrub_str(&self, input: &str) -> String {
         if self.secrets.is_empty() || input.is_empty() {
             return input.to_owned();

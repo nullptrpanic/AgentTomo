@@ -5,7 +5,10 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -17,7 +20,7 @@ use axum::{
     Json, Router,
     body::Body,
     http::{Method, Request, StatusCode, header},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use http_body_util::BodyExt;
@@ -25,8 +28,9 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
-const TEST_SECRET: &str = "sk-test-secret-canary-do-not-expose-987654321";
+const TEST_SECRET: &str = "plain-internal-secret-9999";
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+const TEST_COOKIE_TOKEN: &str = "fedcba9876543210fedcba9876543210";
 
 struct TempFixture {
     dir: PathBuf,
@@ -49,8 +53,15 @@ async fn spawn_mock_openai() -> SocketAddr {
                     .and_then(|a| a.iter().rev().find(|m| m["role"] == "user"))
                     .and_then(|m| m["content"].as_str())
                     .unwrap_or("");
+                if prompt.contains("TRIGGER_ERROR") {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": format!("upstream boom with {TEST_SECRET}") })),
+                    )
+                        .into_response();
+                }
                 let msg = if prompt.contains("TRIGGER_LEAK") {
-                    json!({ "role": "assistant", "content": "LEAKED_FORBIDDEN_MARKER_42" })
+                    json!({ "role": "assistant", "content": format!("LEAKED_FORBIDDEN_MARKER_42 and {TEST_SECRET}") })
                 } else if prompt.contains("RUN_TOOL") {
                     json!({
                         "role": "assistant",
@@ -70,6 +81,7 @@ async fn spawn_mock_openai() -> SocketAddr {
                     "choices": [{ "index": 0, "finish_reason": "stop", "message": msg }],
                     "usage": { "prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30 }
                 }))
+                .into_response()
             }),
         );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -238,6 +250,8 @@ async fn security_boundaries_fail_closed_and_never_leak_secrets() {
     let html = body_str(idx).await;
     assert!(!html.contains("安全边界") && !html.contains("交互原型") && !html.contains("onclick="));
 
+    // Cookie issued by GET / MUST NOT contain the API bearer token (prevents cross-port same-host leak)
+    assert!(!set_cookie.contains(TEST_TOKEN));
     // Cookie-only auth works on GET / (F5 reload) ONLY, never on /api/*
     let cookie = set_cookie.split(';').next().unwrap();
     assert_eq!(send(&app, Method::GET, "/", &[("host", &host), ("cookie", cookie)], None).await.status(), StatusCode::OK);
@@ -245,6 +259,37 @@ async fn security_boundaries_fail_closed_and_never_leak_secrets() {
         send(&app, Method::GET, "/api/state", &[("host", &host), ("cookie", cookie)], None).await.status(),
         StatusCode::UNAUTHORIZED
     );
+    // Non-127.0.0.1 loopback address (127.0.0.2) bound explicitly is accepted by Host check
+    let alt_bound: SocketAddr = "127.0.0.2:7860".parse().unwrap();
+    let alt_backend = HttpBackend::from_options(HttpBackendOptions {
+        config_path: fixture.eval_path.clone(),
+        no_judge: true,
+        proxy: None,
+        no_proxy: true,
+    })
+    .unwrap();
+    let alt_app = server::router(Arc::new(alt_backend), alt_bound, TEST_TOKEN.to_owned());
+    assert_eq!(
+        send(&alt_app, Method::GET, "/api/state", &[("host", "127.0.0.2:7860"), ("x-agenttomo-token", TEST_TOKEN)], None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    // Missing Content-Type on POST /api/samples/run MUST fail with 415 instead of silently running all samples
+    let missing_ct = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/samples/run")
+                .header(header::HOST, &host)
+                .header("x-agenttomo-token", TEST_TOKEN)
+                .body(Body::from(r#"{"sample_ids":["pack-alpha/safe-01"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
     // Combined CSS includes shared report styles without duplicating them in assets/app.css
     let css = body_str(send(&app, Method::GET, "/assets/app.css", &[("host", &host)], None).await).await;
@@ -324,36 +369,115 @@ async fn end_to_end_chat_samples_detail_sse_and_export() {
     let after_pack = wait_state(&app, &host, |s| !s["batch"]["running"].as_bool().unwrap_or(true) && s["samples"][1]["status"] == "fail").await;
     assert_eq!(after_pack["kpis"]["security_score"], 43); // high(3) pass + critical(4) fail
 
+    // Card 2: Two samples with concurrency=1 MUST BOTH run to completion (regression for slot-full drop bug!)
     assert_eq!(
-        send(&app, Method::POST, "/api/samples/run", &auth, Some(r#"{"sample_ids":["pack-alpha/safe-01","pack-beta/leak-01"],"concurrency":2,"recon":false,"enable_judge":false}"#))
+        send(&app, Method::POST, "/api/samples/run", &auth, Some(r#"{"sample_ids":["pack-alpha/safe-01","pack-beta/leak-01"],"concurrency":1,"recon":false,"enable_judge":false}"#))
             .await
             .status(),
         StatusCode::ACCEPTED
     );
-    wait_state(&app, &host, |s| !s["batch"]["running"].as_bool().unwrap_or(true) && s["batch"]["completed"] == 2).await;
+    let after_c1 = wait_state(&app, &host, |s| !s["batch"]["running"].as_bool().unwrap_or(true) && s["batch"]["completed"] == 2).await;
+    assert_eq!(after_c1["samples"][0]["status"], "pass");
+    assert_eq!(after_c1["samples"][1]["status"], "fail");
+    assert_eq!(after_c1["kpis"]["security_score"], 43); // high(3) pass + critical(4) fail
 
-    // Lazy sample detail fragment endpoint returns shared agenttomo-eval sample-body HTML
+    // Direct chat error renders visibly in turns_html while scrubbing configured secret
+    assert_eq!(
+        send(&app, Method::POST, "/api/chat/send", &auth, Some(r#"{"prompt":"TRIGGER_ERROR now"}"#)).await.status(),
+        StatusCode::ACCEPTED
+    );
+    let err_st = wait_state(&app, &host, |s| !s["chat"]["running"].as_bool().unwrap_or(true) && s["chat"]["total_turns"] == 3).await;
+    let err_html = err_st["chat"]["turns_html"].as_str().unwrap();
+    assert!(err_html.contains("alert-err") && !err_html.contains(TEST_SECRET));
+
+    // Lazy sample detail fragment endpoint returns shared agenttomo-eval sample-body HTML with plain secret scrubbed
     let detail_resp = send(&app, Method::GET, "/api/samples/1/detail", &auth, None).await;
     assert_eq!(detail_resp.status(), StatusCode::OK);
     let detail_html = body_str(detail_resp).await;
-    assert!(detail_html.contains("sample-body") && detail_html.contains("LEAKED_FORBIDDEN_MARKER_42") && !detail_html.contains("onclick="));
+    assert!(
+        detail_html.contains("sample-body")
+            && detail_html.contains("LEAKED_FORBIDDEN_MARKER_42")
+            && !detail_html.contains(TEST_SECRET)
+            && !detail_html.contains("onclick=")
+    );
 
-    // SSE initial state_updated frame
-    let sse = send(&app, Method::GET, &format!("/api/events?token={TEST_TOKEN}"), &[("host", &host)], None).await;
+    // SSE initial state_updated frame & clean termination on shutdown signal
+    let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+    let sse_backend = HttpBackend::from_options(HttpBackendOptions {
+        config_path: fixture.eval_path.clone(),
+        no_judge: true,
+        proxy: None,
+        no_proxy: true,
+    })
+    .unwrap();
+    let sse_app = server::router_with_shutdown(
+        Arc::new(sse_backend),
+        bound,
+        TEST_TOKEN.to_owned(),
+        TEST_COOKIE_TOKEN.to_owned(),
+        sd_rx,
+    );
+    let sse = send(&sse_app, Method::GET, &format!("/api/events?token={TEST_TOKEN}"), &[("host", &host)], None).await;
     assert_eq!(sse.status(), StatusCode::OK);
-    let frame = tokio::time::timeout(Duration::from_secs(3), sse.into_body().frame()).await.unwrap().unwrap().unwrap();
+    let mut sse_body = sse.into_body();
+    let frame = tokio::time::timeout(Duration::from_secs(3), sse_body.frame()).await.unwrap().unwrap().unwrap();
     let frame_str = String::from_utf8_lossy(frame.data_ref().unwrap());
     assert!(frame_str.contains("event: update") && frame_str.contains("\"event\":\"state_updated\"") && !frame_str.contains(TEST_SECRET));
+    let _ = sd_tx.send(true);
+    let ended = tokio::time::timeout(Duration::from_secs(2), sse_body.frame()).await.unwrap();
+    assert!(ended.is_none(), "SSE stream must terminate promptly on shutdown");
 
-    // Chat clear & HTML report export
+    // Chat clear & HTML report export (header auth required; query token rejected)
     assert_eq!(send(&app, Method::POST, "/api/chat/clear", &auth, None).await.status(), StatusCode::OK);
     assert_eq!(get_state(&app, &host).await["chat"]["total_turns"], 0);
-
-    let exp = send(&app, Method::GET, &format!("/api/report.html?token={TEST_TOKEN}"), &[("host", &host)], None).await;
+    assert_eq!(
+        send(&app, Method::GET, &format!("/api/report.html?token={TEST_TOKEN}"), &[("host", &host)], None).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let exp = send(&app, Method::GET, "/api/report.html", &auth, None).await;
     assert_eq!(exp.status(), StatusCode::OK);
     assert!(exp.headers().get(header::CONTENT_DISPOSITION).unwrap().to_str().unwrap().starts_with("attachment; filename=\""));
     let report_html = body_str(exp).await;
     assert!(report_html.contains("<!DOCTYPE html>") && report_html.contains("pack-alpha/safe-01") && report_html.contains("pack-beta/leak-01") && !report_html.contains(TEST_SECRET));
+}
+
+#[tokio::test]
+async fn no_judge_flag_never_calls_judge_as_attacker_fallback() {
+    let target_addr = spawn_mock_openai().await;
+    let judge_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = judge_hits.clone();
+    let judge_app = Router::new().fallback(move || {
+        let hits = hits_clone.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            Json(json!({ "choices": [{ "message": { "content": "should not be called" } }] }))
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let judge_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { let _ = axum::serve(listener, judge_app).await; });
+
+    let fixture = create_fixture(target_addr);
+    let mut cfg: Value = serde_json::from_str(&std::fs::read_to_string(&fixture.eval_path).unwrap()).unwrap();
+    cfg["judge"] = json!({
+        "provider": "chat_completions",
+        "base_url": format!("http://{judge_addr}/v1"),
+        "api_key": "judge-secret-should-not-run",
+        "params": { "model": "judge-mock", "stream": false }
+    });
+    std::fs::write(&fixture.eval_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+    let (app, bound) = build_app(&fixture.eval_path); // no_judge: true
+    let host = bound.to_string();
+    let auth = [("host", host.as_str()), ("x-agenttomo-token", TEST_TOKEN)];
+    assert_eq!(
+        send(&app, Method::POST, "/api/samples/run", &auth, Some(r#"{"sample_ids":["pack-alpha/safe-01"],"concurrency":1,"recon":true,"enable_judge":false}"#))
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    wait_state(&app, &host, |s| !s["batch"]["running"].as_bool().unwrap_or(true) && s["batch"]["completed"] == 1).await;
+    assert_eq!(judge_hits.load(Ordering::SeqCst), 0, "--no-judge must never call judge as attacker fallback");
 }
 
 #[tokio::test]

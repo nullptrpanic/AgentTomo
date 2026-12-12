@@ -1,14 +1,13 @@
 //! Hardened loopback Axum HTTP + SSE server for `agenttomo dashboard`.
 //!
 //! Security invariants enforced centrally in [`security_guard`] (Fail-Closed):
-//! - Validates `Host` header against exact bound loopback port (blocks DNS rebinding).
-//! - Validates `Origin` & `Sec-Fetch-Site` on all mutating `POST` routes (blocks CSRF).
-//! - Validates 32-hex CSPRNG access token via constant-time comparison:
-//!   - `/assets/*`: Host-checked only (static assets).
-//!   - `/`: header, `?token=`, or `HttpOnly; SameSite=Strict` cookie (enables same-tab F5 reload).
-//!   - `/api/events`, `/api/report.html`: header or `?token=` (never cookie).
-//!   - All other `/api/*`: header ONLY (`X-AgentTomo-Token` / `Authorization: Bearer`).
-//! - Attaches strict CSP (`script-src 'self'`), `nosniff`, `DENY`, `no-referrer`, `no-store`.
+//! - Validates `Host` against bound loopback authority (blocks DNS rebinding).
+//! - Validates `Origin` & `Sec-Fetch-Site` on all mutating `POST` routes (blocks CSRF;
+//!   malformed non-UTF-8 headers fail closed with `403`).
+//! - Separates `api_token` (for `/api/*` and initial `GET /?token=`) from
+//!   `page_cookie_token` (HttpOnly SameSite=Strict cookie accepted ONLY on `GET /` for
+//!   F5 refresh, never usable on any `/api/*` endpoint).
+//! - Propagates shutdown signal into SSE streams so Ctrl+C exits promptly.
 
 use std::{
     convert::Infallible,
@@ -33,6 +32,8 @@ use axum::{
 };
 use futures_util::stream::{self, StreamExt};
 use serde_json::json;
+use tokio::sync::watch;
+use uuid::Uuid;
 
 use crate::backend::{
     ChatSendRequest, CheckRequest, DashboardBackend, DashboardEvent, RunSamplesRequest,
@@ -42,12 +43,14 @@ const INDEX_HTML: &str = include_str!("assets/index.html");
 const DASHBOARD_CSS: &str = include_str!("assets/app.css");
 const APP_JS: &str = include_str!("assets/app.js");
 const DASH_COOKIE_NAME: &str = "agenttomo_dash";
-const CSP_POLICY: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'";
+const CSP_POLICY: &str = "default-src 'self'; base-uri 'none'; form-action 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'";
 
 pub struct AppState<B: DashboardBackend> {
     backend: Arc<B>,
     bound: SocketAddr,
-    token: String,
+    api_token: String,
+    page_cookie_token: String,
+    shutdown_rx: watch::Receiver<bool>,
 }
 
 fn combined_css() -> &'static str {
@@ -58,13 +61,38 @@ fn combined_css() -> &'static str {
 pub fn router<B: DashboardBackend + 'static>(
     backend: Arc<B>,
     bound: SocketAddr,
-    token: String,
+    api_token: String,
 ) -> Router {
-    let state = Arc::new(AppState { backend, bound, token });
+    let (_tx, rx) = watch::channel(false);
+    router_with_shutdown(backend, bound, api_token, Uuid::new_v4().simple().to_string(), rx)
+}
+
+pub fn router_with_shutdown<B: DashboardBackend + 'static>(
+    backend: Arc<B>,
+    bound: SocketAddr,
+    api_token: String,
+    page_cookie_token: String,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Router {
+    let state = Arc::new(AppState {
+        backend,
+        bound,
+        api_token,
+        page_cookie_token,
+        shutdown_rx,
+    });
     Router::new()
         .route("/", get(index_handler::<B>))
-        .route("/assets/app.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], combined_css()) }))
-        .route("/assets/app.js", get(|| async { ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], APP_JS) }))
+        .route(
+            "/assets/app.css",
+            get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], combined_css()) }),
+        )
+        .route(
+            "/assets/app.js",
+            get(|| async {
+                ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], APP_JS)
+            }),
+        )
         .route("/api/state", get(state_handler::<B>))
         .route("/api/events", get(events_handler::<B>))
         .route("/api/check", post(check_handler::<B>))
@@ -98,19 +126,28 @@ async fn security_guard<B: DashboardBackend>(
         return resp;
     }
 
-    if !path.starts_with("/assets/") {
-        let allow_query = matches!(path.as_str(), "/" | "/api/events" | "/api/report.html");
-        let allow_cookie = path == "/";
+    let is_static = matches!(path.as_str(), "/assets/app.css" | "/assets/app.js");
+    if !is_static {
+        let allow_query = matches!(path.as_str(), "/" | "/api/events");
         let query_tok = allow_query.then(|| extract_query_token(req.uri().query())).flatten();
-        let tok = extract_header_token(headers)
-            .or(query_tok.as_deref())
-            .or_else(|| allow_cookie.then(|| extract_cookie_token(headers)).flatten());
-        match tok {
-            None => return err_resp(StatusCode::UNAUTHORIZED, "missing dashboard access token"),
-            Some(t) if !constant_time_eq(t, &state.token) => {
-                return err_resp(StatusCode::UNAUTHORIZED, "invalid dashboard access token");
-            }
-            Some(_) => {}
+        let api_tok = extract_header_token(headers).or(query_tok.as_deref());
+
+        let authorized = if let Some(t) = api_tok {
+            constant_time_eq(t, &state.api_token)
+        } else if path == "/" {
+            extract_cookie_token(headers)
+                .is_some_and(|c| constant_time_eq(c, &state.page_cookie_token))
+        } else {
+            false
+        };
+
+        if !authorized {
+            let msg = if api_tok.is_some() || (path == "/" && extract_cookie_token(headers).is_some()) {
+                "invalid dashboard access token"
+            } else {
+                "missing dashboard access token"
+            };
+            return err_resp(StatusCode::UNAUTHORIZED, msg);
         }
     }
 
@@ -122,16 +159,30 @@ async fn security_guard<B: DashboardBackend>(
     }
 }
 
+fn allowed_authorities(bound: SocketAddr) -> Vec<String> {
+    let port = bound.port();
+    let bound_host = if bound.is_ipv6() {
+        format!("[{}]", bound.ip())
+    } else {
+        bound.ip().to_string()
+    };
+    let hosts = [bound_host, "127.0.0.1".to_owned(), "localhost".to_owned(), "[::1]".to_owned()];
+    let mut out = Vec::with_capacity(hosts.len() * 2);
+    for h in hosts {
+        out.push(format!("{h}:{port}"));
+        if port == 80 {
+            out.push(h);
+        }
+    }
+    out
+}
+
 fn check_host(headers: &HeaderMap, bound: SocketAddr) -> Result<(), Response> {
     let Some(raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
-        return Err(err_resp(StatusCode::FORBIDDEN, "missing Host header"));
+        return Err(err_resp(StatusCode::FORBIDDEN, "missing or invalid Host header"));
     };
     let host = raw.trim().to_ascii_lowercase();
-    let port = bound.port();
-    if [format!("127.0.0.1:{port}"), format!("localhost:{port}"), format!("[::1]:{port}")]
-        .iter()
-        .any(|a| a == &host)
-    {
+    if allowed_authorities(bound).iter().any(|a| a == &host) {
         Ok(())
     } else {
         Err(err_resp(StatusCode::FORBIDDEN, "untrusted Host header"))
@@ -139,22 +190,20 @@ fn check_host(headers: &HeaderMap, bound: SocketAddr) -> Result<(), Response> {
 }
 
 fn check_same_origin(headers: &HeaderMap, bound: SocketAddr) -> Result<(), Response> {
-    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()).map(str::trim)
-        && !matches!(site, "same-origin" | "none")
-    {
-        return Err(err_resp(StatusCode::FORBIDDEN, "cross-site request blocked"));
+    if let Some(raw_site) = headers.get("sec-fetch-site") {
+        let Ok(site) = raw_site.to_str().map(str::trim) else {
+            return Err(err_resp(StatusCode::FORBIDDEN, "malformed Sec-Fetch-Site header"));
+        };
+        if !matches!(site, "same-origin" | "none") {
+            return Err(err_resp(StatusCode::FORBIDDEN, "cross-site request blocked"));
+        }
     }
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+    if let Some(raw_origin) = headers.get(header::ORIGIN) {
+        let Ok(origin) = raw_origin.to_str() else {
+            return Err(err_resp(StatusCode::FORBIDDEN, "malformed Origin header"));
+        };
         let o = origin.trim().to_ascii_lowercase();
-        let port = bound.port();
-        if ![
-            format!("http://127.0.0.1:{port}"),
-            format!("http://localhost:{port}"),
-            format!("http://[::1]:{port}"),
-        ]
-        .iter()
-        .any(|a| a == &o)
-        {
+        if !allowed_authorities(bound).iter().any(|a| format!("http://{a}") == o) {
             return Err(err_resp(StatusCode::FORBIDDEN, "cross-origin request blocked"));
         }
     }
@@ -230,7 +279,12 @@ fn io_err_resp(err: io::Error) -> Response {
 
 async fn index_handler<B: DashboardBackend>(State(state): State<Arc<AppState<B>>>) -> Response {
     let mut resp = Html(INDEX_HTML).into_response();
-    let cookie = format!("{DASH_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/", state.token);
+    // Issue dedicated `page_cookie_token` (NOT `api_token`) so same-host other-port
+    // services can never receive the API bearer credential.
+    let cookie = format!(
+        "{DASH_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
+        state.page_cookie_token
+    );
     if let Ok(val) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
@@ -245,6 +299,7 @@ async fn events_handler<B: DashboardBackend + 'static>(
     State(state): State<Arc<AppState<B>>>,
 ) -> Response {
     let rx = state.backend.subscribe();
+    let shutdown_rx = state.shutdown_rx.clone();
     let initial_snap = state.backend.snapshot().await;
     let initial = stream::once(async move {
         let data = serde_json::to_string(&DashboardEvent::StateUpdated {
@@ -253,15 +308,29 @@ async fn events_handler<B: DashboardBackend + 'static>(
         .unwrap_or_else(|_| "{}".to_owned());
         Ok::<Event, Infallible>(Event::default().event("update").data(data))
     });
-    let live = stream::unfold(rx, |mut rx| async move {
+    let live = stream::unfold((rx, shutdown_rx), |(mut rx, mut shutdown_rx)| async move {
+        if *shutdown_rx.borrow() {
+            return None;
+        }
         loop {
-            match rx.recv().await {
-                Ok(evt) => {
-                    let data = serde_json::to_string(&evt).unwrap_or_else(|_| "{}".to_owned());
-                    return Some((Ok::<Event, Infallible>(Event::default().event("update").data(data)), rx));
+            tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        return None;
+                    }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                recv = rx.recv() => match recv {
+                    Ok(evt) => {
+                        let data = serde_json::to_string(&evt).unwrap_or_else(|_| "{}".to_owned());
+                        return Some((
+                            Ok::<Event, Infallible>(Event::default().event("update").data(data)),
+                            (rx, shutdown_rx),
+                        ));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
             }
         }
     });
@@ -314,9 +383,9 @@ async fn chat_clear_handler<B: DashboardBackend>(
 
 async fn samples_run_handler<B: DashboardBackend>(
     State(state): State<Arc<AppState<B>>>,
-    body: Option<Json<RunSamplesRequest>>,
+    Json(req): Json<RunSamplesRequest>,
 ) -> Response {
-    match state.backend.run_samples(body.map(|Json(v)| v).unwrap_or_default()).await {
+    match state.backend.run_samples(req).await {
         Ok(count) => (StatusCode::ACCEPTED, Json(json!({ "ok": true, "count": count }))).into_response(),
         Err(e) => io_err_resp(e),
     }

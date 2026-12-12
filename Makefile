@@ -21,6 +21,7 @@ clippy: ## Run strict Clippy checks across the workspace
 test: ## Run Rust unit/CLI tests and Playground JS unit tests
 	cargo test $(WORKSPACE_FLAGS) --lib --bins
 	cargo test -p agenttomo-http --test cli
+	cargo test -p agenttomo --test dashboard
 	cargo test -p agenttomo-playground --test cli
 ifeq ($(UNAME_S),Linux)
 	cargo test -p agenttomo-box --test launcher

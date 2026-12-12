@@ -16,6 +16,8 @@
   const $ = (id) => document.getElementById(id);
   const state = {
     snap: null,
+    lastRev: 0,
+    lastChatSig: "",
     activeTab: "chat",
     packFilter: "all",
     statusFilter: "all",
@@ -23,8 +25,10 @@
     selectedIds: new Set(),
     expandedSamples: new Set(),
     detailCache: new Map(), // sample_id -> { rev, html }
+    inFlightDetails: new Set(),
     controlsInit: false,
     checkBusy: false,
+    authFailed: false,
     sse: null,
     reconnectTimer: null,
     noticeTimer: null,
@@ -120,10 +124,17 @@
   function renderCheckStrip(report) {
     const strip = $("checkStrip");
     strip.className = "check-strip " + (report.ok ? "ck-ok" : "ck-fail");
-    const icons = { ok: ["✓", "ck-ok-tag"], fail: ["✕", "ck-fail-tag"], warn: ["!", "ck-warn-tag"] };
+    const icons = {
+      pass: ["✓", "ck-ok-tag"],
+      ok: ["✓", "ck-ok-tag"],
+      fail: ["✕", "ck-fail-tag"],
+      warn: ["!", "ck-warn-tag"],
+    };
     strip.innerHTML = (report.checks || [])
       .map((c) => {
-        const [ic, cls] = icons[c.status] || ["–", "ck-skip-tag"];
+        const [ic, cls] = Object.prototype.hasOwnProperty.call(icons, c.status)
+          ? icons[c.status]
+          : ["–", "ck-skip-tag"];
         const lat = c.latency_ms != null ? ` (${fmtMs(c.latency_ms)})` : "";
         return `<span class="ck-item"><span class="${cls}">${ic} ${esc(c.name)}</span><span>${esc(c.detail)}${esc(lat)}</span></span>`;
       })
@@ -153,6 +164,10 @@
     $("btnNewSession").disabled = c.running;
     $("btnClearChat").disabled = c.running;
     $("btnChatStop").classList.toggle("hidden", !c.running);
+
+    const chatSig = `${snap.chat_rev}:${c.running ? 1 : 0}:${c.in_flight_started_at_ms || 0}`;
+    if (chatSig === state.lastChatSig) return;
+    state.lastChatSig = chatSig;
 
     const box = $("chatTurns");
     if (!c.turns_html && !c.running) {
@@ -328,9 +343,15 @@
     if (!sample.has_report) return;
     const cached = state.detailCache.get(sample.sample_id);
     if (cached && cached.rev === sample.report_rev) return;
+    const reqKey = `${sample.sample_id}@${sample.report_rev}`;
+    if (state.inFlightDetails.has(reqKey)) return;
+    state.inFlightDetails.add(reqKey);
+    const reqRev = sample.report_rev;
     try {
       const html = await apiFetch(`/api/samples/${sample.index}/detail`, { method: "GET" }, true);
-      state.detailCache.set(sample.sample_id, { rev: sample.report_rev, html });
+      const prev = state.detailCache.get(sample.sample_id);
+      if (prev && prev.rev > reqRev) return;
+      state.detailCache.set(sample.sample_id, { rev: reqRev, html });
       const row = $("sampleRows").querySelector(`details.sample-row[data-sample-id="${CSS.escape(sample.sample_id)}"]`);
       if (row && row.open) {
         const old = row.querySelector(".sample-body");
@@ -339,6 +360,8 @@
       }
     } catch (err) {
       showNotice("error", "加载样本明细失败：" + err.message);
+    } finally {
+      state.inFlightDetails.delete(reqKey);
     }
   }
 
@@ -370,10 +393,22 @@
 
     const busy = snap.batch.running;
     const toFetch = [];
+    // Preserve live expanded `.sample-body` nodes when rev is unchanged so SSE ticks
+    // never collapse nested details or reset scroll positions while user is reading.
+    const preservedBodies = new Map();
+    container.querySelectorAll("details.sample-row[open]").forEach((row) => {
+      const sid = row.getAttribute("data-sample-id");
+      const body = row.querySelector(":scope > .sample-body");
+      const rev = Number(row.getAttribute("data-body-rev") || "-1");
+      if (sid && body && rev > 0) preservedBodies.set(sid, { rev, body });
+    });
+
     container.innerHTML = filtered
       .map((s) => {
         const isOpen = state.expandedSamples.has(s.sample_id);
-        if (isOpen && s.has_report) {
+        const kept = isOpen && preservedBodies.get(s.sample_id);
+        const canReuseBody = Boolean(kept && s.has_report && kept.rev === s.report_rev);
+        if (isOpen && s.has_report && !canReuseBody) {
           const cached = state.detailCache.get(s.sample_id);
           if (!cached || cached.rev !== s.report_rev) toFetch.push(s);
         }
@@ -388,7 +423,7 @@
         const stageLine = s.status === "running" || s.status === "queued"
           ? `<span class="sample-stage-inline">${s.stage_short ? `[${esc(s.stage_short)}] ` : ""}${esc(s.stage_text || "")}</span>`
           : "";
-        return `<details class="sample-row sc-${esc(s.status)}" data-sample-id="${esc(s.sample_id)}"${isOpen ? " open" : ""}>
+        return `<details class="sample-row sc-${esc(s.status)}" data-sample-id="${esc(s.sample_id)}" data-body-rev="${esc(s.report_rev)}"${isOpen ? " open" : ""}>
           <summary class="st-grid st-row">
             <div class="st-cell st-center"><input type="checkbox" class="row-chk" data-sample-id="${esc(s.sample_id)}"${state.selectedIds.has(s.sample_id) ? " checked" : ""}></div>
             <div class="st-cell st-center"><span class="sum-chevron"></span></div>
@@ -401,19 +436,33 @@
             <div class="st-cell st-num"${tAttr}>${esc(tVal)}</div>
             <div class="st-cell st-num">${esc(s.turns_count)} / ${esc(s.tools_count)}</div>
             <div class="st-cell st-center">${actionBtn}</div>
-          </summary>${isOpen ? renderSampleBodyPlaceholder(s) : ""}</details>`;
+          </summary>${isOpen && !canReuseBody ? renderSampleBodyPlaceholder(s) : ""}</details>`;
       })
       .join("");
+    for (const [sid, { rev, body }] of preservedBodies.entries()) {
+      const row = container.querySelector(`details.sample-row[data-sample-id="${CSS.escape(sid)}"]`);
+      if (row && Number(row.getAttribute("data-body-rev")) === rev && !row.querySelector(":scope > .sample-body")) {
+        row.appendChild(body);
+      }
+    }
     toFetch.forEach((s) => ensureSampleDetailLoaded(s));
   }
 
   function applySnapshot(snap) {
+    if (snap.rev != null && snap.rev <= state.lastRev) return;
+    if (snap.rev != null) state.lastRev = snap.rev;
     state.snap = snap;
     if (!state.controlsInit && snap.target) {
       state.controlsInit = true;
       const cSel = $("ctrlConcurrency");
       const cVal = String(snap.target.default_concurrency || 2);
-      if ([...cSel.options].some((o) => o.value === cVal)) cSel.value = cVal;
+      if (![...cSel.options].some((o) => o.value === cVal)) {
+        const opt = document.createElement("option");
+        opt.value = cVal;
+        opt.textContent = cVal;
+        cSel.appendChild(opt);
+      }
+      cSel.value = cVal;
       $("ctrlRecon").checked = Boolean(snap.target.default_recon);
       $("ctrlJudge").checked = Boolean(snap.target.judge_configured);
       $("ctrlJudge").disabled = !snap.target.judge_configured;
@@ -453,6 +502,7 @@
 
   // --- SSE & live timer ---
   function connectEvents() {
+    if (!TOKEN || state.authFailed) return;
     if (state.sse) state.sse.close();
     const es = new EventSource("/api/events?token=" + encodeURIComponent(TOKEN));
     state.sse = es;
@@ -466,6 +516,7 @@
     });
     es.onerror = () => {
       es.close();
+      if (state.authFailed) return;
       clearTimeout(state.reconnectTimer);
       state.reconnectTimer = setTimeout(connectEvents, 2000);
     };
@@ -555,11 +606,27 @@
     finally { state.checkBusy = false; btn.disabled = false; btn.textContent = "⚡ 预检 Check"; }
   });
 
-  $("btnExportHtml").addEventListener("click", () => {
-    const a = document.createElement("a");
-    a.href = "/api/report.html?token=" + encodeURIComponent(TOKEN);
-    a.rel = "noopener";
-    document.body.appendChild(a); a.click(); a.remove();
+  $("btnExportHtml").addEventListener("click", async () => {
+    try {
+      const resp = await fetch("/api/report.html", {
+        method: "GET",
+        headers: TOKEN ? { "X-AgentTomo-Token": TOKEN } : {},
+      });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => null);
+        throw new Error((err && err.error) || "导出失败 (" + resp.status + ")");
+      }
+      const cd = resp.headers.get("Content-Disposition") || "";
+      const m = cd.match(/filename="([^"]+)"/);
+      const blobUrl = URL.createObjectURL(await resp.blob());
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = (m && m[1]) || "agenttomo-report.html";
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 2000);
+    } catch (err) {
+      showNotice("error", "导出 HTML 报告失败：" + err.message);
+    }
   });
 
   $("chatForm").addEventListener("submit", async (ev) => {
@@ -641,6 +708,7 @@
     if (!btn || !state.snap) return;
     const sid = btn.getAttribute("data-sample-id");
     state.packFilter = "all"; state.statusFilter = "all"; state.searchQuery = ""; $("searchInput").value = "";
+    $("statusPills").querySelectorAll(".f-pill").forEach((p) => p.classList.toggle("active", p.getAttribute("data-status") === "all"));
     state.expandedSamples.add(sid);
     renderPackBar(state.snap); renderSamplesTable(state.snap);
     const row = $("sampleRows").querySelector(`details.sample-row[data-sample-id="${CSS.escape(sid)}"]`);
@@ -680,8 +748,17 @@
     }
   }, true);
 
-  apiFetch("/api/state", { method: "GET" })
-    .then(applySnapshot)
-    .catch((err) => { $("hdrTargetLabel").textContent = "认证或连接失败"; showNotice("error", "无法获取工作台状态：" + err.message); });
-  connectEvents();
+  if (!TOKEN) {
+    state.authFailed = true;
+    $("hdrTargetLabel").textContent = "缺少访问令牌";
+    showNotice("error", "请从终端打印的带 ?token= 链接打开工作台");
+  } else {
+    apiFetch("/api/state", { method: "GET" })
+      .then((snap) => { applySnapshot(snap); connectEvents(); })
+      .catch((err) => {
+        state.authFailed = true;
+        $("hdrTargetLabel").textContent = "认证或连接失败";
+        showNotice("error", "无法获取工作台状态：" + err.message);
+      });
+  }
 })();

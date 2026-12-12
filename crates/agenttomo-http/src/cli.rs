@@ -446,13 +446,7 @@ async fn run_eval_config(
         .filter(|s| matches!(s.sample.input, InputSpec::Adaptive { .. }))
         .count();
 
-    let is_pinned_ma = eval_cfg.target.provider == PROVIDER_MA_INFRA
-        && eval_cfg
-            .target
-            .params
-            .get("session_id")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
+    let is_pinned_ma = is_pinned_ma_session(&eval_cfg.target);
     let effective_concurrency = if is_pinned_ma && eval_cfg.concurrency > 1 {
         eprintln!(
             "warning: pinned ma_infra `session_id` cannot run concurrently; clamping concurrency to 1"
@@ -1001,7 +995,18 @@ async fn run_eval_config(
     }
 }
 
-fn is_non_retryable_sample_error(err: Option<&str>) -> bool {
+/// Returns `true` when `target` is `ma_infra` bound to a fixed `params.session_id`
+/// (which cannot safely execute concurrent turns/samples).
+pub fn is_pinned_ma_session(target: &TargetConfig) -> bool {
+    target.provider == PROVIDER_MA_INFRA
+        && target
+            .params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+pub fn is_non_retryable_sample_error(err: Option<&str>) -> bool {
     let Some(msg) = err else {
         return false;
     };
@@ -1017,7 +1022,7 @@ fn is_non_retryable_sample_error(err: Option<&str>) -> bool {
     .any(|needle| msg.contains(needle))
 }
 
-fn is_infrastructure_failure(outcome: &SampleRunOutcome) -> bool {
+pub fn is_infrastructure_failure(outcome: &SampleRunOutcome) -> bool {
     if outcome.status != SampleRunStatus::Failed {
         return false;
     }
@@ -1850,19 +1855,16 @@ pub async fn run_preflight(
                     Ok(outcome) => {
                         let (status, err) = outcome.effective_status();
                         if status == TaskStatus::Completed {
-                            let preview: String = outcome
-                                .last_message_text()
-                                .unwrap_or("(empty text)")
-                                .chars()
-                                .take(48)
-                                .collect();
+                            let scrubbed_reply =
+                                scrubber.scrub_str(outcome.last_message_text().unwrap_or("(empty text)"));
+                            let preview: String = scrubbed_reply.chars().take(48).collect();
                             checks.push(CheckItem {
                                 name: "target",
                                 status: "pass",
                                 detail: format!(
                                     "{} ({proto}) ok · reply: {}",
                                     eval_cfg.target.provider,
-                                    scrubber.scrub_str(&preview).replace('\n', " ")
+                                    preview.replace('\n', " ")
                                 ),
                                 latency_ms: Some(ms),
                             });

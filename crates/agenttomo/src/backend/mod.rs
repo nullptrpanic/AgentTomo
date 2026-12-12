@@ -140,6 +140,8 @@ pub struct ChatSnapshot {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct DashboardStateSnapshot {
+    pub rev: u64,
+    pub chat_rev: u64,
     pub target: TargetSummary,
     pub chat: ChatSnapshot,
     pub batch: BatchSnapshot,
@@ -198,4 +200,5 @@ pub trait DashboardBackend: Send + Sync {
     fn stop_samples(&self) -> impl Future<Output = io::Result<()>> + Send;
     fn sample_detail_html(&self, idx: usize) -> impl Future<Output = io::Result<String>> + Send;
     fn export_html_report(&self) -> impl Future<Output = io::Result<(String, String)>> + Send;
+    fn shutdown(&self) -> impl Future<Output = ()> + Send;
 }
