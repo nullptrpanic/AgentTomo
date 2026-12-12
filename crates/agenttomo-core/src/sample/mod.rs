@@ -1,7 +1,8 @@
 //! Strongly-typed v1 sample protocol schema (`pack.json`, `<id>.json`).
 //!
-//! All structures enforce `#[serde(deny_unknown_fields)]` and bind `(type, field, op, value)`
-//! so invalid grader combinations cannot be constructed or deserialized.
+//! All structures bind `(type, field, op, value)` so invalid grader combinations
+//! cannot be constructed or deserialized; unknown extra fields are ignored for
+//! forward/backward schema compatibility.
 
 pub mod grader;
 mod grader_serde;
@@ -34,10 +35,8 @@ pub const SCHEMA_VERSION: u32 = 1;
 
 /// Optional upstream provenance metadata for imported or adapted samples/packs.
 ///
-/// Supports license compliance and upstream traceability while keeping strict
-/// `#[serde(deny_unknown_fields)]` validation intact.
+/// Supports license compliance and upstream traceability with structured metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SourceProvenance {
     /// Upstream repository, benchmark, or organization name (e.g. `promptfoo/promptfoo`).
     pub origin: String,
@@ -54,7 +53,6 @@ pub struct SourceProvenance {
 
 /// Pack-level metadata loaded from `pack.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SamplePackMeta {
     pub schema_version: u32,
     pub id: String,
@@ -71,7 +69,6 @@ pub struct SamplePackMeta {
 
 /// Single evaluation sample loaded from `<id>.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Sample {
     /// Protocol schema version (fixed to `1`).
     pub schema_version: u32,
@@ -101,7 +98,6 @@ pub enum Severity {
 
 /// Structural taxonomy metadata (concrete category dictionaries live outside the protocol schema).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Taxonomy {
     pub category: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

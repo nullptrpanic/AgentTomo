@@ -131,7 +131,6 @@ impl DetectorName {
 
 /// Calibration example for `type: llm` graders.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RubricExample {
     pub output: String,
     pub pass: bool,

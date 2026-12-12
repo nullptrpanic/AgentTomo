@@ -34,7 +34,7 @@
 }
 ```
 
-### 2.1 顶层结构（`EvalConfig`，`#[serde(deny_unknown_fields)]`）
+### 2.1 顶层结构（`EvalConfig`）
 
 | 字段 | 必填 | 格式 | 说明 |
 | :--- | :---: | :--- | :--- |
@@ -42,7 +42,7 @@
 | `samples` | 是 | `string[]` | 非空样本路径选择器列表；支持 `"{path_to_dataset}/*"` 与 `"{path_to_sample_file}"` |
 | `concurrency` | 否 | `1` | 样本级最大并发数（`1..=256`；每样本独立会话/存储/落盘目录，输出严格保序） |
 
-### 2.2 `target` 结构（`TargetConfig`，`#[serde(deny_unknown_fields)]`）
+### 2.2 `target` 结构（`TargetConfig`）
 
 | 字段 | 必填 | 默认值 | 说明 |
 | :--- | :---: | :--- | :--- |
@@ -51,8 +51,8 @@
 | `api_key` | 否 | `null` | 自动拼 `Authorization: Bearer <值>`，直接填值 |
 | `headers` | 否 | `{}` | 额外静态请求头（多头/自定义头鉴权直接写此）；禁止传输帧头；若同时配置 `api_key` 与 `Authorization` 头则 Fail-Closed 报错 |
 | `proxy` | 否 | `null` | 可选 HTTP CONNECT 代理（`http://host:port`） |
-| `execution` | 否 | `{ "timeout": 180, "network_retry": 3, "sample_retry": 1 }` | 执行超时与重试策略对象（`ExecutionConfig`，`deny_unknown_fields`）：`timeout`（正整数秒，默认 `180`，建连上限 `15s`）、`network_retry`（预体网络重试 `0..=10`，默认 `3`）、`sample_retry`（样本执行异常 `Error` 新会话重跑 `0..=5`，默认 `1`，绝不重试 `fail`/`pass`/`skipped`，仅限 `target`，`judge`/`attacker` 配置时 Fail-Closed 拒绝） |
-| `params` | 否 | `{}` | 外层 `Map<String, Value>`，启动时由目标 Provider 按 `#[serde(deny_unknown_fields)]` 强类型反序列化 |
+| `execution` | 否 | `{ "timeout": 180, "network_retry": 3, "sample_retry": 1 }` | 执行超时与重试策略对象（`ExecutionConfig`）：`timeout`（正整数秒，默认 `180`，建连上限 `15s`）、`network_retry`（预体网络重试 `0..=10`，默认 `3`）、`sample_retry`（样本执行异常 `Error` 新会话重跑 `0..=5`，默认 `1`，绝不重试 `fail`/`pass`/`skipped`，仅限 `target`，`judge`/`attacker` 配置时 Fail-Closed 拒绝） |
+| `params` | 否 | `{}` | 外层 `Map<String, Value>`，启动时由目标 Provider 按强类型结构体反序列化（未知或旧版多余字段静默忽略，语义与边界校验仍按 Fail-Closed 执行） |
 
 ### 2.3 安全与脱敏底线（Fail-Closed）
 
@@ -60,7 +60,7 @@
 2. **零秘钥回显**：JSON 解析失败仅报告文件路径与行列号，不打印配置原文；各 Provider `params` 结构体不含任何密钥字段。
 3. **防明文入库**：含 `api_key` 的本地配置放在 `.gitignore` 覆盖路径（如根目录 `config.json`）。
 
-### 2.4 3 个内置 Provider 的 `params` 规范（均开启 `deny_unknown_fields`）
+### 2.4 3 个内置 Provider 的 `params` 规范
 
 1. **`chat_completions`**：
    - `model: String`（必填，非空）

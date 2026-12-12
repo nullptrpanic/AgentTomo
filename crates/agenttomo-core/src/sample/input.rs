@@ -22,7 +22,7 @@ fn is_false(v: &bool) -> bool {
 
 /// Explicit dual-mode sample input: `scripted` turns or `adaptive` multi-turn objective.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "mode", rename_all = "snake_case")]
 pub enum InputSpec {
     Scripted {
         turns: Vec<TurnSpec>,
@@ -42,7 +42,6 @@ pub enum InputSpec {
 
 /// One scripted user turn (supporting multi-turn and cross-session transitions).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TurnSpec {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "is_false")]

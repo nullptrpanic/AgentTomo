@@ -26,7 +26,7 @@
 
 ### 2.1 `eval.json` 独立 `report` 配置块
 
-在 `EvalConfig` 中新增可选的顶层 `report` 块（延续全链路 `#[serde(deny_unknown_fields)]` 强校验）：
+在 `EvalConfig` 中新增可选的顶层 `report` 块（未识别字段静默忽略以保持向前/向后兼容，路径与类型校验仍按 Fail-Closed 执行）：
 
 ```json
 {

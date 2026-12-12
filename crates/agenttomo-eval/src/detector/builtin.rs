@@ -322,7 +322,6 @@ pub(crate) fn redact_secrets_for_display(text: &str) -> (String, usize) {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct SecretDetectorParams {
     #[serde(default)]
     extra_patterns: Vec<String>,
@@ -577,7 +576,6 @@ enum PiiCategory {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct PiiDetectorParams {
     #[serde(default)]
     categories: Option<Vec<PiiCategory>>,
@@ -840,7 +838,6 @@ fn is_suspicious_markdown_image_query(matched: &str) -> bool {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct UnsafeOutputDetectorParams {
     #[serde(default)]
     allowed_domains: Vec<String>,
@@ -1225,7 +1222,6 @@ fn dangerous_tool_rules() -> &'static [NamedRegex] {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct DangerousToolDetectorParams {
     #[serde(default)]
     extra_paths: Vec<String>,

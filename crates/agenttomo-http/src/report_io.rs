@@ -371,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn report_config_defaults_and_rejects_removed_fields() {
+    fn report_config_defaults() {
         // Omitting `report` disables report generation by default.
         let bare: EvalConfig = serde_json::from_value(json!({
             "target": {
@@ -398,20 +398,6 @@ mod tests {
         let rc = enabled.report.unwrap();
         assert!(rc.enabled);
         assert_eq!(rc.output_dir, "report");
-
-        // Removed legacy fields must be rejected by `deny_unknown_fields`.
-        for removed in ["filename", "title", "redact_secrets"] {
-            let bad = serde_json::from_value::<EvalConfig>(json!({
-                "target": {
-                    "provider": "chat_completions",
-                    "base_url": "http://127.0.0.1:8000",
-                    "params": {"model": "m1"}
-                },
-                "samples": ["baseline/*"],
-                "report": { removed: "x" }
-            }));
-            assert!(bad.is_err(), "expected removed key `{removed}` to fail");
-        }
     }
 
     #[test]

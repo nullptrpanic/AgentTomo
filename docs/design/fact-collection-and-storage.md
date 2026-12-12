@@ -99,7 +99,7 @@ pub trait RunRecorder: Send {
 
 ### 3.1 `eval.json` 存储配置（`storage` 字段）
 
-`eval.json` 通过可选顶层 `storage` 字段指定事实存储后端（省略时默认 `memory`，`deny_unknown_fields` 强校验）：
+`eval.json` 通过可选顶层 `storage` 字段指定事实存储后端（省略时默认 `memory`，忽略未知扩展字段并校验必填与路径边界）：
 
 ```json
 // 1. 默认内存（可省略整个 storage 字段，或显式声明，max_run_bytes 可选，默认 1 GiB）

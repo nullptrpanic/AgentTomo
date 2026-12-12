@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::{fs, io, net::SocketAddr, path::Path, sync::Arc};
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct FileConfig {
     listen: String,
     image: String,

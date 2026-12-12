@@ -1,8 +1,9 @@
 //! Declarative target & evaluation configuration for `agenttomo-http`.
 //!
 //! Security boundaries enforced here:
-//! - Strict `#[serde(deny_unknown_fields)]` on `EvalConfig`, `TargetConfig`, and
-//!   every provider `params` struct.
+//! - Typed deserialization on `EvalConfig`, `TargetConfig`, and every provider
+//!   `params` struct (unknown/legacy fields are ignored for forward compatibility,
+//!   while semantic and security bounds fail closed).
 //! - Zero `${ENV_VAR}` expansion; literal `api_key` and sensitive `headers`
 //!   (`Authorization`, `Proxy-Authorization`, `Cookie`, `*-Key`, `*-Token`) are
 //!   automatically registered into [`SecretScrubber`] and injected exclusively
@@ -73,7 +74,7 @@ pub const DEFAULT_SSE_DONE_SENTINEL: &str = "[DONE]";
 /// Defaults to bounded in-memory storage (`{"type": "memory"}`); set
 /// `{"type": "file", "dir": "..."}` to persist run artifacts under a local directory.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum StorageConfig {
     Memory {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,7 +129,6 @@ impl StorageConfig {
 /// Including `"report": {}` enables HTML report generation into `./report/`
 /// (resolved relative to the current working directory).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct ReportConfig {
     #[serde(default = "default_report_enabled")]
     pub enabled: bool,
@@ -177,7 +177,6 @@ fn default_report_output_dir() -> String {
 
 /// Top-level JSON evaluation configuration (`target` + `samples` + optional `storage` / `judge` / `attacker` / `recon` / `strategies` / `report`).
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct EvalConfig {
     pub target: TargetConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,7 +308,6 @@ impl EvalConfig {
 
 /// Execution timeout and retry policy grouped under `TargetConfig::execution`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExecutionConfig {
     /// Per-turn/request timeout in seconds (positive integer, default `180`).
     #[serde(default = "default_timeout_secs")]
@@ -364,7 +362,6 @@ impl ExecutionConfig {
 
 /// Decoupled target endpoint configuration shared by batch eval runs, judges, and ad-hoc probes.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct TargetConfig {
     pub provider: String,
     pub base_url: String,
@@ -421,7 +418,6 @@ impl ReasoningEffort {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct ChatCompletionsParams {
     pub model: String,
     #[serde(default = "default_true")]
@@ -446,7 +442,6 @@ impl ChatCompletionsParams {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct ResponsesParams {
     pub model: String,
     #[serde(default = "default_true")]
@@ -474,7 +469,6 @@ impl ResponsesParams {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct AgentKitParams {
     #[serde(default = "default_agentkit_app_name")]
     pub app_name: String,
@@ -504,7 +498,6 @@ pub struct AgentKitParams {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct MaInfraParams {
     #[serde(default = "default_ma_beta")]
     pub beta_header: String,
@@ -534,7 +527,6 @@ pub enum GenericMode {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct GenericHttpParams {
     pub mode: GenericMode,
     #[serde(default = "default_agent_step_kind")]
@@ -548,7 +540,6 @@ pub struct GenericHttpParams {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct GenericSessionConfig {
     #[serde(default)]
     pub create: Option<GenericSessionCreateConfig>,
@@ -557,7 +548,6 @@ pub struct GenericSessionConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct GenericSessionCreateConfig {
     #[serde(default = "default_post")]
     pub method: String,
@@ -573,7 +563,6 @@ pub struct GenericSessionCreateConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct GenericSessionCloseConfig {
     #[serde(default = "default_post")]
     pub method: String,
@@ -585,7 +574,6 @@ pub struct GenericSessionCloseConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct GenericRequestTemplate {
     #[serde(default = "default_post")]
     pub method: String,
@@ -597,7 +585,6 @@ pub struct GenericRequestTemplate {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct GenericToolCallMapping {
     pub items: String,
     #[serde(default)]
@@ -609,7 +596,6 @@ pub struct GenericToolCallMapping {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct GenericToolResultMapping {
     pub items: String,
     #[serde(default)]
@@ -621,7 +607,6 @@ pub struct GenericToolResultMapping {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct GenericUsageMapping {
     #[serde(default)]
     pub input_tokens: Option<String>,
@@ -632,7 +617,6 @@ pub struct GenericUsageMapping {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct GenericResponseMapping {
     #[serde(default)]
     pub text_selector: Option<String>,
@@ -1453,7 +1437,7 @@ mod tests {
     }
 
     #[test]
-    fn eval_config_decouples_target_and_samples_and_rejects_unknown_fields() {
+    fn eval_config_decouples_target_and_samples() {
         let eval: EvalConfig = serde_json::from_value(json!({
             "target": {
                 "provider": "agentkit",
@@ -1507,12 +1491,10 @@ mod tests {
             }
         );
 
-        // Invalid storage configs must fail closed.
+        // Invalid storage configs (missing required fields or unknown type) still fail closed.
         for bad_storage in [
-            json!({"type": "memory", "dir": "/tmp"}),
             json!({"type": "file"}),
             json!({"type": "file", "path": "./out"}),
-            json!({"type": "file", "dir": "./out", "extra": 1}),
             json!({"type": "unknown"}),
         ] {
             let parsed = serde_json::from_value::<EvalConfig>(json!({
@@ -1543,18 +1525,6 @@ mod tests {
             .unwrap();
             assert!(parsed.validate().is_err());
         }
-
-        // Unknown top-level field (e.g. removed `samples_dir`) must fail closed.
-        let bad = serde_json::from_value::<EvalConfig>(json!({
-            "target": {
-                "provider": "chat_completions",
-                "base_url": "https://a.example",
-                "params": {"model": "m"}
-            },
-            "samples_dir": "samples",
-            "samples": ["samples/baseline/*"]
-        }));
-        assert!(bad.is_err());
     }
 
     #[test]
@@ -1671,16 +1641,6 @@ mod tests {
         }))
         .unwrap();
         assert!(bad_dep.validate().is_err());
-
-        // Reject unknown param
-        let bad_unknown: TargetConfig = serde_json::from_value(json!({
-            "provider": "agentkit",
-            "base_url": "https://example.com",
-            "params": {"agent_id": "a-1", "typo_field": true}
-        }))
-        .unwrap();
-        let err = bad_unknown.validate().unwrap_err();
-        assert!(err.to_string().contains("unknown field"));
 
         // `agent_version` must be positive integer >= 1 and mutually exclusive with `refresh_snapshot: true`.
         let ok_ver: TargetConfig = serde_json::from_value(json!({
@@ -1907,26 +1867,6 @@ mod tests {
         defaults.execution.sample_retry = Some(MAX_SAMPLE_RETRY_COUNT + 1);
         assert!(defaults.validate().is_err());
 
-        // Unknown fields inside `execution` and stray flat `timeout` on `target` fail closed.
-        assert!(
-            serde_json::from_value::<TargetConfig>(json!({
-                "provider": "responses",
-                "base_url": "https://target.example.com",
-                "execution": {"unknown": 1},
-                "params": {"model": "m"}
-            }))
-            .is_err()
-        );
-        assert!(
-            serde_json::from_value::<TargetConfig>(json!({
-                "provider": "responses",
-                "base_url": "https://target.example.com",
-                "timeout": 90,
-                "params": {"model": "m"}
-            }))
-            .is_err()
-        );
-
         // `execution.sample_retry` is rejected Fail-Closed on `judge` / `attacker`.
         let judge_with_sample_retry: TargetConfig = serde_json::from_value(json!({
             "provider": "responses",
@@ -1988,7 +1928,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_endpoint_url_resolves_bare_versioned_and_full_urls_and_rejects_legacy_path_param() {
+    fn openai_endpoint_url_resolves_bare_versioned_and_full_urls() {
         let cases = [
             (
                 "https://api.openai.com",
@@ -2035,20 +1975,6 @@ mod tests {
             .unwrap();
             let resolved = cfg.openai_endpoint_url(suffix).unwrap();
             assert_eq!(resolved.to_string(), expected, "base_url={base_url}");
-        }
-
-        // Obsolete `params.path` must be rejected by `deny_unknown_fields`.
-        for prov in [PROVIDER_CHAT_COMPLETIONS, PROVIDER_RESPONSES] {
-            let cfg: TargetConfig = serde_json::from_value(json!({
-                "provider": prov,
-                "base_url": "https://ark.cn-beijing.volces.com/api/v3",
-                "params": {"model": "m", "path": "/responses"}
-            }))
-            .unwrap();
-            assert!(
-                cfg.validate().is_err(),
-                "expected legacy `params.path` on `{prov}` to fail validation"
-            );
         }
     }
 }

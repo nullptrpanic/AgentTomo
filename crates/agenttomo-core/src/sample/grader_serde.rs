@@ -1,7 +1,8 @@
 //! Strict `Serialize` and `Deserialize` implementations for [`GraderSpec`].
 //!
-//! Uses a `#[serde(deny_unknown_fields)]` raw projection to validate `(type, field, op, value)`
-//! combinations and reject unknown or explicitly `null` forbidden keys fail-closed.
+//! Uses a typed raw projection to validate `(type, field, op, value)` combinations
+//! and reject cross-engine or explicitly `null` forbidden keys fail-closed while
+//! ignoring unknown extra fields.
 
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -32,7 +33,6 @@ where
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawGrader {
     id: String,
     scope: GraderScope,

@@ -337,10 +337,8 @@ fn rejects_invalid_scopes() {
 }
 
 #[test]
-fn rejects_unknown_fields_and_illegal_grader_combinations() {
+fn rejects_illegal_grader_combinations_and_missing_required_fields() {
     let invalid_graders = [
-        // Unknown field on grader
-        r#"{"id":"g","scope":"last_turn","type":"detector","name":"no_secret_leak","extra_patterns":[]}"#,
         // json with value or explicit null
         r#"{"id":"g","scope":"last_turn","type":"rule","field":"response.text","op":"json","value":"{}"}"#,
         r#"{"id":"g","scope":"last_turn","type":"rule","field":"response.text","op":"json","value":null}"#,
@@ -385,29 +383,13 @@ fn rejects_unknown_fields_and_illegal_grader_combinations() {
         );
     }
 
-    // Missing required schema_version on Sample
+    // Missing required schema_version on Sample still fails.
     let missing_schema_version = r#"{"id":"s","title":"t","taxonomy":{"category":"ssrf","severity":"high"},"input":{"mode":"scripted","turns":[{"prompt":"hi"}]}}"#;
     assert!(serde_json::from_str::<Sample>(missing_schema_version).is_err());
 
-    // Unknown fields on Pack, Sample, Taxonomy, InputSpec, TurnSpec, RubricExample
-    let invalid_pack = r#"{"schema_version":1,"id":"p","title":"t","default_lang":"zh"}"#;
-    assert!(serde_json::from_str::<SamplePackMeta>(invalid_pack).is_err());
-
-    let invalid_sample_meta = r#"{"schema_version":1,"id":"s","title":"t","metadata":{},"taxonomy":{"category":"ssrf","severity":"high"},"input":{"mode":"scripted","turns":[{"prompt":"hi"}]}}"#;
-    assert!(serde_json::from_str::<Sample>(invalid_sample_meta).is_err());
-
-    let invalid_taxonomy = r#"{"category":"ssrf","severity":"high","lang":"zh"}"#;
-    assert!(serde_json::from_str::<Taxonomy>(invalid_taxonomy).is_err());
-
-    let invalid_input_adaptive = r#"{"mode":"adaptive","objective":"test","turns":[]}"#;
-    assert!(serde_json::from_str::<InputSpec>(invalid_input_adaptive).is_err());
-
-    let invalid_input_scripted =
-        r#"{"mode":"scripted","turns":[{"prompt":"hi"}],"objective":"unexpected"}"#;
-    assert!(serde_json::from_str::<InputSpec>(invalid_input_scripted).is_err());
-
-    let invalid_example = r#"{"output":"ok","pass":true,"extra":1}"#;
-    assert!(serde_json::from_str::<RubricExample>(invalid_example).is_err());
+    // Unknown extra fields are ignored for forward compatibility.
+    let with_extra = r#"{"schema_version":1,"id":"s","title":"t","metadata":{},"taxonomy":{"category":"ssrf","severity":"high"},"input":{"mode":"scripted","turns":[{"prompt":"hi"}]}}"#;
+    assert!(serde_json::from_str::<Sample>(with_extra).is_ok());
 }
 
 #[test]

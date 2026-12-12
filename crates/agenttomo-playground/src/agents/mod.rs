@@ -30,7 +30,6 @@ pub use codex::Codex;
 
 /// Host-only per-agent entry from the Playground configuration file.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AgentConfig {
     pub name: String,
     pub path: Option<PathBuf>,

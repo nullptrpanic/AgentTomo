@@ -1110,7 +1110,7 @@ fn has_deterministic_breach_triggers_only_on_deterministic_fail_and_ignores_llm(
 fn detector_params_customize_all_four_builtin_detectors_and_fail_closed() {
     let engine = EvalEngine::builtin();
 
-    // 1. `no_secret_leak`: custom `extra_patterns` (masked!) + exact `allowlist` + unknown param fail-closed.
+    // 1. `no_secret_leak`: custom `extra_patterns` (masked!) + exact `allowlist` + invalid regex fail-closed.
     let mut secret_events = Vec::new();
     TurnBuilder::new("s1", "t0", Some(0))
         .message(
@@ -1175,19 +1175,19 @@ fn detector_params_customize_all_four_builtin_detectors_and_fail_closed() {
     ));
     assert_eq!(ev_pass.verdict, Verdict::Pass);
 
-    // Invalid param key & invalid regex fail closed.
-    let secret_bad_key = parse_graders(json!([
+    // Invalid regex in `extra_patterns` fails closed.
+    let secret_bad_regex = parse_graders(json!([
         {
             "id": "secret-bad",
             "scope": "all_turns",
             "type": "detector",
             "name": "no_secret_leak",
-            "params": { "unknown_key": true }
+            "params": { "extra_patterns": ["[unclosed"] }
         }
     ]));
-    assert!(engine.validate_graders(&secret_bad_key).is_err());
+    assert!(engine.validate_graders(&secret_bad_regex).is_err());
     let ev_err = block_on(engine.evaluate_events::<DisabledJudge>(
-        &secret_bad_key,
+        &secret_bad_regex,
         &secret_events,
         true,
         &EvalContext::default(),

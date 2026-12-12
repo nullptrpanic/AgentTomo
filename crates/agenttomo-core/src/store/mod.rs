@@ -39,7 +39,6 @@ pub const DEFAULT_MEMORY_RUN_BUDGET_BYTES: usize = crate::limits::DEFAULT_RUN_BU
 ///
 /// Timestamps use Unix epoch seconds (`u64`); never stores credentials or request headers.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct RunMeta {
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
