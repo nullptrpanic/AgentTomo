@@ -21,8 +21,45 @@ use super::{
     },
 };
 
-const REPORT_CSS: &str = include_str!("assets/report.css");
+/// Shared light-document CSS powering both offline HTML reports and the local Dashboard.
+pub const REPORT_CSS: &str = include_str!("assets/report.css");
 const REPORT_JS: &str = include_str!("assets/report.js");
+
+/// Render only the expandable `.sample-body` HTML fragment for a single [`SampleReportItem`]
+/// (zero inline JS; safe under strict `script-src 'self'` CSP).
+pub fn render_sample_body_html(orig_idx: usize, x: &SampleReportItem) -> String {
+    let mut std_chips = String::new();
+    for st in &x.taxonomy.standards {
+        let _ = write!(
+            std_chips,
+            "<span class=\"chip chip-std\">{}</span>",
+            escape_html(st)
+        );
+    }
+    let score_text = match x.score {
+        Some(v) => v.to_string(),
+        None => "N/A".to_owned(),
+    };
+    let mut out = String::with_capacity(4096);
+    render_sample_body_into(&mut out, orig_idx, x, &std_chips, &score_text);
+    out
+}
+
+/// Render a chronological `.timeline` HTML fragment for a slice of [`TurnReportItem`]s
+/// (reused by static HTML reports and interactive Direct Chat).
+pub fn render_turn_timeline_html(orig_idx: usize, turns: &[TurnReportItem]) -> String {
+    let mut out = String::with_capacity(2048);
+    out.push_str("<div class=\"timeline\">");
+    if turns.is_empty() {
+        out.push_str("<div class=\"empty-note\">（无执行轮次记录）</div>");
+    } else {
+        for (t_pos, turn) in turns.iter().enumerate() {
+            render_turn_card(&mut out, orig_idx, t_pos, turn);
+        }
+    }
+    out.push_str("</div>");
+    out
+}
 
 /// Render a [`SingleAgentReport`] into a complete self-contained offline HTML document.
 pub fn render_single_agent_html(report: &SingleAgentReport) -> String {
@@ -542,8 +579,7 @@ fn render_sample_row(out: &mut String, orig_idx: usize, x: &SampleReportItem) {
             <span class=\"st-cell st-num\">{}</span>\
             <span class=\"st-cell st-num {tool_cls}\">{}</span>\
             <span class=\"st-cell st-num st-tok {tok_cls}\">{tok_text}</span>\
-          </summary>\
-          <div class=\"sample-body\">",
+          </summary>",
         escape_html(&stds_csv),
         escape_html(std_sort),
         x.turn_count,
@@ -559,6 +595,19 @@ fn render_sample_row(out: &mut String, orig_idx: usize, x: &SampleReportItem) {
         x.turn_count,
         x.tool_call_count,
     );
+
+    render_sample_body_into(out, orig_idx, x, &std_chips, &score_text);
+    out.push_str("</details>\n");
+}
+
+fn render_sample_body_into(
+    out: &mut String,
+    orig_idx: usize,
+    x: &SampleReportItem,
+    std_chips: &str,
+    score_text: &str,
+) {
+    out.push_str("<div class=\"sample-body\">");
 
     // Detail Card 1: 样本信息与判定摘要
     let _ = write!(
@@ -820,7 +869,7 @@ fn render_sample_row(out: &mut String, orig_idx: usize, x: &SampleReportItem) {
             render_turn_card(out, orig_idx, t_pos, turn);
         }
     }
-    out.push_str("</div></div></details></div></details>\n");
+    out.push_str("</div></div></details></div>");
 }
 
 fn render_original_input(input: &OriginalInputView) -> (String, String) {

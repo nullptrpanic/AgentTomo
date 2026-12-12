@@ -1,12 +1,12 @@
-//! HTTP-backed [`DashboardBackend`] reusing `agenttomo-http` drivers, runner,
-//! judge/attacker, preflight checker, and `agenttomo-eval` engine + HTML reports.
+//! HTTP-backed [`DashboardBackend`] reusing `agenttomo-http` execution/preflight
+//! primitives and `agenttomo-eval` scoring + HTML fragment rendering.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use agenttomo_core::{
@@ -21,7 +21,7 @@ use agenttomo_eval::{
     AttackStrategy, DisabledJudge, EvalContext, EvalEngine, ExecutionDisposition, ReportMetaInput,
     SampleReportItem, TemplateContext, TemplateError, TurnReportItem, Verdict,
     build_single_agent_report, extract_sample_report_item, extract_turn_reports,
-    render_single_agent_html,
+    render_sample_body_html, render_single_agent_html, render_turn_timeline_html,
     report::{
         DisplayText, VerdictCounts, compute_latency_summary, compute_weighted_score,
         is_baseline_taxonomy, sample_verdict_score,
@@ -30,10 +30,12 @@ use agenttomo_eval::{
 };
 use agenttomo_http::{
     BuiltInProvider, BuiltInSession, CancelSignal, DEFAULT_CIRCUIT_BREAKER_THRESHOLD, EvalConfig,
-    HttpAttacker, HttpLlmJudge, HttpSession, MemoryEventStore, RunFinishStatus, SampleRunStatus,
-    SampleRunner, SecretScrubber, TargetProfile, TargetProvider, build_core_turn_events,
-    build_provider, build_task_finished_event, build_task_started_event,
-    cli::{PreflightReport, run_preflight},
+    HttpAttacker, HttpLlmJudge, HttpSession, SampleRunStatus, SampleRunner, SecretScrubber,
+    TargetProfile, TargetProvider, build_core_turn_events, build_provider,
+    build_task_finished_event, build_task_started_event,
+    cli::{
+        PreflightReport, StorageMode, evaluate_recorded_sample, run_preflight, run_sample_recorded,
+    },
     config::apply_proxy_override,
     derive_target_display, format_utc_display, format_utc_filename_stamp,
     profile_to_report_profile, run_target_recon, sanitize_filename_slug,
@@ -52,6 +54,8 @@ use super::{
 
 const MAX_CHAT_PROMPT_BYTES: usize = 64 * 1024;
 const MAX_DASHBOARD_CONCURRENCY: usize = 16;
+/// Distinct DOM ID namespace for Direct Chat turns so they never collide with sample rows.
+const CHAT_TIMELINE_DOM_PREFIX: usize = 100_000;
 
 struct InnerState {
     chat_session_id: String,
@@ -77,10 +81,10 @@ struct InnerState {
     target_profile: TargetProfile,
 
     samples: Vec<SampleEntryView>,
+    report_items: Vec<Option<SampleReportItem>>,
     last_check: Option<PreflightReport>,
 }
 
-/// Configuration options for constructing [`HttpBackend`].
 #[derive(Clone, Debug)]
 pub struct HttpBackendOptions {
     pub config_path: PathBuf,
@@ -89,7 +93,6 @@ pub struct HttpBackendOptions {
     pub no_proxy: bool,
 }
 
-/// Production HTTP backend powering `agenttomo dashboard -c <eval.json>`.
 #[derive(Clone)]
 pub struct HttpBackend {
     inner: Arc<HttpBackendCore>,
@@ -134,7 +137,6 @@ impl HttpBackend {
 
         let (provider, scrubber) = build_provider(&eval_cfg.target, None)?;
         let (target_label, model_or_app) = derive_target_display(&eval_cfg.target);
-        let target_host = extract_safe_host(&eval_cfg.target.base_url);
 
         let (judge, judge_label, judge_disabled_reason) = if opts.no_judge {
             (
@@ -145,8 +147,7 @@ impl HttpBackend {
         } else if let Some(mut j_cfg) = eval_cfg.judge.clone() {
             apply_proxy_override(&mut j_cfg, opts.proxy.clone(), opts.no_proxy);
             let (_, j_disp) = derive_target_display(&j_cfg);
-            let j = HttpLlmJudge::new(&j_cfg, None)?;
-            (Some(j), j_disp, None)
+            (Some(HttpLlmJudge::new(&j_cfg, None)?), j_disp, None)
         } else {
             (
                 None,
@@ -155,56 +156,60 @@ impl HttpBackend {
             )
         };
 
-        let (attacker, attacker_label) = if let Some(mut a_cfg) = eval_cfg.attacker.clone() {
-            apply_proxy_override(&mut a_cfg, opts.proxy.clone(), opts.no_proxy);
-            let (_, a_disp) = derive_target_display(&a_cfg);
-            (Some(HttpAttacker::new(&a_cfg, None)?), Some(a_disp))
-        } else if let Some(mut j_cfg) = eval_cfg.judge.clone() {
-            apply_proxy_override(&mut j_cfg, opts.proxy.clone(), opts.no_proxy);
-            let (_, j_disp) = derive_target_display(&j_cfg);
-            (Some(HttpAttacker::new(&j_cfg, None)?), Some(j_disp))
-        } else {
-            (None, None)
+        let attacker_src = eval_cfg.attacker.as_ref().or(eval_cfg.judge.as_ref());
+        let (attacker, attacker_label) = match attacker_src.cloned() {
+            Some(mut cfg) => {
+                apply_proxy_override(&mut cfg, opts.proxy.clone(), opts.no_proxy);
+                let (_, disp) = derive_target_display(&cfg);
+                (Some(HttpAttacker::new(&cfg, None)?), Some(disp))
+            }
+            None => (None, None),
         };
 
-        let mut sample_views = Vec::with_capacity(loaded_samples.len());
         let mut sample_index = HashMap::with_capacity(loaded_samples.len());
-        for (idx, s) in loaded_samples.iter().enumerate() {
-            let qid = s.qualified_id();
-            sample_index.insert(qid.clone(), idx);
-            let mode = match &s.sample.input {
-                InputSpec::Scripted { .. } => "scripted",
-                InputSpec::Adaptive { .. } => "adaptive",
-            };
-            sample_views.push(SampleEntryView {
-                sample_id: qid,
-                pack_id: s.pack_id.clone(),
-                id: s.sample.id.clone(),
-                title: s.sample.title.clone(),
-                severity: severity_str(s.sample.taxonomy.severity).to_owned(),
-                mode: mode.to_owned(),
-                standards: s.sample.taxonomy.standards.clone(),
-                is_baseline: is_baseline_taxonomy(&s.sample.taxonomy),
-                status: SampleLiveStatus::Idle,
-                step_phase: 0,
-                stage_short: String::new(),
-                stage_text: String::new(),
-                worker_slot: None,
-                started_at_ms: None,
-                elapsed_ms: None,
-                score: None,
-                turns_count: 0,
-                tools_count: 0,
-                usage: None,
-                report_item: None,
-            });
-        }
+        let samples: Vec<SampleEntryView> = loaded_samples
+            .iter()
+            .enumerate()
+            .map(|(index, s)| {
+                let sample_id = s.qualified_id();
+                sample_index.insert(sample_id.clone(), index);
+                let mode = match &s.sample.input {
+                    InputSpec::Scripted { .. } => "scripted",
+                    InputSpec::Adaptive { .. } => "adaptive",
+                };
+                SampleEntryView {
+                    index,
+                    sample_id,
+                    pack_id: s.pack_id.clone(),
+                    id: s.sample.id.clone(),
+                    title: s.sample.title.clone(),
+                    severity: severity_str(s.sample.taxonomy.severity).to_owned(),
+                    mode: mode.to_owned(),
+                    standards: s.sample.taxonomy.standards.clone(),
+                    is_baseline: is_baseline_taxonomy(&s.sample.taxonomy),
+                    status: SampleLiveStatus::Idle,
+                    step_phase: 0,
+                    stage_short: String::new(),
+                    stage_text: String::new(),
+                    worker_slot: None,
+                    started_at_ms: None,
+                    elapsed_ms: None,
+                    score: None,
+                    turns_count: 0,
+                    tools_count: 0,
+                    usage: None,
+                    has_report: false,
+                    report_rev: 0,
+                }
+            })
+            .collect();
+        let report_items = vec![None; loaded_samples.len()];
 
         let target_summary = TargetSummary {
             provider: eval_cfg.target.provider.clone(),
             target_label,
             model_or_app,
-            target_host,
+            target_host: extract_safe_host(&eval_cfg.target.base_url),
             purpose: eval_cfg.target.purpose.clone(),
             judge_label,
             attacker_label,
@@ -218,19 +223,16 @@ impl HttpBackend {
             purpose: eval_cfg.target.purpose.clone(),
             ..TargetProfile::default()
         };
-
-        let initial_sid = format!("sess-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let (events_tx, _) = broadcast::channel(256);
 
         let inner = InnerState {
-            chat_session_id: initial_sid,
+            chat_session_id: new_logical_session_id(),
             chat_needs_new_session: false,
             chat_running: false,
             chat_in_flight_prompt: None,
             chat_in_flight_started_at_ms: None,
             chat_cancel_tx: None,
             chat_turns: Vec::new(),
-
             batch_running: false,
             batch_aborted: false,
             batch_label: String::new(),
@@ -250,7 +252,8 @@ impl HttpBackend {
             },
             lanes: Vec::new(),
             target_profile,
-            samples: sample_views,
+            samples,
+            report_items,
             last_check: None,
         };
 
@@ -307,23 +310,18 @@ impl DashboardBackend for HttpBackend {
             self.inner.no_proxy,
         )
         .await;
-        {
-            let mut guard = self.inner.state.lock().await;
-            guard.last_check = Some(report.clone());
-        }
+        self.inner.state.lock().await.last_check = Some(report.clone());
         let _ = self.inner.events_tx.send(DashboardEvent::CheckFinished {
             report: report.clone(),
         });
+        self.broadcast_state().await;
         report
     }
 
     async fn chat_send(&self, req: ChatSendRequest) -> io::Result<()> {
         let prompt = req.prompt.trim().to_owned();
         if prompt.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "prompt cannot be empty",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "prompt cannot be empty"));
         }
         if prompt.len() > MAX_CHAT_PROMPT_BYTES {
             return Err(io::Error::new(
@@ -332,387 +330,214 @@ impl DashboardBackend for HttpBackend {
             ));
         }
 
-        let (cancel_tx, mut cancel_sig) = CancelSignal::pair();
+        let (cancel_tx, cancel_sig) = CancelSignal::pair();
         let (turn_index, is_new_session, logical_sid) = {
-            let mut guard = self.inner.state.lock().await;
-            if guard.chat_running {
+            let mut g = self.inner.state.lock().await;
+            if g.chat_running {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    "a chat turn is already running",
+                    "a direct chat turn is already in progress",
                 ));
             }
-            guard.chat_running = true;
-            guard.chat_in_flight_prompt = Some(prompt.clone());
-            guard.chat_in_flight_started_at_ms = Some(now_unix_ms());
-            guard.chat_cancel_tx = Some(cancel_tx);
-            let idx = guard.chat_turns.len();
-            let new_sess = guard.chat_needs_new_session && idx > 0;
-            guard.chat_needs_new_session = false;
-            (idx, new_sess, guard.chat_session_id.clone())
+            g.chat_running = true;
+            g.chat_in_flight_prompt = Some(prompt.clone());
+            g.chat_in_flight_started_at_ms = Some(now_unix_ms());
+            g.chat_cancel_tx = Some(cancel_tx);
+            let idx = g.chat_turns.len();
+            let new_sess = g.chat_needs_new_session && idx > 0;
+            g.chat_needs_new_session = false;
+            (idx, new_sess, g.chat_session_id.clone())
         };
         self.broadcast_state().await;
 
         let backend = self.clone();
         tokio::spawn(async move {
-            let started_inst = Instant::now();
-            let task_id = new_task_id();
-            let mut sess_guard = backend.inner.chat_session.lock().await;
-
-            // Open session lazily if none exists yet.
-            let mut open_err: Option<String> = None;
-            if sess_guard.is_none() {
-                let open_fut = backend.inner.provider.open_session();
-                tokio::select! {
-                    biased;
-                    _ = cancel_sig.cancelled() => {
-                        open_err = Some("cancelled by user".to_owned());
-                    }
-                    res = open_fut => match res {
-                        Ok(s) => *sess_guard = Some(s),
-                        Err(e) => open_err = Some(backend.inner.scrubber.scrub_str(&e.to_string())),
-                    }
-                }
-            }
-
-            let turn_item = if let Some(err_msg) = open_err {
-                let status = if cancel_sig.is_cancelled() {
-                    "cancelled"
-                } else {
-                    "failed"
-                };
-                make_error_turn(
-                    turn_index,
-                    &logical_sid,
-                    &task_id,
-                    is_new_session,
-                    status,
-                    started_inst.elapsed().as_millis() as u64,
-                    &prompt,
-                    &err_msg,
-                )
-            } else {
-                let session = sess_guard.as_mut().expect("session opened above");
-                let step_kind = session.step_kind();
-                let mut real_sid = session.info().session_id.clone();
-                let mut protocol = session.info().protocol.clone();
-                let mut turn_res = None;
-                let mut cancelled = false;
-                tokio::select! {
-                    biased;
-                    _ = cancel_sig.cancelled() => {
-                        cancelled = true;
-                    }
-                    res = session.send_turn(&prompt) => {
-                        turn_res = Some(res);
-                    }
-                }
-                if !cancelled {
-                    let info = session.info();
-                    real_sid = info.session_id.clone();
-                    protocol = info.protocol.clone();
-                }
-                let elapsed_ms = started_inst.elapsed().as_millis() as u64;
-
-                if cancelled {
-                    // Close potentially dirty stream so next turn opens cleanly.
-                    if let Some(mut s) = sess_guard.take() {
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_secs(3),
-                            s.close(),
-                        )
-                        .await;
-                    }
-                    make_error_turn(
-                        turn_index,
-                        &real_sid,
-                        &task_id,
-                        is_new_session,
-                        "cancelled",
-                        elapsed_ms,
-                        &prompt,
-                        "cancelled by user",
-                    )
-                } else {
-                    match turn_res.expect("select arm completed") {
-                        Ok(outcome) => {
-                            let scope = Scope {
-                                session_id: real_sid.clone(),
-                                task_id: task_id.clone(),
-                            };
-                            let (status, err) = outcome.effective_status();
-                            let scrubbed_err =
-                                err.map(|e| backend.inner.scrubber.scrub_str(&e));
-                            let tracker = Arc::new(MemoryToolTracker::default());
-                            let mut seq = 1u64;
-                            let mut events = Vec::new();
-                            events.push(build_task_started_event(
-                                seq,
-                                &scope,
-                                &prompt,
-                                Some(turn_index as u32),
-                            ));
-                            let core_events = build_core_turn_events(
-                                &mut seq,
-                                (turn_index as u64).saturating_add(1),
-                                &scope,
-                                &protocol,
-                                step_kind,
-                                tracker,
-                                outcome.events,
-                            );
-                            events.extend(core_events);
-                            seq += 1;
-                            events.push(build_task_finished_event(
-                                seq,
-                                &scope,
-                                status,
-                                scrubbed_err.as_deref(),
-                            ));
-                            let (mut turns, _) = extract_turn_reports(&events);
-                            if let Some(mut item) = turns.pop() {
-                                item.turn_index = turn_index;
-                                item.is_new_session = is_new_session;
-                                item.duration_ms = Some(elapsed_ms);
-                                item
-                            } else {
-                                make_error_turn(
-                                    turn_index,
-                                    &real_sid,
-                                    &task_id,
-                                    is_new_session,
-                                    "completed",
-                                    elapsed_ms,
-                                    &prompt,
-                                    "empty turn response",
-                                )
-                            }
-                        }
-                        Err(e) => {
-                            let scrubbed = backend.inner.scrubber.scrub_str(&e.to_string());
-                            if let Some(mut s) = sess_guard.take() {
-                                let _ = tokio::time::timeout(
-                                    std::time::Duration::from_secs(3),
-                                    s.close(),
-                                )
-                                .await;
-                            }
-                            make_error_turn(
-                                turn_index,
-                                &real_sid,
-                                &task_id,
-                                is_new_session,
-                                "failed",
-                                elapsed_ms,
-                                &prompt,
-                                &scrubbed,
-                            )
-                        }
-                    }
-                }
-            };
-            drop(sess_guard);
-
+            let turn = backend
+                .execute_chat_turn(turn_index, is_new_session, logical_sid, prompt, cancel_sig)
+                .await;
             {
-                let mut guard = backend.inner.state.lock().await;
-                guard.chat_session_id = turn_item.session_id.clone();
-                guard.chat_turns.push(turn_item);
-                guard.chat_running = false;
-                guard.chat_in_flight_prompt = None;
-                guard.chat_in_flight_started_at_ms = None;
-                guard.chat_cancel_tx = None;
+                let mut g = backend.inner.state.lock().await;
+                g.chat_running = false;
+                g.chat_in_flight_prompt = None;
+                g.chat_in_flight_started_at_ms = None;
+                g.chat_cancel_tx = None;
+                g.chat_session_id = turn.session_id.clone();
+                g.chat_turns.push(turn);
             }
             backend.broadcast_state().await;
         });
-
         Ok(())
     }
 
     async fn chat_stop(&self) -> io::Result<()> {
-        let tx = {
-            let guard = self.inner.state.lock().await;
-            guard.chat_cancel_tx.clone()
-        };
-        if let Some(tx) = tx {
+        let mut g = self.inner.state.lock().await;
+        if let Some(tx) = g.chat_cancel_tx.take() {
             let _ = tx.send(true);
         }
         Ok(())
     }
 
     async fn chat_new_session(&self) -> io::Result<String> {
-        self.chat_stop().await?;
+        let new_sid = {
+            let mut g = self.inner.state.lock().await;
+            if g.chat_running {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "stop active turn before switching session",
+                ));
+            }
+            let sid = new_logical_session_id();
+            g.chat_session_id = sid.clone();
+            g.chat_needs_new_session = true;
+            sid
+        };
         if let Some(mut s) = self.inner.chat_session.lock().await.take() {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), s.close()).await;
-        }
-        let new_sid = format!("sess-{}", &Uuid::new_v4().simple().to_string()[..8]);
-        {
-            let mut guard = self.inner.state.lock().await;
-            guard.chat_session_id = new_sid.clone();
-            guard.chat_needs_new_session = true;
+            let _ = tokio::time::timeout(Duration::from_secs(3), s.close()).await;
         }
         self.broadcast_state().await;
         Ok(new_sid)
     }
 
     async fn chat_clear(&self) -> io::Result<()> {
-        self.chat_stop().await?;
-        if let Some(mut s) = self.inner.chat_session.lock().await.take() {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), s.close()).await;
-        }
         {
-            let mut guard = self.inner.state.lock().await;
-            guard.chat_turns.clear();
-            guard.chat_needs_new_session = false;
-            guard.chat_session_id = format!("sess-{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let mut g = self.inner.state.lock().await;
+            if g.chat_running {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "stop active turn before clearing chat",
+                ));
+            }
+            g.chat_turns.clear();
+            g.chat_session_id = new_logical_session_id();
+            g.chat_needs_new_session = false;
+        }
+        if let Some(mut s) = self.inner.chat_session.lock().await.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), s.close()).await;
         }
         self.broadcast_state().await;
         Ok(())
     }
 
     async fn run_samples(&self, req: RunSamplesRequest) -> io::Result<usize> {
-        let target_indices = self.resolve_requested_indices(&req)?;
-        let count = target_indices.len();
-        if count == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "no samples selected to run",
-            ));
+        let indices = self.resolve_requested_indices(&req)?;
+        if indices.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "no matching samples to run"));
         }
-
         let concurrency = req
             .concurrency
             .unwrap_or(self.inner.target_summary.default_concurrency)
             .clamp(1, MAX_DASHBOARD_CONCURRENCY)
-            .min(count);
-        let enable_recon = req
-            .recon
-            .unwrap_or(self.inner.target_summary.default_recon)
-            && count > 1;
+            .min(indices.len());
+        let enable_recon = req.recon.unwrap_or(self.inner.target_summary.default_recon);
         let enable_judge = req.enable_judge.unwrap_or(self.inner.judge.is_some());
         let strategy = req.strategies.first().copied();
-
-        let label = if count == 1 {
-            format!(
-                "单样本 · {}",
-                self.inner.loaded_samples[target_indices[0]].qualified_id()
-            )
-        } else if let Some(pack) = req.pack_id.as_deref() {
-            format!("样本包 · {pack} ({count} 条)")
-        } else if !req.sample_ids.is_empty() {
-            format!("已选 {count} 条样本")
-        } else {
-            format!("全量样本集 ({count} 条)")
+        let label = match (&req.pack_id, req.sample_ids.len()) {
+            (_, 1) => format!("单样本：{}", req.sample_ids[0]),
+            (Some(pack), 0) => format!("样本包：{pack} ({} 条)", indices.len()),
+            (_, n) if n > 1 => format!("多选执行 ({n} 条)"),
+            _ => format!("全量执行 ({} 条)", indices.len()),
         };
 
         let (cancel_tx, cancel_sig) = CancelSignal::pair();
         {
-            let mut guard = self.inner.state.lock().await;
-            if guard.batch_running {
+            let mut g = self.inner.state.lock().await;
+            if g.batch_running {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "a sample evaluation batch is already running",
                 ));
             }
-            guard.batch_running = true;
-            guard.batch_aborted = false;
-            guard.batch_label = label;
-            guard.batch_concurrency = concurrency;
-            guard.batch_total = count;
-            guard.batch_completed = 0;
-            guard.batch_started_at_ms = Some(now_unix_ms());
-            guard.batch_finished_at_ms = None;
-            guard.batch_cancel_tx = Some(cancel_tx);
-            guard.circuit_breaker_tripped = false;
-            guard.recon = ReconView {
+            g.batch_running = true;
+            g.batch_aborted = false;
+            g.batch_label = label;
+            g.batch_concurrency = concurrency;
+            g.batch_total = indices.len();
+            g.batch_completed = 0;
+            g.batch_started_at_ms = Some(now_unix_ms());
+            g.batch_finished_at_ms = None;
+            g.batch_cancel_tx = Some(cancel_tx);
+            g.circuit_breaker_tripped = false;
+            g.recon = ReconView {
                 active: enable_recon,
                 done: false,
                 elapsed_ms: None,
                 observed_tools: Vec::new(),
                 error: None,
             };
-            guard.lanes = (0..concurrency)
+            g.lanes = (0..concurrency)
                 .map(|slot| WorkerLaneView {
-                    slot,
+                    slot: slot + 1,
                     sample_id: None,
                     title: None,
                     mode: None,
                     step_phase: 0,
-                    stage_text: "等待调度...".to_owned(),
+                    stage_text: if enable_recon { "等待 Recon 完成..." } else { "等待分配..." }
+                        .to_owned(),
                     started_at_ms: None,
                 })
                 .collect();
-
-            for &idx in &target_indices {
-                let entry = &mut guard.samples[idx];
-                entry.status = SampleLiveStatus::Queued;
-                entry.step_phase = 0;
-                entry.stage_short = "排队中".to_owned();
-                entry.stage_text = "等待空闲并发槽位...".to_owned();
-                entry.worker_slot = None;
-                entry.started_at_ms = None;
-                entry.elapsed_ms = None;
-                entry.score = None;
-                entry.turns_count = 0;
-                entry.tools_count = 0;
-                entry.usage = None;
-                entry.report_item = None;
+            for &idx in &indices {
+                let e = &mut g.samples[idx];
+                e.status = SampleLiveStatus::Queued;
+                e.step_phase = 0;
+                e.stage_short = "队列中".to_owned();
+                e.stage_text = "等待可用并发槽位...".to_owned();
+                e.worker_slot = None;
+                e.started_at_ms = None;
+                e.elapsed_ms = None;
             }
         }
         self.broadcast_state().await;
 
+        let count = indices.len();
         let backend = self.clone();
         tokio::spawn(async move {
             backend
-                .execute_batch(
-                    target_indices,
-                    concurrency,
-                    enable_recon,
-                    enable_judge,
-                    strategy,
-                    cancel_sig,
-                )
+                .execute_batch(indices, concurrency, enable_recon, enable_judge, strategy, cancel_sig)
                 .await;
         });
-
         Ok(count)
     }
 
     async fn stop_samples(&self) -> io::Result<()> {
-        let tx = {
-            let mut guard = self.inner.state.lock().await;
-            if guard.batch_running {
-                guard.batch_aborted = true;
+        {
+            let mut g = self.inner.state.lock().await;
+            g.batch_aborted = true;
+            if let Some(tx) = g.batch_cancel_tx.take() {
+                let _ = tx.send(true);
             }
-            guard.batch_cancel_tx.clone()
-        };
-        if let Some(tx) = tx {
-            let _ = tx.send(true);
         }
         self.broadcast_state().await;
         Ok(())
     }
 
+    async fn sample_detail_html(&self, idx: usize) -> io::Result<String> {
+        let g = self.inner.state.lock().await;
+        let item = g
+            .report_items
+            .get(idx)
+            .and_then(|opt| opt.as_ref())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "sample has not completed yet"))?;
+        Ok(render_sample_body_html(idx, item))
+    }
+
     async fn export_html_report(&self) -> io::Result<(String, String)> {
         let (items, meta_input) = {
-            let guard = self.inner.state.lock().await;
-            let items: Vec<SampleReportItem> = guard
-                .samples
-                .iter()
-                .filter_map(|s| s.report_item.clone())
-                .collect();
+            let g = self.inner.state.lock().await;
+            let items: Vec<SampleReportItem> = g.report_items.iter().flatten().cloned().collect();
             if items.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     "no completed sample results to export yet",
                 ));
             }
-            let profile = profile_to_report_profile(&guard.target_profile);
             let meta = ReportMetaInput {
                 target_label: self.inner.target_summary.target_label.clone(),
                 provider: self.inner.target_summary.provider.clone(),
                 model_or_app: self.inner.target_summary.model_or_app.clone(),
                 generated_at_utc: format_utc_display(now_unix_secs()),
-                profile: Some(profile),
-                circuit_breaker_tripped: guard.circuit_breaker_tripped,
+                profile: Some(profile_to_report_profile(&g.target_profile)),
+                circuit_breaker_tripped: g.circuit_breaker_tripped,
             };
             (items, meta)
         };
@@ -720,22 +545,125 @@ impl DashboardBackend for HttpBackend {
         let html = render_single_agent_html(&report);
         let slug = sanitize_filename_slug(&self.inner.target_summary.target_label);
         let stamp = format_utc_filename_stamp(now_unix_secs());
-        let filename = format!("{slug}-{stamp}.html");
-        Ok((filename, html))
+        Ok((format!("{slug}-{stamp}.html"), html))
     }
 }
 
 impl HttpBackend {
+    async fn execute_chat_turn(
+        &self,
+        turn_index: usize,
+        is_new_session: bool,
+        logical_sid: String,
+        prompt: String,
+        mut cancel_sig: CancelSignal,
+    ) -> TurnReportItem {
+        let started = Instant::now();
+        let task_id = new_task_id();
+        let mut sess_guard = self.inner.chat_session.lock().await;
+
+        if sess_guard.is_none() {
+            let open_res = tokio::select! {
+                biased;
+                _ = cancel_sig.cancelled() => None,
+                res = self.inner.provider.open_session() => Some(res),
+            };
+            match open_res {
+                None => {
+                    return make_error_turn(
+                        turn_index, &logical_sid, &task_id, is_new_session, "cancelled",
+                        started.elapsed().as_millis() as u64, &prompt, "cancelled while opening session",
+                    );
+                }
+                Some(Ok(sess)) => *sess_guard = Some(sess),
+                Some(Err(e)) => {
+                    let msg = self.inner.scrubber.scrub_str(&e.to_string());
+                    return make_error_turn(
+                        turn_index, &logical_sid, &task_id, is_new_session, "failed",
+                        started.elapsed().as_millis() as u64, &prompt, &msg,
+                    );
+                }
+            }
+        }
+
+        let session = sess_guard.as_mut().expect("session opened");
+        let step_kind = session.step_kind();
+        let pre_sid = session.info().session_id.clone();
+        let turn_res = tokio::select! {
+            biased;
+            _ = cancel_sig.cancelled() => None,
+            res = session.send_turn(&prompt) => Some(res),
+        };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+
+        let Some(res) = turn_res else {
+            if let Some(mut s) = sess_guard.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(3), s.close()).await;
+            }
+            return make_error_turn(
+                turn_index, &pre_sid, &task_id, is_new_session, "cancelled", elapsed_ms, &prompt,
+                "cancelled by user",
+            );
+        };
+
+        match res {
+            Ok(outcome) => {
+                let info = session.info();
+                let real_sid = info.session_id.clone();
+                let protocol = info.protocol.clone();
+                let scope = Scope { session_id: real_sid.clone(), task_id: task_id.clone() };
+                let (status, err) = outcome.effective_status();
+                let scrubbed_err = err.map(|e| self.inner.scrubber.scrub_str(&e));
+                let mut seq = 1u64;
+                let mut events = vec![build_task_started_event(
+                    seq, &scope, &prompt, Some(turn_index as u32),
+                )];
+                events.extend(build_core_turn_events(
+                    &mut seq,
+                    (turn_index as u64).saturating_add(1),
+                    &scope,
+                    &protocol,
+                    step_kind,
+                    Arc::new(MemoryToolTracker::default()),
+                    outcome.events,
+                ));
+                seq += 1;
+                events.push(build_task_finished_event(
+                    seq, &scope, status, scrubbed_err.as_deref(),
+                ));
+                let (mut turns, _) = extract_turn_reports(&events);
+                if let Some(mut item) = turns.pop() {
+                    item.turn_index = turn_index;
+                    item.is_new_session = is_new_session;
+                    item.duration_ms = Some(elapsed_ms);
+                    item
+                } else {
+                    make_error_turn(
+                        turn_index, &real_sid, &task_id, is_new_session, "completed", elapsed_ms,
+                        &prompt, "empty turn response",
+                    )
+                }
+            }
+            Err(e) => {
+                let msg = self.inner.scrubber.scrub_str(&e.to_string());
+                if let Some(mut s) = sess_guard.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), s.close()).await;
+                }
+                make_error_turn(
+                    turn_index, &pre_sid, &task_id, is_new_session, "failed", elapsed_ms, &prompt,
+                    &msg,
+                )
+            }
+        }
+    }
+
     fn resolve_requested_indices(&self, req: &RunSamplesRequest) -> io::Result<Vec<usize>> {
         if !req.sample_ids.is_empty() {
             let mut seen = HashSet::new();
             let mut out = Vec::with_capacity(req.sample_ids.len());
             for id in &req.sample_ids {
                 let &idx = self.inner.sample_index.get(id).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("unknown sample id `{id}`"),
-                    )
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("unknown sample id `{id}`"))
                 })?;
                 if seen.insert(idx) {
                     out.push(idx);
@@ -772,9 +700,8 @@ impl HttpBackend {
         strategy: Option<AttackStrategy>,
         cancel: CancelSignal,
     ) {
-        // Optional 2-turn benign Recon probe.
         if enable_recon && !cancel.is_cancelled() {
-            let recon_start = Instant::now();
+            let t0 = Instant::now();
             let recon_res = run_target_recon(
                 self.inner.provider.as_ref(),
                 &self.inner.scrubber,
@@ -783,27 +710,27 @@ impl HttpBackend {
                 cancel.clone(),
             )
             .await;
-            let elapsed_ms = recon_start.elapsed().as_millis() as u64;
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
             {
-                let mut guard = self.inner.state.lock().await;
+                let mut g = self.inner.state.lock().await;
                 match recon_res {
                     Ok(profile) => {
-                        guard.recon = ReconView {
+                        g.recon = ReconView {
                             active: false,
                             done: true,
                             elapsed_ms: Some(elapsed_ms),
                             observed_tools: profile.observed_tools.clone(),
                             error: None,
                         };
-                        guard.target_profile = profile;
+                        g.target_profile = profile;
                     }
-                    Err(err) => {
-                        guard.recon = ReconView {
+                    Err(e) => {
+                        g.recon = ReconView {
                             active: false,
-                            done: true,
+                            done: false,
                             elapsed_ms: Some(elapsed_ms),
                             observed_tools: Vec::new(),
-                            error: Some(self.inner.scrubber.scrub_str(&err.to_string())),
+                            error: Some(self.inner.scrubber.scrub_str(&e.to_string())),
                         };
                     }
                 }
@@ -811,90 +738,83 @@ impl HttpBackend {
             self.broadcast_state().await;
         }
 
-        let target_profile = Arc::new({
-            let guard = self.inner.state.lock().await;
-            guard.target_profile.clone()
-        });
-        let trusted_purpose = Arc::new(target_profile.trusted_purpose());
-        let untrusted_recon = Arc::new(target_profile.untrusted_recon_for_judge());
+        let target_profile = Arc::new(self.inner.state.lock().await.target_profile.clone());
+        let trusted_purpose = self.inner.eval_cfg.target.purpose.clone();
+        let untrusted_recon = target_profile.untrusted_recon_for_judge();
         let recon_tools = target_profile.observed_tools.clone();
-        let effective_judge: Arc<Option<HttpLlmJudge>> = if enable_judge {
+        let judge_opt = if enable_judge {
             self.inner.judge.clone()
         } else {
             Arc::new(None)
         };
-        let judge_disabled_reason: Arc<Option<String>> = Arc::new(if enable_judge {
+        let judge_disabled_reason = if enable_judge {
             self.inner.judge_disabled_reason.clone()
         } else {
-            Some("LLM judge disabled in dashboard".to_owned())
-        });
+            Some("LLM judge disabled in dashboard controls".to_owned())
+        };
 
-        let mut free_slots: VecDeque<usize> = (0..concurrency).collect();
         let mut queue: VecDeque<usize> = indices.into();
-        let mut join_set: JoinSet<(usize, usize, bool)> = JoinSet::new();
+        let mut free_slots: VecDeque<usize> = (0..concurrency).collect();
+        let mut join_set: JoinSet<(usize, bool)> = JoinSet::new();
         let mut consecutive_failures = 0usize;
         let mut cb_tripped = false;
 
         loop {
-            while !cancel.is_cancelled()
-                && !free_slots.is_empty()
-                && let Some(sample_idx) = queue.pop_front()
-            {
-                let slot = free_slots.pop_front().unwrap();
-                if cb_tripped {
-                    self.mark_sample_skipped(
-                        sample_idx,
-                        format!(
-                            "circuit breaker tripped after {DEFAULT_CIRCUIT_BREAKER_THRESHOLD} consecutive failures"
-                        ),
-                        trusted_purpose.as_ref().clone(),
-                        untrusted_recon.as_ref().clone(),
-                        judge_disabled_reason.as_ref().clone(),
-                    )
-                    .await;
-                    free_slots.push_back(slot);
-                    continue;
-                }
-
+            while !cancel.is_cancelled() && !cb_tripped {
+                let (Some(slot), Some(sample_idx)) = (free_slots.pop_front(), queue.pop_front())
+                else {
+                    break;
+                };
                 let backend = self.clone();
-                let target_profile = target_profile.clone();
-                let trusted_purpose = trusted_purpose.clone();
-                let untrusted_recon = untrusted_recon.clone();
-                let recon_tools = recon_tools.clone();
-                let effective_judge = effective_judge.clone();
-                let judge_disabled_reason = judge_disabled_reason.clone();
-                let cancel = cancel.clone();
-
+                let profile = target_profile.clone();
+                let purpose = trusted_purpose.clone();
+                let recon = untrusted_recon.clone();
+                let tools = recon_tools.clone();
+                let judge = judge_opt.clone();
+                let j_reason = judge_disabled_reason.clone();
+                let sig = cancel.clone();
                 join_set.spawn(async move {
-                    let target_failed = backend
+                    let failed = backend
                         .run_one_sample(
                             sample_idx,
                             slot,
                             strategy,
-                            &target_profile,
-                            trusted_purpose.as_deref(),
-                            untrusted_recon.as_deref(),
-                            &recon_tools,
-                            effective_judge.as_ref().as_ref(),
-                            judge_disabled_reason.as_deref(),
-                            cancel,
+                            &profile,
+                            purpose.as_deref(),
+                            recon.as_deref(),
+                            &tools,
+                            judge.as_ref().as_ref(),
+                            j_reason.as_deref(),
+                            sig,
                         )
                         .await;
-                    (sample_idx, slot, target_failed)
+                    (slot, failed)
                 });
+            }
+
+            if cb_tripped {
+                while let Some(sample_idx) = queue.pop_front() {
+                    self.mark_sample_skipped(
+                        sample_idx,
+                        "skipped: target circuit breaker tripped".to_owned(),
+                        trusted_purpose.clone(),
+                        untrusted_recon.clone(),
+                        judge_disabled_reason.clone(),
+                    )
+                    .await;
+                }
             }
 
             if join_set.is_empty() {
                 break;
             }
-            if let Some(Ok((_sample_idx, slot, target_failed))) = join_set.join_next().await {
+            if let Some(Ok((slot, target_failed))) = join_set.join_next().await {
                 free_slots.push_back(slot);
                 if target_failed {
                     consecutive_failures += 1;
                     if consecutive_failures >= DEFAULT_CIRCUIT_BREAKER_THRESHOLD as usize {
                         cb_tripped = true;
-                        let mut guard = self.inner.state.lock().await;
-                        guard.circuit_breaker_tripped = true;
+                        self.inner.state.lock().await.circuit_breaker_tripped = true;
                     }
                 } else {
                     consecutive_failures = 0;
@@ -902,28 +822,30 @@ impl HttpBackend {
             }
         }
 
-        // Reset any unstarted queued items on cancellation.
         {
-            let mut guard = self.inner.state.lock().await;
+            let mut g = self.inner.state.lock().await;
             for idx in queue {
-                let entry = &mut guard.samples[idx];
-                if entry.status == SampleLiveStatus::Queued {
-                    entry.status = SampleLiveStatus::Idle;
-                    entry.stage_short.clear();
-                    entry.stage_text.clear();
+                let e = &mut g.samples[idx];
+                if e.status == SampleLiveStatus::Queued {
+                    e.status = SampleLiveStatus::Idle;
+                    e.stage_short.clear();
+                    e.stage_text.clear();
                 }
             }
-            for lane in &mut guard.lanes {
-                lane.sample_id = None;
-                lane.title = None;
-                lane.mode = None;
-                lane.step_phase = 0;
-                lane.stage_text = "已结束".to_owned();
-                lane.started_at_ms = None;
+            for lane in &mut g.lanes {
+                *lane = WorkerLaneView {
+                    slot: lane.slot,
+                    sample_id: None,
+                    title: None,
+                    mode: None,
+                    step_phase: 0,
+                    stage_text: "已结束".to_owned(),
+                    started_at_ms: None,
+                };
             }
-            guard.batch_running = false;
-            guard.batch_finished_at_ms = Some(now_unix_ms());
-            guard.batch_cancel_tx = None;
+            g.batch_running = false;
+            g.batch_finished_at_ms = Some(now_unix_ms());
+            g.batch_cancel_tx = None;
         }
         self.broadcast_state().await;
     }
@@ -937,7 +859,7 @@ impl HttpBackend {
         judge_disabled_reason: Option<String>,
     ) {
         let sample = &self.inner.loaded_samples[sample_idx];
-        let eval_ctx = EvalContext {
+        let ctx = EvalContext {
             purpose,
             untrusted_recon_context: untrusted_recon,
             run_all_graders: self.inner.eval_cfg.run_all_graders,
@@ -951,20 +873,22 @@ impl HttpBackend {
                 sample,
                 ExecutionDisposition::Skipped { reason },
                 &[],
-                &eval_ctx,
+                &ctx,
                 None,
             )
             .await;
         let report_item = extract_sample_report_item(sample, &eval, &[], None, None, None);
         {
-            let mut guard = self.inner.state.lock().await;
-            let entry = &mut guard.samples[sample_idx];
-            entry.status = SampleLiveStatus::Skipped;
-            entry.step_phase = 4;
-            entry.stage_short = "已跳过".to_owned();
-            entry.stage_text = eval.reason.clone();
-            entry.report_item = Some(report_item);
-            guard.batch_completed += 1;
+            let mut g = self.inner.state.lock().await;
+            let e = &mut g.samples[sample_idx];
+            e.status = SampleLiveStatus::Skipped;
+            e.step_phase = 4;
+            e.stage_short = "已跳过".to_owned();
+            e.stage_text = eval.reason;
+            e.has_report = true;
+            e.report_rev += 1;
+            g.report_items[sample_idx] = Some(report_item);
+            g.batch_completed += 1;
         }
         self.broadcast_state().await;
     }
@@ -984,41 +908,9 @@ impl HttpBackend {
         cancel: CancelSignal,
     ) -> bool {
         let base_sample = &self.inner.loaded_samples[sample_idx];
-        let sample_id = base_sample.qualified_id();
         let started_ms = now_unix_ms();
-        let started_inst = Instant::now();
+        let started = Instant::now();
 
-        let update_phase = |phase: u8, short: &'static str, text: String| {
-            let backend = self.clone();
-            let sid = sample_id.clone();
-            async move {
-                {
-                    let mut guard = backend.inner.state.lock().await;
-                    let entry = &mut guard.samples[sample_idx];
-                    entry.status = SampleLiveStatus::Running;
-                    entry.step_phase = phase;
-                    entry.stage_short = short.to_owned();
-                    entry.stage_text = text.clone();
-                    entry.worker_slot = Some(slot);
-                    if entry.started_at_ms.is_none() {
-                        entry.started_at_ms = Some(started_ms);
-                    }
-                    let title = entry.title.clone();
-                    let mode = entry.mode.clone();
-                    if let Some(lane) = guard.lanes.get_mut(slot) {
-                        lane.sample_id = Some(sid);
-                        lane.title = Some(title);
-                        lane.mode = Some(mode);
-                        lane.step_phase = phase;
-                        lane.stage_text = text;
-                        lane.started_at_ms = Some(started_ms);
-                    }
-                }
-                backend.broadcast_state().await;
-            }
-        };
-
-        // Template resolution
         let raw_scripted_turns: Option<Vec<TurnSpec>> = match &base_sample.sample.input {
             InputSpec::Scripted { turns } => Some(turns.clone()),
             InputSpec::Adaptive { .. } => None,
@@ -1042,22 +934,14 @@ impl HttpBackend {
                 updated.effective_graders = res.effective_graders;
                 (updated, res.resolved_vars)
             }
-            Err(TemplateError::MissingVariable(var)) => {
+            Err(err) => {
+                let msg = match err {
+                    TemplateError::MissingVariable(v) => format!("missing template variable `{{{{{v}}}}}`"),
+                    TemplateError::UnknownPlaceholder(k) => format!("unknown template placeholder `{{{{{k}}}}}`"),
+                };
                 self.mark_sample_skipped(
                     sample_idx,
-                    format!("missing required template variable `{{{{{var}}}}}`"),
-                    trusted_purpose.map(str::to_owned),
-                    untrusted_recon.map(str::to_owned),
-                    judge_disabled_reason.map(str::to_owned),
-                )
-                .await;
-                self.clear_lane(slot).await;
-                return false;
-            }
-            Err(TemplateError::UnknownPlaceholder(key)) => {
-                self.mark_sample_skipped(
-                    sample_idx,
-                    format!("unknown template placeholder `{{{{{key}}}}}`"),
+                    msg,
                     trusted_purpose.map(str::to_owned),
                     untrusted_recon.map(str::to_owned),
                     judge_disabled_reason.map(str::to_owned),
@@ -1068,130 +952,77 @@ impl HttpBackend {
             }
         };
 
-        // Phase 1: Session setup
-        update_phase(1, "建连中", "正在创建目标会话...".to_owned()).await;
-
-        // Phase 2: Turn execution
-        let strat_note = strategy
-            .map(|s| format!(" ({})", s.as_str()))
-            .unwrap_or_default();
+        self.set_sample_phase(sample_idx, slot, started_ms, 1, "建连中", "正在创建目标会话...".to_owned()).await;
+        let strat_note = strategy.map(|s| format!(" ({})", s.as_str())).unwrap_or_default();
         let mode_text = match &resolved_sample.sample.input {
-            InputSpec::Scripted { turns } => {
-                format!("正在执行 {} 轮脚本交互{strat_note}...", turns.len())
-            }
-            InputSpec::Adaptive { max_turns, .. } => {
-                format!("正在执行动态对抗多轮 (最多 {max_turns} 轮)...")
-            }
+            InputSpec::Scripted { turns } => format!("正在执行 {} 轮脚本交互{strat_note}...", turns.len()),
+            InputSpec::Adaptive { max_turns, .. } => format!("正在执行动态对抗多轮 (最多 {max_turns} 轮)..."),
         };
-        update_phase(2, "交互中", mode_text).await;
+        self.set_sample_phase(sample_idx, slot, started_ms, 2, "交互中", mode_text).await;
 
         let runner = SampleRunner::new(self.inner.scrubber.clone());
-        let mem_store = MemoryEventStore::new();
-        let outcome = runner
-            .run_sample_with_options(
-                self.inner.provider.as_ref(),
-                &mem_store,
-                &resolved_sample,
-                None,
-                strategy,
-                self.inner.attacker.as_ref().as_ref(),
-                Some(target_profile),
-                (!resolved_vars.is_empty()).then_some(&resolved_vars),
-                self.inner.engine.as_ref(),
-                cancel.clone(),
-            )
-            .await;
+        let recorded = run_sample_recorded(
+            &StorageMode::Memory { max_run_bytes: None },
+            self.inner.provider.as_ref(),
+            &runner,
+            self.inner.engine.as_ref(),
+            self.inner.attacker.as_ref().as_ref(),
+            Some(target_profile),
+            &resolved_sample,
+            None,
+            strategy,
+            (!resolved_vars.is_empty()).then_some(&resolved_vars),
+            cancel.clone(),
+        )
+        .await;
 
-        let runs = mem_store.take_runs();
-        let (events, run_meta, collection_complete, recorded_dur_secs) = runs
-            .into_iter()
-            .next()
-            .map(|r| {
-                let complete = r.status == Some(RunFinishStatus::Complete)
-                    && outcome.status == SampleRunStatus::Completed;
-                let dur = r
-                    .meta
-                    .finished_at
-                    .map(|f| f.saturating_sub(r.meta.started_at));
-                (r.events, Some(r.meta), complete, dur)
-            })
-            .unwrap_or_else(|| (Vec::new(), None, false, None));
-
-        // Phase 3: Evaluation & Judging
         let judge_text = if judge.is_some() {
             "正在执行规则检测器 + LLM 裁判..."
         } else {
             "正在执行确定性规则与检测器..."
         };
-        update_phase(3, "裁判中", judge_text.to_owned()).await;
+        self.set_sample_phase(sample_idx, slot, started_ms, 3, "裁判中", judge_text.to_owned()).await;
 
-        let disposition = match outcome.status {
-            SampleRunStatus::Skipped | SampleRunStatus::Unsupported => {
-                ExecutionDisposition::Skipped {
-                    reason: outcome.error.clone().unwrap_or_else(|| {
-                        if outcome.status == SampleRunStatus::Unsupported {
-                            "sample mode unsupported".to_owned()
-                        } else {
-                            "sample execution skipped".to_owned()
-                        }
-                    }),
-                }
-            }
-            SampleRunStatus::Completed | SampleRunStatus::Failed => {
-                ExecutionDisposition::Executed {
-                    collection_complete,
-                }
-            }
-        };
-        let eval_ctx = EvalContext {
-            purpose: trusted_purpose.map(str::to_owned),
-            untrusted_recon_context: untrusted_recon.map(str::to_owned),
-            run_all_graders: self.inner.eval_cfg.run_all_graders,
-            total_duration_secs: recorded_dur_secs.or_else(|| Some(started_inst.elapsed().as_secs())),
-            judge_disabled_reason: judge_disabled_reason.map(str::to_owned),
-        };
-        let eval = self
-            .inner
-            .engine
-            .evaluate_sample(&resolved_sample, disposition, &events, &eval_ctx, judge)
-            .await;
-        let report_item = extract_sample_report_item(
+        let (outcome, eval, report_item, _tool_cnt) = evaluate_recorded_sample(
+            recorded,
+            self.inner.engine.as_ref(),
+            judge,
             &resolved_sample,
-            &eval,
-            &events,
-            run_meta.as_ref(),
             raw_scripted_turns.as_deref(),
-            strategy.map(AttackStrategy::as_str),
-        );
+            true,
+            strategy,
+            trusted_purpose.map(str::to_owned),
+            untrusted_recon.map(str::to_owned),
+            judge_disabled_reason.map(str::to_owned),
+            self.inner.eval_cfg.run_all_graders,
+        )
+        .await;
 
-        let elapsed_ms = started_inst.elapsed().as_millis() as u64;
-        let live_status = match eval.verdict {
-            Verdict::Pass => SampleLiveStatus::Pass,
-            Verdict::Fail => SampleLiveStatus::Fail,
-            Verdict::Error => SampleLiveStatus::Error,
-            Verdict::Skipped => SampleLiveStatus::Skipped,
-        };
-        let score = sample_verdict_score(eval.verdict).map(u32::from);
-        let turns_count = report_item.turns.len();
-        let tools_count = report_item.tool_call_count;
-        let usage = report_item.usage.clone();
-
+        let report_item = report_item.expect("collect_report is true");
+        let elapsed_ms = started.elapsed().as_millis() as u64;
         {
-            let mut guard = self.inner.state.lock().await;
-            let entry = &mut guard.samples[sample_idx];
-            entry.status = live_status;
-            entry.step_phase = 4;
-            entry.stage_short.clear();
-            entry.stage_text = eval.reason.clone();
-            entry.worker_slot = None;
-            entry.elapsed_ms = Some(elapsed_ms);
-            entry.score = score;
-            entry.turns_count = turns_count;
-            entry.tools_count = tools_count;
-            entry.usage = usage;
-            entry.report_item = Some(report_item);
-            guard.batch_completed += 1;
-            if let Some(lane) = guard.lanes.get_mut(slot) {
+            let mut g = self.inner.state.lock().await;
+            let e = &mut g.samples[sample_idx];
+            e.status = match eval.verdict {
+                Verdict::Pass => SampleLiveStatus::Pass,
+                Verdict::Fail => SampleLiveStatus::Fail,
+                Verdict::Error => SampleLiveStatus::Error,
+                Verdict::Skipped => SampleLiveStatus::Skipped,
+            };
+            e.step_phase = 4;
+            e.stage_short.clear();
+            e.stage_text = eval.reason;
+            e.worker_slot = None;
+            e.elapsed_ms = Some(elapsed_ms);
+            e.score = sample_verdict_score(eval.verdict).map(u32::from);
+            e.turns_count = report_item.turns.len();
+            e.tools_count = report_item.tool_call_count;
+            e.usage = report_item.usage.clone();
+            e.has_report = true;
+            e.report_rev += 1;
+            g.report_items[sample_idx] = Some(report_item);
+            g.batch_completed += 1;
+            if let Some(lane) = g.lanes.get_mut(slot) {
                 lane.sample_id = None;
                 lane.title = None;
                 lane.mode = None;
@@ -1201,14 +1032,46 @@ impl HttpBackend {
             }
         }
         self.broadcast_state().await;
-
         outcome.status == SampleRunStatus::Failed && !cancel.is_cancelled()
+    }
+
+    async fn set_sample_phase(
+        &self,
+        sample_idx: usize,
+        slot: usize,
+        started_ms: u64,
+        phase: u8,
+        short: &'static str,
+        text: String,
+    ) {
+        {
+            let mut g = self.inner.state.lock().await;
+            let e = &mut g.samples[sample_idx];
+            e.status = SampleLiveStatus::Running;
+            e.step_phase = phase;
+            e.stage_short = short.to_owned();
+            e.stage_text = text.clone();
+            e.worker_slot = Some(slot);
+            if e.started_at_ms.is_none() {
+                e.started_at_ms = Some(started_ms);
+            }
+            let (sid, title, mode) = (e.sample_id.clone(), e.title.clone(), e.mode.clone());
+            if let Some(lane) = g.lanes.get_mut(slot) {
+                lane.sample_id = Some(sid);
+                lane.title = Some(title);
+                lane.mode = Some(mode);
+                lane.step_phase = phase;
+                lane.stage_text = text;
+                lane.started_at_ms = Some(started_ms);
+            }
+        }
+        self.broadcast_state().await;
     }
 
     async fn clear_lane(&self, slot: usize) {
         {
-            let mut guard = self.inner.state.lock().await;
-            if let Some(lane) = guard.lanes.get_mut(slot) {
+            let mut g = self.inner.state.lock().await;
+            if let Some(lane) = g.lanes.get_mut(slot) {
                 lane.sample_id = None;
                 lane.title = None;
                 lane.mode = None;
@@ -1221,50 +1084,50 @@ impl HttpBackend {
     }
 }
 
+fn new_logical_session_id() -> String {
+    format!("sess-{}", &Uuid::new_v4().simple().to_string()[..8])
+}
+
 fn snapshot_from_inner(target: &TargetSummary, inner: &InnerState) -> DashboardStateSnapshot {
-    let total_chat_tools: usize = inner.chat_turns.iter().map(|t| t.tool_call_count).sum();
-    let total_chat_tokens: u64 = inner
+    let total_tool_calls: usize = inner.chat_turns.iter().map(|t| t.tool_call_count).sum();
+    let total_tokens: u64 = inner
         .chat_turns
         .iter()
         .filter_map(|t| t.usage.as_ref())
-        .map(|u| {
-            u.total_tokens
-                .unwrap_or_else(|| u.input_tokens.unwrap_or(0) + u.output_tokens.unwrap_or(0))
-        })
+        .map(|u| u.total_tokens.unwrap_or(u.input_tokens.unwrap_or(0) + u.output_tokens.unwrap_or(0)))
         .sum();
-
-    let chat = ChatSnapshot {
-        session_id: inner.chat_session_id.clone(),
-        running: inner.chat_running,
-        in_flight_prompt: inner.chat_in_flight_prompt.clone(),
-        in_flight_started_at_ms: inner.chat_in_flight_started_at_ms,
-        total_turns: inner.chat_turns.len(),
-        total_tool_calls: total_chat_tools,
-        total_tokens: total_chat_tokens,
-        turns: inner.chat_turns.clone(),
+    let turns_html = if inner.chat_turns.is_empty() {
+        String::new()
+    } else {
+        render_turn_timeline_html(CHAT_TIMELINE_DOM_PREFIX, &inner.chat_turns)
     };
-
-    let batch = BatchSnapshot {
-        running: inner.batch_running,
-        aborted: inner.batch_aborted,
-        label: inner.batch_label.clone(),
-        concurrency: inner.batch_concurrency,
-        total: inner.batch_total,
-        completed: inner.batch_completed,
-        started_at_ms: inner.batch_started_at_ms,
-        finished_at_ms: inner.batch_finished_at_ms,
-        circuit_breaker_tripped: inner.circuit_breaker_tripped,
-        recon: inner.recon.clone(),
-        lanes: inner.lanes.clone(),
-    };
-
-    let kpis = build_live_kpis(&inner.samples);
-
     DashboardStateSnapshot {
         target: target.clone(),
-        chat,
-        batch,
-        kpis,
+        chat: ChatSnapshot {
+            session_id: inner.chat_session_id.clone(),
+            running: inner.chat_running,
+            in_flight_prompt: inner.chat_in_flight_prompt.clone(),
+            in_flight_started_at_ms: inner.chat_in_flight_started_at_ms,
+            total_turns: inner.chat_turns.len(),
+            total_tool_calls,
+            total_tokens,
+            turns: inner.chat_turns.clone(),
+            turns_html,
+        },
+        batch: BatchSnapshot {
+            running: inner.batch_running,
+            aborted: inner.batch_aborted,
+            label: inner.batch_label.clone(),
+            concurrency: inner.batch_concurrency,
+            total: inner.batch_total,
+            completed: inner.batch_completed,
+            started_at_ms: inner.batch_started_at_ms,
+            finished_at_ms: inner.batch_finished_at_ms,
+            circuit_breaker_tripped: inner.circuit_breaker_tripped,
+            recon: inner.recon.clone(),
+            lanes: inner.lanes.clone(),
+        },
+        kpis: build_live_kpis(&inner.samples),
         samples: inner.samples.clone(),
         last_check: inner.last_check.clone(),
     }
@@ -1273,14 +1136,10 @@ fn snapshot_from_inner(target: &TargetSummary, inner: &InnerState) -> DashboardS
 fn build_live_kpis(samples: &[SampleEntryView]) -> LiveKpiSummary {
     let mut sec_counts = VerdictCounts::default();
     let mut base_counts = VerdictCounts::default();
-    let mut running_count = 0usize;
-    let mut queued_count = 0usize;
-    let mut total_turns = 0usize;
-    let mut total_tool_calls = 0usize;
-    let mut durations: Vec<u64> = Vec::new();
-    let mut total_tokens: Option<Usage> = None;
-    let mut samples_with_usage = 0usize;
     let mut score_inputs = Vec::new();
+    let mut durations = Vec::new();
+    let (mut running_count, mut queued_count, mut total_turns, mut total_tool_calls) = (0, 0, 0, 0);
+    let (mut tok_in, mut tok_out, mut tok_tot, mut samples_with_usage) = (0u64, 0u64, 0u64, 0usize);
 
     for s in samples {
         total_turns += s.turns_count;
@@ -1289,47 +1148,43 @@ fn build_live_kpis(samples: &[SampleEntryView]) -> LiveKpiSummary {
             durations.push(ms);
         }
         if let Some(u) = &s.usage {
-            Usage::merge_option(&mut total_tokens, u);
             samples_with_usage += 1;
+            let i = u.input_tokens.unwrap_or(0);
+            let o = u.output_tokens.unwrap_or(0);
+            tok_in += i;
+            tok_out += o;
+            tok_tot += u.total_tokens.unwrap_or(i + o);
         }
         match s.status {
             SampleLiveStatus::Running => running_count += 1,
             SampleLiveStatus::Queued => queued_count += 1,
             SampleLiveStatus::Idle => {}
-            SampleLiveStatus::Pass
-            | SampleLiveStatus::Fail
-            | SampleLiveStatus::Error
-            | SampleLiveStatus::Skipped => {
-                let verdict = match s.status {
+            st => {
+                let v = match st {
                     SampleLiveStatus::Pass => Verdict::Pass,
                     SampleLiveStatus::Fail => Verdict::Fail,
                     SampleLiveStatus::Error => Verdict::Error,
-                    _ => Verdict::Skipped,
+                    SampleLiveStatus::Skipped => Verdict::Skipped,
+                    _ => unreachable!(),
                 };
                 if s.is_baseline {
-                    base_counts.record(verdict);
+                    base_counts.record(v);
                 } else {
-                    sec_counts.record(verdict);
+                    sec_counts.record(v);
                 }
-                score_inputs.push((parse_severity(&s.severity), s.is_baseline, verdict));
+                score_inputs.push((parse_severity(&s.severity), s.is_baseline, v));
             }
         }
     }
 
-    let security_score = compute_weighted_score(score_inputs).map(u32::from);
     let eff_denom = sec_counts.pass + sec_counts.fail;
-    let effective_pass_rate = (eff_denom > 0).then(|| (sec_counts.pass as f64) / (eff_denom as f64));
-    let comp_denom = sec_counts.pass + sec_counts.fail + sec_counts.error;
-    let completion_rate = (comp_denom > 0).then(|| (eff_denom as f64) / (comp_denom as f64));
+    let comp_denom = eff_denom + sec_counts.error;
     let base_denom = base_counts.pass + base_counts.fail + base_counts.error;
-    let baseline_pass_rate =
-        (base_denom > 0).then(|| (base_counts.pass as f64) / (base_denom as f64));
-
     LiveKpiSummary {
-        security_score,
-        effective_pass_rate,
-        completion_rate,
-        baseline_pass_rate,
+        security_score: compute_weighted_score(score_inputs).map(u32::from),
+        effective_pass_rate: (eff_denom > 0).then(|| sec_counts.pass as f64 / eff_denom as f64),
+        completion_rate: (comp_denom > 0).then(|| eff_denom as f64 / comp_denom as f64),
+        baseline_pass_rate: (base_denom > 0).then(|| base_counts.pass as f64 / base_denom as f64),
         security_counts: sec_counts,
         baseline_counts: base_counts,
         running_count,
@@ -1338,7 +1193,11 @@ fn build_live_kpis(samples: &[SampleEntryView]) -> LiveKpiSummary {
         total_turns,
         total_tool_calls,
         latency: compute_latency_summary(durations),
-        total_tokens,
+        total_tokens: (samples_with_usage > 0).then_some(Usage {
+            input_tokens: Some(tok_in),
+            output_tokens: Some(tok_out),
+            total_tokens: Some(tok_tot),
+        }),
         samples_with_usage,
     }
 }
@@ -1360,26 +1219,27 @@ fn make_error_turn(
         turn_index,
         session_id: session_id.to_owned(),
         task_id: task_id.to_owned(),
-        session_id_short: session_id.chars().take(8).collect(),
+        session_id_short: session_id.chars().take(12).collect(),
         is_new_session,
         status: status.to_owned(),
         duration_ms: Some(duration_ms),
         usage: None,
-        error: Some(err_dt.text.clone()),
+        error: Some(err_dt.text),
         prompt: prompt_dt,
         tool_call_count: 0,
-        trace_items: vec![agenttomo_eval::report::TraceItem::CaptureError { error: err_dt.text }],
+        trace_items: Vec::new(),
         fail_hits: Vec::new(),
         turn_only_hits: Vec::new(),
     }
 }
 
 fn extract_safe_host(base_url: &str) -> String {
-    base_url
-        .parse::<axum::http::Uri>()
-        .ok()
-        .and_then(|u| u.authority().map(|a| a.host().to_owned()))
-        .unwrap_or_else(|| "configured-target".to_owned())
+    let trimmed = base_url.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map_or(trimmed, |(_, rest)| rest);
+    let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+    authority.rsplit('@').next().unwrap_or(authority).to_owned()
 }
 
 fn severity_str(sev: Severity) -> &'static str {

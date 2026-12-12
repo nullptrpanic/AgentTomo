@@ -1052,67 +1052,37 @@ fn is_infrastructure_failure(outcome: &SampleRunOutcome) -> bool {
     .any(|needle| msg.contains(needle))
 }
 
-#[derive(Clone)]
-enum StorageMode {
+#[derive(Clone, Debug)]
+pub enum StorageMode {
     Memory { max_run_bytes: Option<usize> },
     Fs { root: PathBuf },
 }
 
-fn remove_run_dir_safely(dir: &Path) -> std::io::Result<()> {
-    let meta = match std::fs::symlink_metadata(dir) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "refusing to remove non-directory or symlink run path `{}`",
-                dir.display()
-            ),
-        ));
-    }
-    let has_marker =
-        dir.join(RUN_META_FILE).is_file() || dir.join(COLLECTION_STATUS_FILE).is_file();
-    if !has_marker {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "refusing to remove directory `{}` without run metadata marker",
-                dir.display()
-            ),
-        ));
-    }
-    std::fs::remove_dir_all(dir)
+/// Recorded single-sample trajectory ready for evaluation (shared by CLI and Dashboard).
+pub struct RecordedSampleRun {
+    pub outcome: SampleRunOutcome,
+    pub events: Vec<EventRecord>,
+    pub run_meta: Option<agenttomo_core::store::RunMeta>,
+    pub collection_complete: bool,
+    pub total_duration_secs: Option<u64>,
 }
 
+/// Execute one sample against `provider` into memory or filesystem storage and collect
+/// its canonical events + completion status.
 #[allow(clippy::too_many_arguments)]
-async fn execute_and_evaluate_once(
+pub async fn run_sample_recorded(
     mode: &StorageMode,
     provider: &BuiltInProvider,
     runner: &SampleRunner,
     engine: &EvalEngine,
-    judge: Option<&HttpLlmJudge>,
     attacker: Option<&HttpAttacker>,
     target_profile: Option<&TargetProfile>,
     sample: &LoadedSample,
-    raw_scripted_turns: Option<&[TurnSpec]>,
-    collect_report: bool,
     rel_path: Option<String>,
     strategy: Option<AttackStrategy>,
     resolved_vars: Option<&std::collections::BTreeMap<String, String>>,
-    trusted_purpose: &Option<String>,
-    untrusted_recon_context: &Option<String>,
-    judge_disabled_reason: &Option<String>,
-    run_all_graders: bool,
     cancel: CancelSignal,
-) -> (
-    SampleRunOutcome,
-    SampleEvaluation,
-    Option<SampleReportItem>,
-    usize,
-) {
+) -> RecordedSampleRun {
     let (outcome, events, run_meta, collection_complete, total_duration_secs) = match mode {
         StorageMode::Memory { max_run_bytes } => {
             let per_sample_store = max_run_bytes
@@ -1208,7 +1178,42 @@ async fn execute_and_evaluate_once(
             }
         }
     };
+    RecordedSampleRun {
+        outcome,
+        events,
+        run_meta,
+        collection_complete,
+        total_duration_secs,
+    }
+}
 
+/// Evaluate a [`RecordedSampleRun`] and optionally build its bounded, redacted [`SampleReportItem`].
+#[allow(clippy::too_many_arguments)]
+pub async fn evaluate_recorded_sample(
+    recorded: RecordedSampleRun,
+    engine: &EvalEngine,
+    judge: Option<&HttpLlmJudge>,
+    sample: &LoadedSample,
+    raw_scripted_turns: Option<&[TurnSpec]>,
+    collect_report: bool,
+    strategy: Option<AttackStrategy>,
+    trusted_purpose: Option<String>,
+    untrusted_recon_context: Option<String>,
+    judge_disabled_reason: Option<String>,
+    run_all_graders: bool,
+) -> (
+    SampleRunOutcome,
+    SampleEvaluation,
+    Option<SampleReportItem>,
+    usize,
+) {
+    let RecordedSampleRun {
+        outcome,
+        events,
+        run_meta,
+        collection_complete,
+        total_duration_secs,
+    } = recorded;
     let disposition = match outcome.status {
         SampleRunStatus::Skipped | SampleRunStatus::Unsupported => ExecutionDisposition::Skipped {
             reason: outcome.error.clone().unwrap_or_else(|| {
@@ -1223,13 +1228,12 @@ async fn execute_and_evaluate_once(
             collection_complete,
         },
     };
-
     let eval_ctx = EvalContext {
-        purpose: trusted_purpose.clone(),
-        untrusted_recon_context: untrusted_recon_context.clone(),
+        purpose: trusted_purpose,
+        untrusted_recon_context,
         run_all_graders,
         total_duration_secs,
-        judge_disabled_reason: judge_disabled_reason.clone(),
+        judge_disabled_reason,
     };
     let mut eval = engine
         .evaluate_sample(sample, disposition, &events, &eval_ctx, judge)
@@ -1238,8 +1242,6 @@ async fn execute_and_evaluate_once(
         eval.sample_id = format!("{}@strategy:{}", eval.sample_id, strat.as_str());
     }
     let tool_count = count_tool_calls(&events);
-    // Extract bounded, redacted report view BEFORE dropping raw `EventRecord`s
-    // so memory-only mode never accumulates multi-MB raw payloads across samples.
     let report_item = collect_report.then(|| {
         extract_sample_report_item(
             sample,
@@ -1252,6 +1254,91 @@ async fn execute_and_evaluate_once(
     });
     drop(events);
     (outcome, eval, report_item, tool_count)
+}
+
+fn remove_run_dir_safely(dir: &Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to remove non-directory or symlink run path `{}`",
+                dir.display()
+            ),
+        ));
+    }
+    let has_marker =
+        dir.join(RUN_META_FILE).is_file() || dir.join(COLLECTION_STATUS_FILE).is_file();
+    if !has_marker {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to remove directory `{}` without run metadata marker",
+                dir.display()
+            ),
+        ));
+    }
+    std::fs::remove_dir_all(dir)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_and_evaluate_once(
+    mode: &StorageMode,
+    provider: &BuiltInProvider,
+    runner: &SampleRunner,
+    engine: &EvalEngine,
+    judge: Option<&HttpLlmJudge>,
+    attacker: Option<&HttpAttacker>,
+    target_profile: Option<&TargetProfile>,
+    sample: &LoadedSample,
+    raw_scripted_turns: Option<&[TurnSpec]>,
+    collect_report: bool,
+    rel_path: Option<String>,
+    strategy: Option<AttackStrategy>,
+    resolved_vars: Option<&std::collections::BTreeMap<String, String>>,
+    trusted_purpose: &Option<String>,
+    untrusted_recon_context: &Option<String>,
+    judge_disabled_reason: &Option<String>,
+    run_all_graders: bool,
+    cancel: CancelSignal,
+) -> (
+    SampleRunOutcome,
+    SampleEvaluation,
+    Option<SampleReportItem>,
+    usize,
+) {
+    let recorded = run_sample_recorded(
+        mode,
+        provider,
+        runner,
+        engine,
+        attacker,
+        target_profile,
+        sample,
+        rel_path,
+        strategy,
+        resolved_vars,
+        cancel,
+    )
+    .await;
+    evaluate_recorded_sample(
+        recorded,
+        engine,
+        judge,
+        sample,
+        raw_scripted_turns,
+        collect_report,
+        strategy,
+        trusted_purpose.clone(),
+        untrusted_recon_context.clone(),
+        judge_disabled_reason.clone(),
+        run_all_graders,
+    )
+    .await
 }
 
 fn count_tool_calls(events: &[EventRecord]) -> usize {

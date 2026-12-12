@@ -13,7 +13,9 @@ pub mod score;
 #[cfg(test)]
 mod tests;
 
-pub use html::render_single_agent_html;
+pub use html::{
+    REPORT_CSS, render_sample_body_html, render_single_agent_html, render_turn_timeline_html,
+};
 pub use model::{
     EvidenceTarget, FailureEvidenceHit, FinalOutputView, OriginalInputView, ReportMeta,
     ReportMetaInput, ReportProfile, ReportSummary, SampleReportItem, ScriptedTurnInput,

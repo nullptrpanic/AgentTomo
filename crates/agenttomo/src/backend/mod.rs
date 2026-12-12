@@ -9,7 +9,7 @@ use std::{future::Future, io};
 
 use agenttomo_core::trajectory::Usage;
 use agenttomo_eval::{
-    AttackStrategy, SampleReportItem, TurnReportItem,
+    AttackStrategy, TurnReportItem,
     report::{LatencySummary, VerdictCounts},
 };
 use agenttomo_http::cli::PreflightReport;
@@ -44,8 +44,10 @@ pub enum SampleLiveStatus {
     Skipped,
 }
 
+/// Lightweight per-sample view streamed over SSE (full HTML detail is fetched on demand).
 #[derive(Clone, Debug, Serialize)]
 pub struct SampleEntryView {
+    pub index: usize,
     pub sample_id: String,
     pub pack_id: String,
     pub id: String,
@@ -66,7 +68,8 @@ pub struct SampleEntryView {
     pub turns_count: usize,
     pub tools_count: usize,
     pub usage: Option<Usage>,
-    pub report_item: Option<SampleReportItem>,
+    pub has_report: bool,
+    pub report_rev: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -132,6 +135,7 @@ pub struct ChatSnapshot {
     pub total_tool_calls: usize,
     pub total_tokens: u64,
     pub turns: Vec<TurnReportItem>,
+    pub turns_html: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -159,22 +163,16 @@ pub struct CheckRequest {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct RunSamplesRequest {
-    /// Explicit sample IDs (single-sample or multi-select). Empty = all (or filtered by `pack_id`).
     #[serde(default)]
     pub sample_ids: Vec<String>,
-    /// Optional pack ID to run an entire sample pack.
     #[serde(default)]
     pub pack_id: Option<String>,
-    /// Optional concurrency override (`1..=16`).
     #[serde(default)]
     pub concurrency: Option<usize>,
-    /// Optional recon override.
     #[serde(default)]
     pub recon: Option<bool>,
-    /// Optional LLM judge toggle.
     #[serde(default)]
     pub enable_judge: Option<bool>,
-    /// Optional deterministic attack strategy transforms.
     #[serde(default)]
     pub strategies: Vec<AttackStrategy>,
 }
@@ -187,9 +185,7 @@ pub enum DashboardEvent {
     Notice { level: &'static str, message: String },
 }
 
-/// Pluggable backend abstraction powering `agenttomo dashboard`.
-///
-/// Uses Rust 2024 native RPITIT `+ Send` (zero `#[async_trait]` overhead).
+/// Pluggable backend abstraction powering `agenttomo dashboard` (RPITIT `+ Send`).
 pub trait DashboardBackend: Send + Sync {
     fn snapshot(&self) -> impl Future<Output = DashboardStateSnapshot> + Send;
     fn subscribe(&self) -> broadcast::Receiver<DashboardEvent>;
@@ -200,5 +196,6 @@ pub trait DashboardBackend: Send + Sync {
     fn chat_clear(&self) -> impl Future<Output = io::Result<()>> + Send;
     fn run_samples(&self, req: RunSamplesRequest) -> impl Future<Output = io::Result<usize>> + Send;
     fn stop_samples(&self) -> impl Future<Output = io::Result<()>> + Send;
+    fn sample_detail_html(&self, idx: usize) -> impl Future<Output = io::Result<String>> + Send;
     fn export_html_report(&self) -> impl Future<Output = io::Result<(String, String)>> + Send;
 }
