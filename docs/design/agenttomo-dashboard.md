@@ -21,18 +21,18 @@
 ```text
           agenttomo-core  (EventRecord / Sample / Store / Limits)
                                     ▲
-          agenttomo-eval  (EvalEngine / Detectors / Static HTML Report)
+          agenttomo-eval  (EvalEngine / Detectors / Static HTML Report + Shared CSS/JS)
                  ▲                                   ▲
-      agenttomo-http  (HTTP Drivers / CLI / Preflight)   [Future: FsRun / Box / Remote Sources]
+      agenttomo-http  (HTTP Drivers / SuiteRuntime / CLI / Preflight)   [Future: FsRun / Box / Remote Sources]
                  ▲                                   ▲
                  └─────────── agenttomo ─────────────┘
                     (Unified `dashboard` + `cli` binary)
 ```
 
 ### Key Architectural Decisions
-1. **`agenttomo-http` remains lean**: Zero `axum` or frontend dependencies. Its CLI (`RunArgs`, `EvalArgs`, `CheckArgs`) and `PreflightReport` live in `agenttomo_http::cli` so both `agenttomo-http` and `agenttomo cli` execute the exact same code path with `-c` / `--config`.
-2. **Backend-agnostic Dashboard**: `crates/agenttomo/src/backend/mod.rs` defines a native Rust 2024 RPITIT `DashboardBackend` trait emitting canonical `EventRecord`s and structured `DashboardEvent` progress updates. Phase 1 ships `HttpBackend`; future sources (offline run directories, `agenttomo-box` streams, customer logs) plug in without rewriting the web UI or SSE protocol.
-3. **Single source of truth for HTML reports**: Exporting from the Dashboard calls `agenttomo_eval::build_single_agent_report` + `render_single_agent_html` directly on the backend's collected `SampleReportItem`s.
+1. **`agenttomo-http` remains lean and owns single-source suite orchestration**: Zero `axum` or frontend dependencies. Its CLI (`RunArgs`, `EvalArgs`, `CheckArgs`), `PreflightReport`, and unified `suite::SuiteRuntime` / `execute_suite` engine (Recon, strategy expansion, pinned `ma_infra` serialization, template resolution, `sample_retry`, infrastructure circuit breaker, panic-safe worker slot recovery) live in `agenttomo-http`, so `agenttomo-http`, `agenttomo cli`, and `agenttomo dashboard` share the exact same execution core.
+2. **Structured-only `DashboardBackend` trust boundary & coalescing `watch` stream**: `crates/agenttomo/src/backend/mod.rs` defines a native Rust 2024 RPITIT `DashboardBackend` trait that returns **only structured data** (`DashboardStateSnapshot`, `SampleReportItem`, `ReportExportData`) and broadcasts updates via `tokio::sync::watch::Receiver<Arc<DashboardStateSnapshot>>` ($O(1)$ memory, zero lag drops). All HTML rendering (`turns_html` cached by `chat_rev`, sample details, and exported reports) and `Content-Disposition` filename derivation happen locally in `dashboard::server` via `agenttomo-eval`, so future remote or sandbox backends can never inject untrusted raw HTML.
+3. **Single source of truth for HTML & interaction assets**: Dashboard directly composes `agenttomo_eval::{REPORT_CSS, REPORT_INTERACT_JS}` and `render_turn_timeline_html` / `render_sample_body_html` / `render_single_agent_html` — zero duplicated CSS, DOM click handlers, or report templates.
 
 ---
 
@@ -44,7 +44,7 @@ Although the Dashboard binds locally, a malicious website open in the operator's
 |---|---|
 | **Network exposure** | Default bind `127.0.0.1:<port>` (ephemeral or `--listen`). Refuses non-loopback bind unless explicitly overridden with `--allow-remote` (Phase 1 restricts to loopback by default). |
 | **DNS Rebinding** | Every request validates the HTTP `Host` header against the exact bound `127.0.0.1:<port>` / `[::1]:<port>` / `localhost:<port>` authority; mismatches return `403 Forbidden`. |
-| **Authentication** | Startup generates a CSPRNG 32-hex bearer token (`Uuid::new_v4()`). All API & HTML endpoints verify it via `agenttomo_core::session::constant_time_eq`. Browser bootstrap strips `?token=` from the URL bar via `history.replaceState` and sends `X-AgentTomo-Token` on all `fetch` calls. |
+| **Authentication** | Startup generates two separate CSPRNG secrets: an API bearer token (`api_token`, passed via `X-AgentTomo-Token` / `Authorization: Bearer`) and a separate `HttpOnly` page-reload cookie token (`page_cookie_token`, accepted ONLY on `GET /`, never on `/api/*`). All checks use `agenttomo_core::session::constant_time_eq`. Browser bootstrap strips `?token=` via `history.replaceState` and keeps `api_token` in JS memory (`sessionStorage`). |
 | **CSRF on mutating calls** | All `POST /api/*` routes verify `X-AgentTomo-Token` AND reject cross-site `Origin` / `Sec-Fetch-Site` headers (`403 Forbidden`). |
 | **Zero Secret Exposure** | Target, Judge, and Attacker `api_key` and sensitive headers remain strictly inside backend memory; `/api/state`, `/api/check`, SSE frames, and Turn traces pass through `redact_secrets_for_display` and `redact_and_bound_json_value` before serialization. |
 | **XSS & CSP** | Strict `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`. All untrusted model/tool outputs are HTML-escaped on render. |
@@ -58,26 +58,26 @@ All routes require valid session token authentication:
 | Method & Path | Purpose |
 |---|---|
 | `GET /` | Serves embedded light-document Dashboard HTML (`index.html`). |
-| `GET /assets/app.css`, `GET /assets/app.js` | Serves embedded static stylesheet and frontend script. |
-| `GET /api/state` | Returns sanitized target metadata, sample catalog, current chat session & turns, active batch progress snapshot, live KPIs, and per-sample results. |
-| `GET /api/events` | Server-Sent Events (`text/event-stream`) pushing real-time `DashboardEvent` JSON frames (chat turn progress, batch progress, worker lane phase transitions, sample completion, preflight updates) with 15s keepalive heartbeats. |
+| `GET /assets/app.css`, `GET /assets/app.js` | Serves combined stylesheets (`REPORT_CSS` + dashboard CSS) and scripts (`REPORT_INTERACT_JS` + dashboard JS). |
+| `GET /api/state` | Returns sanitized target metadata, sample catalog, current chat session & locally rendered `turns_html`, active batch progress snapshot, live KPIs, and per-sample summaries. |
+| `GET /api/events` | Server-Sent Events (`text/event-stream`) backed by `tokio::sync::watch`, pushing coalesced `event: state` JSON snapshots with 15s keepalive heartbeats and prompt shutdown termination. |
 | `POST /api/check` | Runs `agenttomo_http::cli::run_preflight` (`offline` / `no_judge` options) and returns structured `PreflightReport`. |
-| `POST /api/chat/send` | Sends one prompt on the active chat session; streams turn start/finish events over SSE and returns the created turn index. |
+| `POST /api/chat/send` | Sends one prompt on the active chat session; streams turn start/finish state snapshots over SSE. |
 | `POST /api/chat/stop` | Cancels the in-flight chat turn via `CancelSignal`. |
 | `POST /api/chat/session` | Rotates to a fresh chat session (inserts a new-session divider on the next turn). |
 | `POST /api/chat/clear` | Cancels any active chat turn and clears in-memory chat history. |
-| `POST /api/samples/run` | Starts a single-sample, pack-level, or multi-select batch run with optional runtime overrides (`concurrency`, `recon`, `enable_judge`, `strategies`). |
+| `POST /api/samples/run` | Starts a single-sample, pack-level, or multi-select batch run via `SuiteRuntime::execute_suite` with optional runtime overrides (`concurrency`, `recon`, `enable_judge`, `strategies`). |
 | `POST /api/samples/stop` | Cancels the active batch run via `CancelSignal` and gracefully closes in-flight sessions. |
-| `GET /api/report.html` | Generates and downloads a self-contained single-agent HTML report for completed samples in the current session. |
+| `GET /api/samples/{idx}/detail` | Renders and returns the HTML detail fragment (`render_sample_body_html`) locally from the backend's structured `SampleReportItem`. |
+| `GET /api/report.html` | Builds and downloads a self-contained single-agent HTML report locally from the backend's structured `ReportExportData` (`build_single_agent_report` + `render_single_agent_html`). |
 
 ---
 
-## 5. Live Progress Event Model
+## 5. Live Progress State Model
 
-`DashboardEvent` drives both cards without polling:
-- `chat_turn_started` / `chat_turn_finished` / `chat_cleared` / `chat_session_changed`
-- `batch_started { total, label, concurrency, recon }`
-- `recon_started` / `recon_finished { elapsed_ms, observed_tools, error }`
-- `sample_phase { sample_id, worker_slot, phase, detail }` (`queued` | `session` | `turn` | `judging`)
-- `sample_finished { sample_id, item, summary }`
-- `batch_finished { aborted, completed, total, elapsed_ms }`
+Instead of discrete lossy event queues, `DashboardBackend` publishes immutable `Arc<DashboardStateSnapshot>` values into a `tokio::sync::watch` channel whenever:
+- A chat turn starts, completes, clears, or rotates session (`chat_rev` increments, invalidating the server's `turns_html` cache).
+- `SuiteRuntime::execute_suite` emits a `SuiteEvent` (`ReconStarted` / `ReconDone` / `ReconFailed` / `ItemStarted` / `ItemPhase` / `ItemDone` / `ItemCancelled` / `WorkerPanicked` / `CircuitBreakerSkipped`).
+- Preflight completes or the batch starts/finishes/aborts.
+
+Slow SSE clients automatically coalesce intermediate transitions and always converge to the latest snapshot without `Lagged` errors.

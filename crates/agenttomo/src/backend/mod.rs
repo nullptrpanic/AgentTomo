@@ -1,20 +1,21 @@
-//! Backend-agnostic trait and shared wire DTOs for the AgentTomo Dashboard.
+//! Backend-agnostic trait and shared structured DTOs for the AgentTomo Dashboard.
 //!
-//! Phase 1 ships [`http::HttpBackend`] backed by `agenttomo-http`; future data
-//! sources (offline run directories, `agenttomo-box` streams, remote collectors)
-//! implement [`DashboardBackend`] to plug into the exact same Web UI & SSE feed.
+//! Trust boundary invariant: [`DashboardBackend`] returns **only structured data**
+//! (`SampleReportItem`, `TurnReportItem`, `DashboardStateSnapshot`). All HTML
+//! rendering happens locally inside `dashboard::server` via `agenttomo-eval` so
+//! future remote or sandbox backends can never inject untrusted raw HTML.
 pub mod http;
 
-use std::{future::Future, io};
+use std::{future::Future, io, sync::Arc};
 
 use agenttomo_core::trajectory::Usage;
 use agenttomo_eval::{
-    AttackStrategy, TurnReportItem,
+    AttackStrategy, ReportMetaInput, SampleReportItem, TurnReportItem,
     report::{LatencySummary, VerdictCounts},
 };
 use agenttomo_http::cli::PreflightReport;
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::watch;
 
 /// Sanitized target & configuration summary exposed to the frontend (zero plaintext secrets).
 #[derive(Clone, Debug, Serialize)]
@@ -44,7 +45,6 @@ pub enum SampleLiveStatus {
     Skipped,
 }
 
-/// Lightweight per-sample view streamed over SSE (full HTML detail is fetched on demand).
 #[derive(Clone, Debug, Serialize)]
 pub struct SampleEntryView {
     pub index: usize,
@@ -57,7 +57,6 @@ pub struct SampleEntryView {
     pub standards: Vec<String>,
     pub is_baseline: bool,
     pub status: SampleLiveStatus,
-    /// `0` idle/queued, `1` session, `2` turn/tool, `3` judging, `4` done.
     pub step_phase: u8,
     pub stage_short: String,
     pub stage_text: String,
@@ -135,7 +134,6 @@ pub struct ChatSnapshot {
     pub total_tool_calls: usize,
     pub total_tokens: u64,
     pub turns: Vec<TurnReportItem>,
-    pub turns_html: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -179,18 +177,19 @@ pub struct RunSamplesRequest {
     pub strategies: Vec<AttackStrategy>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum DashboardEvent {
-    StateUpdated { snapshot: Box<DashboardStateSnapshot> },
-    CheckFinished { report: PreflightReport },
-    Notice { level: &'static str, message: String },
+/// Structured report payload returned by [`DashboardBackend::export_report_data`]
+/// so `dashboard::server` renders the HTML report and derives its filename locally.
+#[derive(Clone, Debug)]
+pub struct ReportExportData {
+    pub meta: ReportMetaInput,
+    pub items: Vec<SampleReportItem>,
 }
 
 /// Pluggable backend abstraction powering `agenttomo dashboard` (RPITIT `+ Send`).
 pub trait DashboardBackend: Send + Sync {
-    fn snapshot(&self) -> impl Future<Output = DashboardStateSnapshot> + Send;
-    fn subscribe(&self) -> broadcast::Receiver<DashboardEvent>;
+    fn snapshot(&self) -> Arc<DashboardStateSnapshot>;
+    /// Subscribe to the latest state via a coalescing `watch` channel ($O(1)$ memory, never lags).
+    fn subscribe_state(&self) -> watch::Receiver<Arc<DashboardStateSnapshot>>;
     fn run_check(&self, req: CheckRequest) -> impl Future<Output = PreflightReport> + Send;
     fn chat_send(&self, req: ChatSendRequest) -> impl Future<Output = io::Result<()>> + Send;
     fn chat_stop(&self) -> impl Future<Output = io::Result<()>> + Send;
@@ -198,7 +197,7 @@ pub trait DashboardBackend: Send + Sync {
     fn chat_clear(&self) -> impl Future<Output = io::Result<()>> + Send;
     fn run_samples(&self, req: RunSamplesRequest) -> impl Future<Output = io::Result<usize>> + Send;
     fn stop_samples(&self) -> impl Future<Output = io::Result<()>> + Send;
-    fn sample_detail_html(&self, idx: usize) -> impl Future<Output = io::Result<String>> + Send;
-    fn export_html_report(&self) -> impl Future<Output = io::Result<(String, String)>> + Send;
+    fn sample_report_item(&self, idx: usize) -> impl Future<Output = io::Result<SampleReportItem>> + Send;
+    fn export_report_data(&self) -> impl Future<Output = io::Result<ReportExportData>> + Send;
     fn shutdown(&self) -> impl Future<Output = ()> + Send;
 }

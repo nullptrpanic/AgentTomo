@@ -291,9 +291,11 @@ async fn security_boundaries_fail_closed_and_never_leak_secrets() {
         .unwrap();
     assert_eq!(missing_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
-    // Combined CSS includes shared report styles without duplicating them in assets/app.css
+    // Combined CSS & JS include shared report assets without duplicating them in dashboard assets
     let css = body_str(send(&app, Method::GET, "/assets/app.css", &[("host", &host)], None).await).await;
     assert!(css.contains(".trace-rail") && css.contains(".lanes-grid"));
+    let js = body_str(send(&app, Method::GET, "/assets/app.js", &[("host", &host)], None).await).await;
+    assert!(js.contains(".ev-jump") && js.contains(".btn-fail-expand"));
 
     // Zero plaintext secret leakage in /api/state and /api/check
     assert!(!serde_json::to_string(&get_state(&app, &host).await).unwrap().contains(TEST_SECRET));
@@ -346,7 +348,7 @@ async fn end_to_end_chat_samples_detail_sse_and_export() {
         StatusCode::ACCEPTED
     );
     let st2 = wait_state(&app, &host, |s| !s["chat"]["running"].as_bool().unwrap_or(true) && s["chat"]["total_turns"] == 2).await;
-    assert_eq!(st2["chat"]["turns"][1]["is_new_session"], true);
+    assert!(st2["chat"].get("turns").is_none());
     assert!(st2["chat"]["turns_html"].as_str().unwrap().contains("new-session-divider"));
 
     // Card 2: Single sample -> Pack -> Multi-select concurrent runs

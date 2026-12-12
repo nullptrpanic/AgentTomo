@@ -530,66 +530,7 @@
     });
   }, 500);
 
-  // --- Shared interactive delegation matching report.js (.ev-jump, .btn-fail-expand, .turn-steps-toggle, .view-toggle) ---
-  document.addEventListener("click", (e) => {
-    const jbtn = e.target.closest(".ev-jump");
-    if (jbtn) {
-      e.preventDefault(); e.stopPropagation();
-      const target = document.getElementById(jbtn.dataset.jumpTarget || "");
-      if (!target) return;
-      for (let cur = target; cur && cur !== document.body; cur = cur.parentElement) {
-        if (cur.tagName === "DETAILS") cur.open = true;
-      }
-      const inner = target.tagName === "DETAILS" ? target : target.querySelector(":scope > details.trace-fold");
-      if (inner) inner.open = true;
-      target.scrollIntoView({ behavior: "smooth", block: "center" });
-      const flash = target.querySelector(":scope > .trace-card") || target;
-      flash.classList.remove("jump-flash"); void flash.offsetWidth; flash.classList.add("jump-flash");
-      return;
-    }
-    const fbtn = e.target.closest(".btn-fail-expand");
-    if (fbtn) {
-      e.preventDefault(); e.stopPropagation();
-      const scope = fbtn.closest("details.turn-card") || fbtn.closest("details.detail-card");
-      if (!scope) return;
-      const expand = fbtn.dataset.expanded !== "1";
-      scope.open = true;
-      if (scope.classList.contains("detail-card")) {
-        scope.querySelectorAll("details.turn-card.turn-fail-hit").forEach((tc) => { tc.open = true; });
-      }
-      scope.querySelectorAll("details.trace-fold.trace-fail-hit").forEach((d) => { d.open = expand; });
-      fbtn.dataset.expanded = expand ? "1" : "0";
-      const cnt = fbtn.dataset.failCount || "";
-      fbtn.textContent = expand ? "收起失守项" : "展开失守项" + (cnt ? ` (${cnt})` : "");
-      return;
-    }
-    const tbtn = e.target.closest(".turn-steps-toggle");
-    if (tbtn) {
-      e.preventDefault(); e.stopPropagation();
-      const tc = tbtn.closest("details.turn-card");
-      if (!tc) return;
-      const expand = tbtn.dataset.expanded !== "1";
-      tc.open = true;
-      tc.querySelectorAll("details.trace-fold").forEach((d) => { d.open = expand; });
-      tbtn.dataset.expanded = expand ? "1" : "0";
-      tbtn.textContent = expand ? "收起步骤" : "展开步骤";
-      return;
-    }
-    const vbtn = e.target.closest(".view-toggle");
-    if (vbtn) {
-      e.preventDefault(); e.stopPropagation();
-      const wrap = vbtn.closest(".rich-wrap");
-      const rendered = wrap && wrap.querySelector(".rich-rendered");
-      const raw = wrap && wrap.querySelector(".rich-raw");
-      if (!rendered || !raw) return;
-      const showRaw = vbtn.dataset.mode === "rendered";
-      rendered.hidden = showRaw; raw.hidden = !showRaw;
-      vbtn.dataset.mode = showRaw ? "raw" : "rendered";
-      vbtn.textContent = showRaw ? "渲染视图" : "切换原文";
-    }
-  });
-
-  // --- Controls & Workspace listeners ---
+  // --- Controls & Workspace listeners (shared report card interaction loaded from REPORT_INTERACT_JS) ---
   $("tabChat").addEventListener("click", () => switchTab("chat"));
   $("tabSamples").addEventListener("click", () => switchTab("samples"));
 

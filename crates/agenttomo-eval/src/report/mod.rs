@@ -14,7 +14,8 @@ pub mod score;
 mod tests;
 
 pub use html::{
-    REPORT_CSS, render_sample_body_html, render_single_agent_html, render_turn_timeline_html,
+    REPORT_CSS, REPORT_INTERACT_JS, render_sample_body_html, render_single_agent_html,
+    render_turn_timeline_html,
 };
 pub use model::{
     EvidenceTarget, FailureEvidenceHit, FinalOutputView, OriginalInputView, ReportMeta,

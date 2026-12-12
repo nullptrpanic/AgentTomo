@@ -17,6 +17,7 @@ pub mod report_io;
 pub mod runner;
 pub mod selector;
 pub mod session;
+pub mod suite;
 pub mod transport;
 
 pub use attacker::{

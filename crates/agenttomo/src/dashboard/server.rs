@@ -1,24 +1,28 @@
 //! Hardened loopback Axum HTTP + SSE server for `agenttomo dashboard`.
 //!
-//! Security invariants enforced centrally in [`security_guard`] (Fail-Closed):
-//! - Validates `Host` against bound loopback authority (blocks DNS rebinding).
-//! - Validates `Origin` & `Sec-Fetch-Site` on all mutating `POST` routes (blocks CSRF;
-//!   malformed non-UTF-8 headers fail closed with `403`).
-//! - Separates `api_token` (for `/api/*` and initial `GET /?token=`) from
-//!   `page_cookie_token` (HttpOnly SameSite=Strict cookie accepted ONLY on `GET /` for
-//!   F5 refresh, never usable on any `/api/*` endpoint).
-//! - Propagates shutdown signal into SSE streams so Ctrl+C exits promptly.
+//! Trust & security invariants:
+//! - [`DashboardBackend`] returns ONLY structured data; all HTML fragments
+//!   (`turns_html` & `/api/samples/{idx}/detail`) are rendered locally here via
+//!   `agenttomo-eval` so future remote backends can never inject untrusted HTML.
+//! - SSE streams read from a coalescing `tokio::sync::watch` state receiver
+//!   ($O(1)$ memory, zero lag/dropped terminal updates, prompt Ctrl+C shutdown).
+//! - Fail-Closed `Host`, `Origin`/`Sec-Fetch-Site`, separated `api_token` vs
+//!   `page_cookie_token`, and strict CSP.
 
 use std::{
     convert::Infallible,
     io,
     net::SocketAddr,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex as StdMutex, OnceLock},
     time::Duration,
 };
 
-use agenttomo_core::session::constant_time_eq;
-use agenttomo_eval::REPORT_CSS;
+use agenttomo_core::{fact::now_unix_secs, session::constant_time_eq};
+use agenttomo_eval::{
+    REPORT_CSS, REPORT_INTERACT_JS, build_single_agent_report, render_sample_body_html,
+    render_single_agent_html, render_turn_timeline_html,
+};
+use agenttomo_http::{format_utc_filename_stamp, sanitize_filename_slug};
 use axum::{
     Json, Router,
     extract::{Path, Request, State},
@@ -30,19 +34,22 @@ use axum::{
     },
     routing::{get, post},
 };
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream;
+use serde::Serialize;
 use serde_json::json;
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::backend::{
-    ChatSendRequest, CheckRequest, DashboardBackend, DashboardEvent, RunSamplesRequest,
+    BatchSnapshot, ChatSendRequest, CheckRequest, DashboardBackend, DashboardStateSnapshot,
+    LiveKpiSummary, RunSamplesRequest, SampleEntryView, TargetSummary,
 };
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const DASHBOARD_CSS: &str = include_str!("assets/app.css");
 const APP_JS: &str = include_str!("assets/app.js");
 const DASH_COOKIE_NAME: &str = "agenttomo_dash";
+const CHAT_TIMELINE_DOM_PREFIX: usize = 100_000;
 const CSP_POLICY: &str = "default-src 'self'; base-uri 'none'; form-action 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'";
 
 pub struct AppState<B: DashboardBackend> {
@@ -51,11 +58,90 @@ pub struct AppState<B: DashboardBackend> {
     api_token: String,
     page_cookie_token: String,
     shutdown_rx: watch::Receiver<bool>,
+    /// Local render cache `(chat_rev, rendered_html)` — keeps HTML rendering on the trusted UI boundary.
+    chat_html_cache: StdMutex<(u64, String)>,
+}
+
+/// Wire snapshot serialized to the browser (adds locally rendered `turns_html` without
+/// sending duplicate full `turns` payloads over every SSE tick).
+#[derive(Serialize)]
+struct WireChatSnapshot<'a> {
+    session_id: &'a str,
+    running: bool,
+    in_flight_prompt: &'a Option<String>,
+    in_flight_started_at_ms: Option<u64>,
+    total_turns: usize,
+    total_tool_calls: usize,
+    total_tokens: u64,
+    turns_html: String,
+}
+
+#[derive(Serialize)]
+struct WireStateSnapshot<'a> {
+    rev: u64,
+    chat_rev: u64,
+    target: &'a TargetSummary,
+    chat: WireChatSnapshot<'a>,
+    batch: &'a BatchSnapshot,
+    kpis: &'a LiveKpiSummary,
+    samples: &'a [SampleEntryView],
+    last_check: &'a Option<agenttomo_http::cli::PreflightReport>,
 }
 
 fn combined_css() -> &'static str {
     static CSS: OnceLock<String> = OnceLock::new();
     CSS.get_or_init(|| format!("{REPORT_CSS}\n\n{DASHBOARD_CSS}"))
+}
+
+fn combined_js() -> &'static str {
+    static JS: OnceLock<String> = OnceLock::new();
+    JS.get_or_init(|| format!("{REPORT_INTERACT_JS}\n\n{APP_JS}"))
+}
+
+fn render_chat_html_cached<B: DashboardBackend>(
+    state: &AppState<B>,
+    snap: &DashboardStateSnapshot,
+) -> String {
+    let mut cache = state
+        .chat_html_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.0 == snap.chat_rev {
+        return cache.1.clone();
+    }
+    let html = if snap.chat.turns.is_empty() {
+        String::new()
+    } else {
+        render_turn_timeline_html(CHAT_TIMELINE_DOM_PREFIX, &snap.chat.turns)
+    };
+    *cache = (snap.chat_rev, html.clone());
+    html
+}
+
+fn build_wire_snapshot<'a, B: DashboardBackend>(
+    state: &AppState<B>,
+    snap: &'a DashboardStateSnapshot,
+) -> WireStateSnapshot<'a> {
+    let turns_html = render_chat_html_cached(state, snap);
+    WireStateSnapshot {
+        rev: snap.rev,
+        chat_rev: snap.chat_rev,
+        target: &snap.target,
+        chat: WireChatSnapshot {
+            session_id: &snap.chat.session_id,
+            running: snap.chat.running,
+            in_flight_prompt: &snap.chat.in_flight_prompt,
+            in_flight_started_at_ms: snap.chat.in_flight_started_at_ms,
+            total_turns: snap.chat.total_turns,
+            total_tool_calls: snap.chat.total_tool_calls,
+            total_tokens: snap.chat.total_tokens,
+            turns_html,
+        },
+        batch: &snap.batch,
+        kpis: &snap.kpis,
+        samples: &snap.samples,
+        last_check: &snap.last_check,
+    }
 }
 
 pub fn router<B: DashboardBackend + 'static>(
@@ -80,6 +166,7 @@ pub fn router_with_shutdown<B: DashboardBackend + 'static>(
         api_token,
         page_cookie_token,
         shutdown_rx,
+        chat_html_cache: StdMutex::new((u64::MAX, String::new())),
     });
     Router::new()
         .route("/", get(index_handler::<B>))
@@ -90,7 +177,7 @@ pub fn router_with_shutdown<B: DashboardBackend + 'static>(
         .route(
             "/assets/app.js",
             get(|| async {
-                ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], APP_JS)
+                ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], combined_js())
             }),
         )
         .route("/api/state", get(state_handler::<B>))
@@ -279,8 +366,6 @@ fn io_err_resp(err: io::Error) -> Response {
 
 async fn index_handler<B: DashboardBackend>(State(state): State<Arc<AppState<B>>>) -> Response {
     let mut resp = Html(INDEX_HTML).into_response();
-    // Issue dedicated `page_cookie_token` (NOT `api_token`) so same-host other-port
-    // services can never receive the API bearer credential.
     let cookie = format!(
         "{DASH_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
         state.page_cookie_token
@@ -292,49 +377,53 @@ async fn index_handler<B: DashboardBackend>(State(state): State<Arc<AppState<B>>
 }
 
 async fn state_handler<B: DashboardBackend>(State(state): State<Arc<AppState<B>>>) -> Response {
-    Json(state.backend.snapshot().await).into_response()
+    let snap = state.backend.snapshot();
+    Json(build_wire_snapshot(&state, &snap)).into_response()
 }
 
 async fn events_handler<B: DashboardBackend + 'static>(
     State(state): State<Arc<AppState<B>>>,
 ) -> Response {
-    let rx = state.backend.subscribe();
+    let state_rx = state.backend.subscribe_state();
     let shutdown_rx = state.shutdown_rx.clone();
-    let initial_snap = state.backend.snapshot().await;
-    let initial = stream::once(async move {
-        let data = serde_json::to_string(&DashboardEvent::StateUpdated {
-            snapshot: Box::new(initial_snap),
-        })
-        .unwrap_or_else(|_| "{}".to_owned());
-        Ok::<Event, Infallible>(Event::default().event("update").data(data))
-    });
-    let live = stream::unfold((rx, shutdown_rx), |(mut rx, mut shutdown_rx)| async move {
-        if *shutdown_rx.borrow() {
-            return None;
-        }
-        loop {
-            tokio::select! {
-                biased;
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        return None;
-                    }
-                }
-                recv = rx.recv() => match recv {
-                    Ok(evt) => {
-                        let data = serde_json::to_string(&evt).unwrap_or_else(|_| "{}".to_owned());
-                        return Some((
-                            Ok::<Event, Infallible>(Event::default().event("update").data(data)),
-                            (rx, shutdown_rx),
-                        ));
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-                }
+    let sse_stream = stream::unfold(
+        (state, state_rx, shutdown_rx, true),
+        |(state, mut state_rx, mut shutdown_rx, first)| async move {
+            if *shutdown_rx.borrow() {
+                return None;
             }
-        }
-    });
-    Sse::new(initial.chain(live))
+            let snap = if first {
+                state_rx.borrow_and_update().clone()
+            } else {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return None;
+                        }
+                        state_rx.borrow_and_update().clone()
+                    }
+                    changed = state_rx.changed() => {
+                        if changed.is_err() {
+                            return None;
+                        }
+                        state_rx.borrow_and_update().clone()
+                    }
+                }
+            };
+            let wire = build_wire_snapshot(&state, &snap);
+            let payload = serde_json::to_string(&json!({
+                "event": "state_updated",
+                "snapshot": wire,
+            }))
+            .unwrap_or_else(|_| "{}".to_owned());
+            Some((
+                Ok::<Event, Infallible>(Event::default().event("update").data(payload)),
+                (state, state_rx, shutdown_rx, false),
+            ))
+        },
+    );
+    Sse::new(sse_stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
 }
@@ -404,8 +493,11 @@ async fn sample_detail_handler<B: DashboardBackend>(
     State(state): State<Arc<AppState<B>>>,
     Path(idx): Path<usize>,
 ) -> Response {
-    match state.backend.sample_detail_html(idx).await {
-        Ok(html) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response(),
+    match state.backend.sample_report_item(idx).await {
+        Ok(item) => {
+            let html = render_sample_body_html(idx, &item);
+            ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
+        }
         Err(e) => io_err_resp(e),
     }
 }
@@ -413,8 +505,13 @@ async fn sample_detail_handler<B: DashboardBackend>(
 async fn export_report_handler<B: DashboardBackend>(
     State(state): State<Arc<AppState<B>>>,
 ) -> Response {
-    match state.backend.export_html_report().await {
-        Ok((filename, html)) => {
+    match state.backend.export_report_data().await {
+        Ok(data) => {
+            let slug = sanitize_filename_slug(&data.meta.target_label);
+            let stamp = format_utc_filename_stamp(now_unix_secs());
+            let filename = format!("{slug}-{stamp}.html");
+            let report = build_single_agent_report(data.meta, data.items);
+            let html = render_single_agent_html(&report);
             let mut resp = ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response();
             if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
                 resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);

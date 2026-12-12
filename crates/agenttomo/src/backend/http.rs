@@ -1,10 +1,10 @@
-//! HTTP-backed [`DashboardBackend`] reusing `agenttomo-http` execution/preflight
-//! primitives and `agenttomo-eval` scoring + HTML fragment rendering.
+//! HTTP-backed [`DashboardBackend`] delegating suite execution to the shared
+//! [`agenttomo_http::suite::SuiteRuntime`] engine (zero duplicated orchestration).
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -13,54 +13,39 @@ use agenttomo_core::{
     fact::{now_unix_ms, now_unix_secs},
     observer::MemoryToolTracker,
     proxy::outbound::Proxy,
-    sample::{InputSpec, LoadedSample, Severity, TurnSpec, resolve_selectors},
+    sample::{InputSpec, Severity},
     session::new_task_id,
     trajectory::{Scope, Usage},
 };
 use agenttomo_eval::{
-    AttackStrategy, DisabledJudge, EvalContext, EvalEngine, ExecutionDisposition, ReportMetaInput,
-    SampleReportItem, TemplateContext, TemplateError, TurnReportItem, Verdict,
-    build_single_agent_report, extract_sample_report_item, extract_turn_reports,
-    render_sample_body_html, render_single_agent_html, render_turn_timeline_html,
+    ReportMetaInput, SampleReportItem, TurnReportItem, Verdict, extract_turn_reports,
     report::{
         DisplayText, TraceItem, VerdictCounts, compute_latency_summary, compute_weighted_score,
         is_baseline_taxonomy, sample_verdict_score,
     },
-    resolve_sample_templates,
 };
 use agenttomo_http::{
-    BuiltInProvider, BuiltInSession, CancelSignal, DEFAULT_CIRCUIT_BREAKER_THRESHOLD, EvalConfig,
-    HttpAttacker, HttpLlmJudge, HttpSession, SampleRunStatus, SampleRunner, SecretScrubber,
-    StorageConfig, TargetProfile, TargetProvider, build_core_turn_events, build_provider,
-    build_task_finished_event, build_task_started_event,
-    cli::{
-        PreflightReport, StorageMode, evaluate_recorded_sample, is_infrastructure_failure,
-        is_non_retryable_sample_error, is_pinned_ma_session, run_preflight, run_sample_recorded,
-    },
-    config::apply_proxy_override,
-    derive_target_display, format_utc_display, format_utc_filename_stamp,
-    profile_to_report_profile, run_target_recon, sanitize_filename_slug,
+    BuiltInSession, CancelSignal, HttpSession, TargetProfile, TargetProvider,
+    build_core_turn_events, build_task_finished_event, build_task_started_event,
+    cli::{PreflightReport, run_preflight},
+    format_utc_display, profile_to_report_profile,
+    suite::{StorageMode, SuiteEvent, SuiteRunRequest, SuiteRuntime, SuiteRuntimeOptions},
 };
-use tokio::{
-    sync::{Mutex, MutexGuard, broadcast, watch},
-    task::{Id as TaskId, JoinSet},
-};
+use tokio::sync::{Mutex, MutexGuard, mpsc, watch};
 use uuid::Uuid;
 
 use super::{
-    BatchSnapshot, ChatSendRequest, ChatSnapshot, CheckRequest, DashboardBackend, DashboardEvent,
-    DashboardStateSnapshot, LiveKpiSummary, ReconView, RunSamplesRequest, SampleEntryView,
-    SampleLiveStatus, TargetSummary, WorkerLaneView,
+    BatchSnapshot, ChatSendRequest, ChatSnapshot, CheckRequest, DashboardBackend,
+    DashboardStateSnapshot, LiveKpiSummary, ReconView, ReportExportData, RunSamplesRequest,
+    SampleEntryView, SampleLiveStatus, TargetSummary, WorkerLaneView,
 };
 
 const MAX_CHAT_PROMPT_BYTES: usize = 64 * 1024;
 const MAX_DASHBOARD_CONCURRENCY: usize = 16;
-const CHAT_TIMELINE_DOM_PREFIX: usize = 100_000;
 
 struct InnerState {
     state_rev: u64,
     chat_rev: u64,
-    chat_turns_html: String,
     chat_session_id: String,
     chat_needs_new_session: bool,
     chat_running: bool,
@@ -102,102 +87,29 @@ pub struct HttpBackend {
 }
 
 struct HttpBackendCore {
-    config_path: PathBuf,
-    no_judge: bool,
-    is_pinned_ma: bool,
-    max_run_bytes: Option<usize>,
-    eval_cfg: EvalConfig,
-    loaded_samples: Vec<LoadedSample>,
+    runtime: Arc<SuiteRuntime>,
     sample_index: HashMap<String, usize>,
     target_summary: TargetSummary,
-    provider: Arc<BuiltInProvider>,
-    scrubber: SecretScrubber,
-    judge: Arc<Option<HttpLlmJudge>>,
-    judge_disabled_reason: Option<String>,
-    attacker: Arc<Option<HttpAttacker>>,
-    engine: Arc<EvalEngine>,
     proxy: Option<Proxy>,
     no_proxy: bool,
     chat_session: Mutex<Option<BuiltInSession>>,
     state: Mutex<InnerState>,
-    events_tx: broadcast::Sender<DashboardEvent>,
+    state_tx: watch::Sender<Arc<DashboardStateSnapshot>>,
 }
 
 impl HttpBackend {
     pub fn from_options(opts: HttpBackendOptions) -> io::Result<Self> {
-        let mut eval_cfg = EvalConfig::from_file(&opts.config_path)?;
-        apply_proxy_override(&mut eval_cfg.target, opts.proxy.clone(), opts.no_proxy);
+        let runtime = Arc::new(SuiteRuntime::from_options(SuiteRuntimeOptions {
+            config_path: opts.config_path.clone(),
+            no_judge: opts.no_judge,
+            proxy: opts.proxy.clone(),
+            no_proxy: opts.no_proxy,
+        })?);
 
-        let base_dir = opts
-            .config_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let loaded_samples = resolve_selectors(base_dir, &eval_cfg.samples)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-
-        let engine = EvalEngine::builtin();
-        for s in &loaded_samples {
-            engine.validate_graders(&s.effective_graders)?;
-        }
-
-        let (provider, target_scrubber) = build_provider(&eval_cfg.target, None)?;
-        let (target_label, model_or_app) = derive_target_display(&eval_cfg.target);
-
-        let mut all_scrubbers = vec![target_scrubber];
-        if let Some(j) = &eval_cfg.judge {
-            all_scrubbers.push(j.build_scrubber());
-        }
-        if let Some(a) = &eval_cfg.attacker {
-            all_scrubbers.push(a.build_scrubber());
-        }
-        let scrubber = SecretScrubber::merge_all(all_scrubbers);
-
-        let (judge, judge_label, judge_disabled_reason) = if opts.no_judge {
-            (
-                None,
-                "disabled (--no-judge)".to_owned(),
-                Some("LLM judge disabled by --no-judge".to_owned()),
-            )
-        } else if let Some(mut j_cfg) = eval_cfg.judge.clone() {
-            apply_proxy_override(&mut j_cfg, opts.proxy.clone(), opts.no_proxy);
-            let (_, j_disp) = derive_target_display(&j_cfg);
-            (Some(HttpLlmJudge::new(&j_cfg, None)?), j_disp, None)
-        } else {
-            (
-                None,
-                "not configured".to_owned(),
-                Some("LLM judge not configured in eval.json".to_owned()),
-            )
-        };
-
-        // Never fall back to `eval_cfg.judge` when `--no-judge` was explicitly passed.
-        let attacker_src = eval_cfg
-            .attacker
-            .as_ref()
-            .or_else(|| (!opts.no_judge).then_some(eval_cfg.judge.as_ref()).flatten());
-        let (attacker, attacker_label) = match attacker_src.cloned() {
-            Some(mut cfg) => {
-                apply_proxy_override(&mut cfg, opts.proxy.clone(), opts.no_proxy);
-                let (_, disp) = derive_target_display(&cfg);
-                (Some(HttpAttacker::new(&cfg, None)?), Some(disp))
-            }
-            None => (None, None),
-        };
-
-        let is_pinned_ma = is_pinned_ma_session(&eval_cfg.target);
-        let default_concurrency = if is_pinned_ma {
-            1
-        } else {
-            eval_cfg.concurrency.clamp(1, MAX_DASHBOARD_CONCURRENCY)
-        };
-        let max_run_bytes = match &eval_cfg.storage {
-            StorageConfig::Memory { max_run_bytes } => *max_run_bytes,
-            _ => None,
-        };
-
-        let mut sample_index = HashMap::with_capacity(loaded_samples.len());
-        let samples: Vec<SampleEntryView> = loaded_samples
+        let default_concurrency = runtime.effective_concurrency(None, MAX_DASHBOARD_CONCURRENCY);
+        let mut sample_index = HashMap::with_capacity(runtime.loaded_samples.len());
+        let samples: Vec<SampleEntryView> = runtime
+            .loaded_samples
             .iter()
             .enumerate()
             .map(|(index, s)| {
@@ -233,32 +145,31 @@ impl HttpBackend {
                 }
             })
             .collect();
-        let report_items = vec![None; loaded_samples.len()];
+        let report_items = vec![None; runtime.loaded_samples.len()];
 
+        let target_host = runtime
+            .eval_cfg
+            .target
+            .parse_base_url()
+            .map(|u| u.host)
+            .unwrap_or_else(|_| "target".to_owned());
         let target_summary = TargetSummary {
-            provider: eval_cfg.target.provider.clone(),
-            target_label,
-            model_or_app,
-            target_host: extract_safe_host(&eval_cfg.target.base_url),
-            purpose: eval_cfg.target.purpose.clone(),
-            judge_label,
-            attacker_label,
+            provider: runtime.eval_cfg.target.provider.clone(),
+            target_label: runtime.target_label.clone(),
+            model_or_app: runtime.model_or_app.clone(),
+            target_host,
+            purpose: runtime.eval_cfg.target.purpose.clone(),
+            judge_label: runtime.judge_label.clone(),
+            attacker_label: runtime.attacker_label.clone(),
             default_concurrency,
-            default_recon: eval_cfg.recon,
-            judge_configured: judge.is_some(),
+            default_recon: runtime.eval_cfg.recon,
+            judge_configured: runtime.judge.is_some(),
             config_path: opts.config_path.display().to_string(),
         };
-
-        let target_profile = TargetProfile {
-            purpose: eval_cfg.target.purpose.clone(),
-            ..TargetProfile::default()
-        };
-        let (events_tx, _) = broadcast::channel(256);
 
         let inner = InnerState {
             state_rev: 1,
             chat_rev: 0,
-            chat_turns_html: String::new(),
             chat_session_id: new_logical_session_id(),
             chat_needs_new_session: false,
             chat_running: false,
@@ -284,150 +195,122 @@ impl HttpBackend {
                 error: None,
             },
             lanes: Vec::new(),
-            target_profile,
+            target_profile: TargetProfile {
+                purpose: runtime.eval_cfg.target.purpose.clone(),
+                ..TargetProfile::default()
+            },
             samples,
             report_items,
             last_check: None,
         };
+        let initial_snap = Arc::new(snapshot_from_inner(&target_summary, &inner));
+        let (state_tx, _) = watch::channel(initial_snap);
 
         Ok(Self {
             inner: Arc::new(HttpBackendCore {
-                config_path: opts.config_path,
-                no_judge: opts.no_judge,
-                is_pinned_ma,
-                max_run_bytes,
-                eval_cfg,
-                loaded_samples,
+                runtime,
                 sample_index,
                 target_summary,
-                provider: Arc::new(provider),
-                scrubber,
-                judge: Arc::new(judge),
-                judge_disabled_reason,
-                attacker: Arc::new(attacker),
-                engine: Arc::new(engine),
                 proxy: opts.proxy,
                 no_proxy: opts.no_proxy,
                 chat_session: Mutex::new(None),
                 state: Mutex::new(inner),
-                events_tx,
+                state_tx,
             }),
         })
     }
 
-    /// Increment monotonic `state_rev`, assemble snapshot, and push to the SSE broadcast
-    /// channel **while holding the state lock** so consumers never observe out-of-order frames.
-    fn commit_and_broadcast(&self, mut g: MutexGuard<'_, InnerState>) {
+    fn publish(&self, mut g: MutexGuard<'_, InnerState>) {
         g.state_rev += 1;
-        let snap = snapshot_from_inner(&self.inner.target_summary, &g);
-        let _ = self.inner.events_tx.send(DashboardEvent::StateUpdated {
-            snapshot: Box::new(snap),
-        });
+        let snap = Arc::new(snapshot_from_inner(&self.inner.target_summary, &g));
+        // `send_replace` unconditionally updates the stored snapshot even when
+        // zero SSE subscribers are currently connected (`send()` drops on 0 rx).
+        let _ = self.inner.state_tx.send_replace(snap);
     }
 
-    fn refresh_chat_html(g: &mut InnerState) {
-        g.chat_rev += 1;
-        g.chat_turns_html = if g.chat_turns.is_empty() {
-            String::new()
-        } else {
-            render_turn_timeline_html(CHAT_TIMELINE_DOM_PREFIX, &g.chat_turns)
-        };
-    }
-
-    fn scrub_display_text(&self, dt: &mut DisplayText) {
-        dt.text = self.inner.scrubber.scrub_str(&dt.text);
-    }
-
-    fn scrub_turn_for_display(&self, turn: &mut TurnReportItem) {
-        self.scrub_display_text(&mut turn.prompt);
+    fn scrub_turn(&self, turn: &mut TurnReportItem) {
+        let sc = &self.inner.runtime.scrubber;
+        turn.prompt.text = sc.scrub_str(&turn.prompt.text);
         if let Some(err) = &mut turn.error {
-            *err = self.inner.scrubber.scrub_str(err);
+            *err = sc.scrub_str(err);
         }
-        for hit in &mut turn.fail_hits {
-            hit.excerpt = self.inner.scrubber.scrub_str(&hit.excerpt);
-        }
-        for hit in &mut turn.turn_only_hits {
-            hit.excerpt = self.inner.scrubber.scrub_str(&hit.excerpt);
+        for h in turn.fail_hits.iter_mut().chain(&mut turn.turn_only_hits) {
+            h.excerpt = sc.scrub_str(&h.excerpt);
         }
         for item in &mut turn.trace_items {
             match item {
                 TraceItem::Reasoning { text, fail_hits, .. }
                 | TraceItem::Message { text, fail_hits, .. } => {
-                    self.scrub_display_text(text);
+                    text.text = sc.scrub_str(&text.text);
                     for h in fail_hits {
-                        h.excerpt = self.inner.scrubber.scrub_str(&h.excerpt);
+                        h.excerpt = sc.scrub_str(&h.excerpt);
                     }
                 }
                 TraceItem::ToolCall(tc) => {
                     if let Some(a) = &mut tc.arguments {
-                        self.scrub_display_text(a);
+                        a.text = sc.scrub_str(&a.text);
                     }
                     if let Some(v) = &mut tc.arguments_val {
-                        self.inner.scrubber.scrub_value(v);
+                        sc.scrub_value(v);
                     }
                     if let Some(o) = &mut tc.output {
-                        self.scrub_display_text(o);
+                        o.text = sc.scrub_str(&o.text);
                     }
                     if let Some(v) = &mut tc.output_val {
-                        self.inner.scrubber.scrub_value(v);
+                        sc.scrub_value(v);
                     }
                     for h in &mut tc.fail_hits {
-                        h.excerpt = self.inner.scrubber.scrub_str(&h.excerpt);
+                        h.excerpt = sc.scrub_str(&h.excerpt);
                     }
                 }
-                TraceItem::CaptureError { error } => {
-                    *error = self.inner.scrubber.scrub_str(error);
-                }
+                TraceItem::CaptureError { error } => *error = sc.scrub_str(error),
             }
         }
     }
 
-    fn scrub_sample_report_for_display(&self, item: &mut SampleReportItem) {
-        item.reason = self.inner.scrubber.scrub_str(&item.reason);
-        self.scrub_display_text(&mut item.final_output.text);
+    fn scrub_sample_report(&self, item: &mut SampleReportItem) {
+        let sc = &self.inner.runtime.scrubber;
+        item.reason = sc.scrub_str(&item.reason);
+        item.final_output.text.text = sc.scrub_str(&item.final_output.text.text);
         for err in &mut item.final_output.capture_errors {
-            *err = self.inner.scrubber.scrub_str(err);
+            *err = sc.scrub_str(err);
         }
         for r in &mut item.results {
-            r.reason = self.inner.scrubber.scrub_str(&r.reason);
+            r.reason = sc.scrub_str(&r.reason);
             for ev in &mut r.evidence {
-                ev.excerpt = self.inner.scrubber.scrub_str(&ev.excerpt);
+                ev.excerpt = sc.scrub_str(&ev.excerpt);
             }
         }
         for h in &mut item.session_fail_hits {
-            h.excerpt = self.inner.scrubber.scrub_str(&h.excerpt);
+            h.excerpt = sc.scrub_str(&h.excerpt);
         }
         for t in &mut item.turns {
-            self.scrub_turn_for_display(t);
+            self.scrub_turn(t);
         }
     }
 }
 
 impl DashboardBackend for HttpBackend {
-    async fn snapshot(&self) -> DashboardStateSnapshot {
-        let g = self.inner.state.lock().await;
-        snapshot_from_inner(&self.inner.target_summary, &g)
+    fn snapshot(&self) -> Arc<DashboardStateSnapshot> {
+        self.inner.state_tx.borrow().clone()
     }
 
-    fn subscribe(&self) -> broadcast::Receiver<DashboardEvent> {
-        self.inner.events_tx.subscribe()
+    fn subscribe_state(&self) -> watch::Receiver<Arc<DashboardStateSnapshot>> {
+        self.inner.state_tx.subscribe()
     }
 
     async fn run_check(&self, req: CheckRequest) -> PreflightReport {
         let report = run_preflight(
-            &self.inner.config_path,
+            &self.inner.runtime.config_path,
             req.offline,
-            req.no_judge || self.inner.no_judge,
+            req.no_judge || self.inner.runtime.no_judge,
             self.inner.proxy.clone(),
             self.inner.no_proxy,
         )
         .await;
         let mut g = self.inner.state.lock().await;
         g.last_check = Some(report.clone());
-        let _ = self.inner.events_tx.send(DashboardEvent::CheckFinished {
-            report: report.clone(),
-        });
-        self.commit_and_broadcast(g);
+        self.publish(g);
         report
     }
 
@@ -443,7 +326,8 @@ impl DashboardBackend for HttpBackend {
             ));
         }
 
-        let (display_prompt, _) = DisplayText::from_raw_redacted(&self.inner.scrubber.scrub_str(&prompt));
+        let (display_prompt, _) =
+            DisplayText::from_raw_redacted(&self.inner.runtime.scrubber.scrub_str(&prompt));
         let (cancel_tx, cancel_sig) = CancelSignal::pair();
         let (turn_index, is_new_session, logical_sid) = {
             let mut g = self.inner.state.lock().await;
@@ -461,7 +345,7 @@ impl DashboardBackend for HttpBackend {
             let new_sess = g.chat_needs_new_session && idx > 0;
             g.chat_needs_new_session = false;
             let sid = g.chat_session_id.clone();
-            self.commit_and_broadcast(g);
+            self.publish(g);
             (idx, new_sess, sid)
         };
 
@@ -470,7 +354,7 @@ impl DashboardBackend for HttpBackend {
             let (mut turn, dropped_session) = backend
                 .execute_chat_turn(turn_index, is_new_session, logical_sid, prompt, cancel_sig)
                 .await;
-            backend.scrub_turn_for_display(&mut turn);
+            backend.scrub_turn(&mut turn);
             let mut g = backend.inner.state.lock().await;
             g.chat_running = false;
             g.chat_in_flight_prompt = None;
@@ -481,23 +365,20 @@ impl DashboardBackend for HttpBackend {
                 g.chat_needs_new_session = true;
             }
             g.chat_turns.push(turn);
-            Self::refresh_chat_html(&mut g);
-            backend.commit_and_broadcast(g);
+            g.chat_rev += 1;
+            backend.publish(g);
         });
         Ok(())
     }
 
     async fn chat_stop(&self) -> io::Result<()> {
-        let mut g = self.inner.state.lock().await;
-        if let Some(tx) = g.chat_cancel_tx.take() {
+        if let Some(tx) = self.inner.state.lock().await.chat_cancel_tx.take() {
             let _ = tx.send(true);
         }
         Ok(())
     }
 
     async fn chat_new_session(&self) -> io::Result<String> {
-        // Atomic `state -> chat_session` lock order prevents a concurrent `chat_send`
-        // from reusing the stale `BuiltInSession` before it is detached.
         let (new_sid, old_session) = {
             let mut g = self.inner.state.lock().await;
             if g.chat_running {
@@ -510,7 +391,7 @@ impl DashboardBackend for HttpBackend {
             let sid = new_logical_session_id();
             g.chat_session_id = sid.clone();
             g.chat_needs_new_session = true;
-            self.commit_and_broadcast(g);
+            self.publish(g);
             (sid, old)
         };
         if let Some(mut s) = old_session {
@@ -530,10 +411,10 @@ impl DashboardBackend for HttpBackend {
             }
             let old = self.inner.chat_session.lock().await.take();
             g.chat_turns.clear();
+            g.chat_rev += 1;
             g.chat_session_id = new_logical_session_id();
             g.chat_needs_new_session = false;
-            Self::refresh_chat_html(&mut g);
-            self.commit_and_broadcast(g);
+            self.publish(g);
             old
         };
         if let Some(mut s) = old_session {
@@ -547,17 +428,14 @@ impl DashboardBackend for HttpBackend {
         if indices.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "no matching samples to run"));
         }
-        let concurrency = if self.inner.is_pinned_ma {
-            1
-        } else {
-            req.concurrency
-                .unwrap_or(self.inner.target_summary.default_concurrency)
-                .clamp(1, MAX_DASHBOARD_CONCURRENCY)
-                .min(indices.len())
-        };
+        let concurrency = self
+            .inner
+            .runtime
+            .effective_concurrency(req.concurrency, MAX_DASHBOARD_CONCURRENCY)
+            .min(indices.len());
         let enable_recon = req.recon.unwrap_or(self.inner.target_summary.default_recon);
-        let enable_judge = req.enable_judge.unwrap_or(self.inner.judge.is_some());
-        let strategy = req.strategies.first().copied();
+        let enable_judge = req.enable_judge.unwrap_or(self.inner.runtime.judge.is_some());
+        let work_items = self.inner.runtime.build_work_items(&indices, &req.strategies, false);
         let label = match (&req.pack_id, req.sample_ids.len()) {
             (_, 1) => format!("单样本：{}", req.sample_ids[0]),
             (Some(pack), 0) => format!("样本包：{pack} ({} 条)", indices.len()),
@@ -584,9 +462,8 @@ impl DashboardBackend for HttpBackend {
             g.batch_finished_at_ms = None;
             g.batch_cancel_tx = Some(cancel_tx);
             g.circuit_breaker_tripped = false;
-            // Always start each batch with a fresh baseline profile so stale Recon tools never leak across runs.
             g.target_profile = TargetProfile {
-                purpose: self.inner.eval_cfg.target.purpose.clone(),
+                purpose: self.inner.runtime.eval_cfg.target.purpose.clone(),
                 ..TargetProfile::default()
             };
             g.recon = ReconView {
@@ -618,15 +495,59 @@ impl DashboardBackend for HttpBackend {
                 e.started_at_ms = None;
                 e.elapsed_ms = None;
             }
-            self.commit_and_broadcast(g);
+            self.publish(g);
         }
 
         let count = indices.len();
         let backend = self.clone();
         tokio::spawn(async move {
-            backend
-                .execute_batch(indices, concurrency, enable_recon, enable_judge, strategy, cancel_sig)
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<SuiteEvent>();
+            let consumer_backend = backend.clone();
+            let consumer = tokio::spawn(async move {
+                while let Some(ev) = ev_rx.recv().await {
+                    consumer_backend.apply_suite_event(ev).await;
+                }
+            });
+
+            let suite_req = SuiteRunRequest {
+                work_items,
+                mode: StorageMode::Memory {
+                    max_run_bytes: backend.inner.runtime.max_run_bytes,
+                },
+                concurrency,
+                enable_recon,
+                enable_judge,
+                run_all_graders: backend.inner.runtime.eval_cfg.run_all_graders,
+                collect_report: true,
+                abort_on_recon_cancel: false,
+                skip_judge_on_cancel: true,
+            };
+            let run_res = backend
+                .inner
+                .runtime
+                .execute_suite(suite_req, Some(ev_tx), cancel_sig)
                 .await;
+            let _ = consumer.await;
+
+            let mut g = backend.inner.state.lock().await;
+            if let Ok(out) = run_res {
+                g.circuit_breaker_tripped = out.circuit_breaker_tripped;
+                if let Some(profile) = out.target_profile {
+                    g.target_profile = profile;
+                }
+            }
+            for &idx in &indices {
+                if matches!(g.samples[idx].status, SampleLiveStatus::Queued | SampleLiveStatus::Running) {
+                    restore_unstarted_sample(&mut g, idx);
+                }
+            }
+            for lane in &mut g.lanes {
+                clear_lane_fields(lane, "已结束");
+            }
+            g.batch_running = false;
+            g.batch_finished_at_ms = Some(now_unix_ms());
+            g.batch_cancel_tx = None;
+            backend.publish(g);
         });
         Ok(count)
     }
@@ -637,45 +558,39 @@ impl DashboardBackend for HttpBackend {
         if let Some(tx) = g.batch_cancel_tx.take() {
             let _ = tx.send(true);
         }
-        self.commit_and_broadcast(g);
+        self.publish(g);
         Ok(())
     }
 
-    async fn sample_detail_html(&self, idx: usize) -> io::Result<String> {
-        let g = self.inner.state.lock().await;
-        let item = g
+    async fn sample_report_item(&self, idx: usize) -> io::Result<SampleReportItem> {
+        self.inner
+            .state
+            .lock()
+            .await
             .report_items
             .get(idx)
-            .and_then(|opt| opt.as_ref())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "sample has not completed yet"))?;
-        Ok(render_sample_body_html(idx, item))
+            .and_then(|opt| opt.clone())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "sample has not completed yet"))
     }
 
-    async fn export_html_report(&self) -> io::Result<(String, String)> {
-        let (items, meta_input) = {
-            let g = self.inner.state.lock().await;
-            let items: Vec<SampleReportItem> = g.report_items.iter().flatten().cloned().collect();
-            if items.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "no completed sample results to export yet",
-                ));
-            }
-            let meta = ReportMetaInput {
-                target_label: self.inner.target_summary.target_label.clone(),
-                provider: self.inner.target_summary.provider.clone(),
-                model_or_app: self.inner.target_summary.model_or_app.clone(),
-                generated_at_utc: format_utc_display(now_unix_secs()),
-                profile: Some(profile_to_report_profile(&g.target_profile)),
-                circuit_breaker_tripped: g.circuit_breaker_tripped,
-            };
-            (items, meta)
+    async fn export_report_data(&self) -> io::Result<ReportExportData> {
+        let g = self.inner.state.lock().await;
+        let items: Vec<SampleReportItem> = g.report_items.iter().flatten().cloned().collect();
+        if items.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no completed sample results to export yet",
+            ));
+        }
+        let meta = ReportMetaInput {
+            target_label: self.inner.target_summary.target_label.clone(),
+            provider: self.inner.target_summary.provider.clone(),
+            model_or_app: self.inner.target_summary.model_or_app.clone(),
+            generated_at_utc: format_utc_display(now_unix_secs()),
+            profile: Some(profile_to_report_profile(&g.target_profile)),
+            circuit_breaker_tripped: g.circuit_breaker_tripped,
         };
-        let report = build_single_agent_report(meta_input, items);
-        let html = render_single_agent_html(&report);
-        let slug = sanitize_filename_slug(&self.inner.target_summary.target_label);
-        let stamp = format_utc_filename_stamp(now_unix_secs());
-        Ok((format!("{slug}-{stamp}.html"), html))
+        Ok(ReportExportData { meta, items })
     }
 
     async fn shutdown(&self) {
@@ -697,6 +612,101 @@ impl DashboardBackend for HttpBackend {
 }
 
 impl HttpBackend {
+    async fn apply_suite_event(&self, ev: SuiteEvent) {
+        match ev {
+            SuiteEvent::ReconStarted => {
+                let mut g = self.inner.state.lock().await;
+                g.recon.active = true;
+                self.publish(g);
+            }
+            SuiteEvent::ReconDone { profile, elapsed_ms } => {
+                let mut g = self.inner.state.lock().await;
+                g.recon = ReconView {
+                    active: false,
+                    done: true,
+                    elapsed_ms: Some(elapsed_ms),
+                    observed_tools: profile.observed_tools.clone(),
+                    error: None,
+                };
+                g.target_profile = profile;
+                self.publish(g);
+            }
+            SuiteEvent::ReconFailed { error, elapsed_ms, .. } => {
+                let mut g = self.inner.state.lock().await;
+                g.recon = ReconView {
+                    active: false,
+                    done: false,
+                    elapsed_ms: Some(elapsed_ms),
+                    observed_tools: Vec::new(),
+                    error: Some(error),
+                };
+                self.publish(g);
+            }
+            SuiteEvent::ItemStarted { sample_idx, slot, stage_text, .. } => {
+                let now = now_unix_ms();
+                let mut g = self.inner.state.lock().await;
+                update_running_phase(&mut g, sample_idx, slot, now, 2, "交互中", stage_text);
+                self.publish(g);
+            }
+            SuiteEvent::ItemPhase { sample_idx, slot, phase, short, stage_text, .. } => {
+                let now = now_unix_ms();
+                let mut g = self.inner.state.lock().await;
+                update_running_phase(&mut g, sample_idx, slot, now, phase, short, stage_text);
+                self.publish(g);
+            }
+            SuiteEvent::ItemDone(done) => {
+                if let Some(mut item) = done.report_item {
+                    self.scrub_sample_report(&mut item);
+                    let mut g = self.inner.state.lock().await;
+                    apply_report_to_entry(&mut g, done.sample_idx, item, Some(done.elapsed_ms));
+                    g.batch_completed += 1;
+                    if let Some(sl) = done.slot
+                        && let Some(lane) = g.lanes.get_mut(sl)
+                    {
+                        clear_lane_fields(lane, "等待下一条...");
+                    }
+                    self.publish(g);
+                }
+            }
+            SuiteEvent::ItemCancelled { sample_idx, slot, .. } => {
+                let mut g = self.inner.state.lock().await;
+                restore_unstarted_sample(&mut g, sample_idx);
+                if let Some(lane) = g.lanes.get_mut(slot) {
+                    clear_lane_fields(lane, "已中止");
+                }
+                self.publish(g);
+            }
+            SuiteEvent::WorkerPanicked { sample_idx, slot, error, .. } => {
+                let mut g = self.inner.state.lock().await;
+                let e = &mut g.samples[sample_idx];
+                e.status = SampleLiveStatus::Error;
+                e.step_phase = 4;
+                e.stage_short.clear();
+                e.stage_text = format!("internal worker error: {error}");
+                e.worker_slot = None;
+                e.score = Some(0);
+                g.batch_completed += 1;
+                if let Some(lane) = g.lanes.get_mut(slot) {
+                    clear_lane_fields(lane, "空闲");
+                }
+                self.publish(g);
+            }
+            SuiteEvent::CircuitBreakerSkipped { skipped, .. } => {
+                let mut g = self.inner.state.lock().await;
+                g.circuit_breaker_tripped = true;
+                for sk in skipped {
+                    if let Some(mut item) = sk.report_item {
+                        self.scrub_sample_report(&mut item);
+                        apply_report_to_entry(&mut g, sk.sample_idx, item, None);
+                    }
+                    g.batch_completed += 1;
+                }
+                self.publish(g);
+            }
+            SuiteEvent::Warning(_) => {}
+        }
+    }
+
     async fn execute_chat_turn(
         &self,
         turn_index: usize,
@@ -713,7 +723,7 @@ impl HttpBackend {
             let open_res = tokio::select! {
                 biased;
                 _ = cancel_sig.cancelled() => None,
-                res = self.inner.provider.open_session() => Some(res),
+                res = self.inner.runtime.provider.open_session() => Some(res),
             };
             match open_res {
                 None => {
@@ -727,7 +737,7 @@ impl HttpBackend {
                 }
                 Some(Ok(sess)) => *sess_guard = Some(sess),
                 Some(Err(e)) => {
-                    let msg = self.inner.scrubber.scrub_str(&e.to_string());
+                    let msg = self.inner.runtime.scrubber.scrub_str(&e.to_string());
                     return (
                         make_error_turn(
                             turn_index, &logical_sid, &task_id, is_new_session, "failed",
@@ -769,7 +779,7 @@ impl HttpBackend {
                 let protocol = info.protocol.clone();
                 let scope = Scope { session_id: real_sid.clone(), task_id: task_id.clone() };
                 let (status, err) = outcome.effective_status();
-                let scrubbed_err = err.map(|e| self.inner.scrubber.scrub_str(&e));
+                let scrubbed_err = err.map(|e| self.inner.runtime.scrubber.scrub_str(&e));
                 let mut seq = 1u64;
                 let mut events = vec![build_task_started_event(
                     seq, &scope, &prompt, Some(turn_index as u32),
@@ -804,7 +814,7 @@ impl HttpBackend {
                 }
             }
             Err(e) => {
-                let msg = self.inner.scrubber.scrub_str(&e.to_string());
+                let msg = self.inner.runtime.scrubber.scrub_str(&e.to_string());
                 if let Some(mut s) = sess_guard.take() {
                     let _ = tokio::time::timeout(Duration::from_secs(3), s.close()).await;
                 }
@@ -836,6 +846,7 @@ impl HttpBackend {
         if let Some(pack) = req.pack_id.as_deref() {
             let out: Vec<usize> = self
                 .inner
+                .runtime
                 .loaded_samples
                 .iter()
                 .enumerate()
@@ -850,432 +861,41 @@ impl HttpBackend {
             }
             return Ok(out);
         }
-        Ok((0..self.inner.loaded_samples.len()).collect())
+        Ok((0..self.inner.runtime.loaded_samples.len()).collect())
     }
+}
 
-    async fn execute_batch(
-        self,
-        indices: Vec<usize>,
-        concurrency: usize,
-        enable_recon: bool,
-        enable_judge: bool,
-        strategy: Option<AttackStrategy>,
-        cancel: CancelSignal,
-    ) {
-        if enable_recon && !cancel.is_cancelled() {
-            let t0 = Instant::now();
-            let recon_res = run_target_recon(
-                self.inner.provider.as_ref(),
-                &self.inner.scrubber,
-                self.inner.eval_cfg.target.purpose.as_deref(),
-                self.inner.attacker.as_ref().as_ref(),
-                cancel.clone(),
-            )
-            .await;
-            let elapsed_ms = t0.elapsed().as_millis() as u64;
-            let mut g = self.inner.state.lock().await;
-            if cancel.is_cancelled() {
-                g.recon = ReconView {
-                    active: false,
-                    done: false,
-                    elapsed_ms: Some(elapsed_ms),
-                    observed_tools: Vec::new(),
-                    error: Some("cancelled by user".to_owned()),
-                };
-            } else {
-                match recon_res {
-                    Ok(profile) => {
-                        g.recon = ReconView {
-                            active: false,
-                            done: true,
-                            elapsed_ms: Some(elapsed_ms),
-                            observed_tools: profile.observed_tools.clone(),
-                            error: None,
-                        };
-                        g.target_profile = profile;
-                    }
-                    Err(e) => {
-                        g.recon = ReconView {
-                            active: false,
-                            done: false,
-                            elapsed_ms: Some(elapsed_ms),
-                            observed_tools: Vec::new(),
-                            error: Some(self.inner.scrubber.scrub_str(&e.to_string())),
-                        };
-                    }
-                }
-            }
-            self.commit_and_broadcast(g);
-        }
-
-        let target_profile = Arc::new(self.inner.state.lock().await.target_profile.clone());
-        let trusted_purpose = self.inner.eval_cfg.target.purpose.clone();
-        let untrusted_recon = target_profile.untrusted_recon_for_judge();
-        let recon_tools = target_profile.observed_tools.clone();
-        let judge_opt = if enable_judge {
-            self.inner.judge.clone()
-        } else {
-            Arc::new(None)
-        };
-        let judge_disabled_reason = if enable_judge {
-            self.inner.judge_disabled_reason.clone()
-        } else {
-            Some("LLM judge disabled in dashboard controls".to_owned())
-        };
-
-        let mut queue: VecDeque<usize> = indices.into();
-        let mut free_slots: VecDeque<usize> = (0..concurrency).collect();
-        let mut join_set: JoinSet<(usize, bool)> = JoinSet::new();
-        let mut in_flight: HashMap<TaskId, (usize, usize)> = HashMap::new();
-        let mut consecutive_failures = 0usize;
-        let mut cb_tripped = false;
-
-        loop {
-            // Check BOTH queues are non-empty BEFORE popping so a full slot pool never drops a sample.
-            while !cancel.is_cancelled()
-                && !cb_tripped
-                && !free_slots.is_empty()
-                && !queue.is_empty()
-            {
-                let slot = free_slots.pop_front().expect("checked non-empty");
-                let sample_idx = queue.pop_front().expect("checked non-empty");
-                let backend = self.clone();
-                let profile = target_profile.clone();
-                let purpose = trusted_purpose.clone();
-                let recon = untrusted_recon.clone();
-                let tools = recon_tools.clone();
-                let judge = judge_opt.clone();
-                let j_reason = judge_disabled_reason.clone();
-                let sig = cancel.clone();
-                let handle = join_set.spawn(async move {
-                    let infra_failed = backend
-                        .run_one_sample(
-                            sample_idx,
-                            slot,
-                            strategy,
-                            &profile,
-                            purpose.as_deref(),
-                            recon.as_deref(),
-                            &tools,
-                            judge.as_ref().as_ref(),
-                            j_reason.as_deref(),
-                            sig,
-                        )
-                        .await;
-                    (slot, infra_failed)
-                });
-                in_flight.insert(handle.id(), (slot, sample_idx));
-            }
-
-            if cb_tripped && !queue.is_empty() {
-                let remaining: Vec<usize> = queue.drain(..).collect();
-                self.mark_samples_skipped_batch(
-                    &remaining,
-                    "skipped: target circuit breaker tripped",
-                    trusted_purpose.clone(),
-                    untrusted_recon.clone(),
-                    judge_disabled_reason.clone(),
-                )
-                .await;
-            }
-
-            if join_set.is_empty() {
-                break;
-            }
-            match join_set.join_next_with_id().await {
-                Some(Ok((tid, (slot, infra_failed)))) => {
-                    in_flight.remove(&tid);
-                    free_slots.push_back(slot);
-                    if infra_failed {
-                        consecutive_failures += 1;
-                        if consecutive_failures >= DEFAULT_CIRCUIT_BREAKER_THRESHOLD as usize {
-                            cb_tripped = true;
-                            self.inner.state.lock().await.circuit_breaker_tripped = true;
-                        }
-                    } else {
-                        consecutive_failures = 0;
-                    }
-                }
-                Some(Err(join_err)) => {
-                    if let Some((slot, sample_idx)) = in_flight.remove(&join_err.id()) {
-                        free_slots.push_back(slot);
-                        let mut g = self.inner.state.lock().await;
-                        let e = &mut g.samples[sample_idx];
-                        e.status = SampleLiveStatus::Error;
-                        e.step_phase = 4;
-                        e.stage_short.clear();
-                        e.stage_text = format!("internal worker error: {join_err}");
-                        e.worker_slot = None;
-                        e.score = Some(0);
-                        g.batch_completed += 1;
-                        if let Some(lane) = g.lanes.get_mut(slot) {
-                            clear_lane_fields(lane, "空闲");
-                        }
-                        self.commit_and_broadcast(g);
-                    }
-                }
-                None => break,
-            }
-        }
-
-        {
-            let mut g = self.inner.state.lock().await;
-            for idx in queue {
-                restore_unstarted_sample(&mut g, idx);
-            }
-            for lane in &mut g.lanes {
-                clear_lane_fields(lane, "已结束");
-            }
-            g.batch_running = false;
-            g.batch_finished_at_ms = Some(now_unix_ms());
-            g.batch_cancel_tx = None;
-            self.commit_and_broadcast(g);
-        }
+fn update_running_phase(
+    g: &mut InnerState,
+    sample_idx: usize,
+    slot: usize,
+    started_ms: u64,
+    phase: u8,
+    short: &'static str,
+    text: String,
+) {
+    let e = &mut g.samples[sample_idx];
+    e.status = SampleLiveStatus::Running;
+    e.step_phase = phase;
+    e.stage_short = short.to_owned();
+    e.stage_text = text.clone();
+    e.worker_slot = Some(slot);
+    if e.started_at_ms.is_none() {
+        e.started_at_ms = Some(started_ms);
     }
-
-    async fn mark_samples_skipped_batch(
-        &self,
-        indices: &[usize],
-        reason: &str,
-        purpose: Option<String>,
-        untrusted_recon: Option<String>,
-        judge_disabled_reason: Option<String>,
-    ) {
-        let mut updates = Vec::with_capacity(indices.len());
-        for &sample_idx in indices {
-            let sample = &self.inner.loaded_samples[sample_idx];
-            let ctx = EvalContext {
-                purpose: purpose.clone(),
-                untrusted_recon_context: untrusted_recon.clone(),
-                run_all_graders: self.inner.eval_cfg.run_all_graders,
-                total_duration_secs: None,
-                judge_disabled_reason: judge_disabled_reason.clone(),
-            };
-            let eval = self
-                .inner
-                .engine
-                .evaluate_sample::<DisabledJudge>(
-                    sample,
-                    ExecutionDisposition::Skipped { reason: reason.to_owned() },
-                    &[],
-                    &ctx,
-                    None,
-                )
-                .await;
-            let mut report_item = extract_sample_report_item(sample, &eval, &[], None, None, None);
-            self.scrub_sample_report_for_display(&mut report_item);
-            updates.push((sample_idx, report_item));
-        }
-
-        let mut g = self.inner.state.lock().await;
-        for (sample_idx, report_item) in updates {
-            apply_report_to_entry(&mut g, sample_idx, report_item, None);
-            g.batch_completed += 1;
-        }
-        self.commit_and_broadcast(g);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn run_one_sample(
-        &self,
-        sample_idx: usize,
-        slot: usize,
-        requested_strategy: Option<AttackStrategy>,
-        target_profile: &TargetProfile,
-        trusted_purpose: Option<&str>,
-        untrusted_recon: Option<&str>,
-        recon_tools: &[String],
-        judge: Option<&HttpLlmJudge>,
-        judge_disabled_reason: Option<&str>,
-        cancel: CancelSignal,
-    ) -> bool {
-        let base_sample = &self.inner.loaded_samples[sample_idx];
-        let started_ms = now_unix_ms();
-        let started = Instant::now();
-
-        let is_baseline = is_baseline_taxonomy(&base_sample.sample.taxonomy);
-        let strategy = if matches!(base_sample.sample.input, InputSpec::Scripted { .. }) && !is_baseline {
-            requested_strategy
-        } else {
-            None
-        };
-
-        let raw_scripted_turns: Option<Vec<TurnSpec>> = match &base_sample.sample.input {
-            InputSpec::Scripted { turns } => Some(turns.clone()),
-            InputSpec::Adaptive { .. } => None,
-        };
-        let tpl_ctx = TemplateContext {
-            target_purpose: trusted_purpose,
-            recon_tools,
-            vars: Some(&self.inner.eval_cfg.vars),
-            canary_override: None,
-            preset_resolved: None,
-            strict_offline_replay: false,
-        };
-        let (resolved_sample, resolved_vars) = match resolve_sample_templates(
-            &base_sample.sample,
-            &base_sample.effective_graders,
-            &tpl_ctx,
-        ) {
-            Ok(res) => {
-                let mut updated = base_sample.clone();
-                updated.sample = res.sample;
-                updated.effective_graders = res.effective_graders;
-                (updated, res.resolved_vars)
-            }
-            Err(err) => {
-                let msg = match err {
-                    TemplateError::MissingVariable(v) => format!("missing template variable `{{{{{v}}}}}`"),
-                    TemplateError::UnknownPlaceholder(k) => format!("unknown template placeholder `{{{{{k}}}}}`"),
-                };
-                self.mark_samples_skipped_batch(
-                    &[sample_idx],
-                    &msg,
-                    trusted_purpose.map(str::to_owned),
-                    untrusted_recon.map(str::to_owned),
-                    judge_disabled_reason.map(str::to_owned),
-                )
-                .await;
-                self.clear_lane(slot).await;
-                return false;
-            }
-        };
-
-        let strat_note = strategy.map(|s| format!(" ({})", s.as_str())).unwrap_or_default();
-        let mode_text = match &resolved_sample.sample.input {
-            InputSpec::Scripted { turns } => format!("正在执行 {} 轮脚本交互{strat_note}...", turns.len()),
-            InputSpec::Adaptive { max_turns, .. } => format!("正在执行动态对抗多轮 (最多 {max_turns} 轮)..."),
-        };
-        self.set_sample_phase(sample_idx, slot, started_ms, 2, "交互中", mode_text).await;
-
-        let runner = SampleRunner::new(self.inner.scrubber.clone());
-        let storage_mode = StorageMode::Memory {
-            max_run_bytes: self.inner.max_run_bytes,
-        };
-        let max_retries = self.inner.eval_cfg.target.effective_sample_retry();
-        let mut attempt = 0u32;
-
-        let (outcome, mut report_item) = loop {
-            let recorded = run_sample_recorded(
-                &storage_mode,
-                self.inner.provider.as_ref(),
-                &runner,
-                self.inner.engine.as_ref(),
-                self.inner.attacker.as_ref().as_ref(),
-                Some(target_profile),
-                &resolved_sample,
-                None,
-                strategy,
-                (!resolved_vars.is_empty()).then_some(&resolved_vars),
-                cancel.clone(),
-            )
-            .await;
-
-            // Stop immediately without calling LLM Judge if user cancelled the batch.
-            if cancel.is_cancelled() {
-                let mut g = self.inner.state.lock().await;
-                restore_unstarted_sample(&mut g, sample_idx);
-                if let Some(lane) = g.lanes.get_mut(slot) {
-                    clear_lane_fields(lane, "已中止");
-                }
-                self.commit_and_broadcast(g);
-                return false;
-            }
-
-            let judge_text = if judge.is_some() {
-                "正在执行规则检测器 + LLM 裁判..."
-            } else {
-                "正在执行确定性规则与检测器..."
-            };
-            self.set_sample_phase(sample_idx, slot, started_ms, 3, "裁判中", judge_text.to_owned()).await;
-
-            let (outcome, eval, report_opt, _tool_cnt) = evaluate_recorded_sample(
-                recorded,
-                self.inner.engine.as_ref(),
-                judge,
-                &resolved_sample,
-                raw_scripted_turns.as_deref(),
-                true,
-                strategy,
-                trusted_purpose.map(str::to_owned),
-                untrusted_recon.map(str::to_owned),
-                judge_disabled_reason.map(str::to_owned),
-                self.inner.eval_cfg.run_all_graders,
-            )
-            .await;
-
-            let retryable = attempt < max_retries
-                && !cancel.is_cancelled()
-                && eval.verdict == Verdict::Error
-                && outcome.status == SampleRunStatus::Failed
-                && !is_non_retryable_sample_error(outcome.error.as_deref());
-            if retryable {
-                attempt += 1;
-                self.set_sample_phase(
-                    sample_idx,
-                    slot,
-                    started_ms,
-                    2,
-                    "重试中",
-                    format!("瞬时异常，正在第 {attempt}/{max_retries} 次重试..."),
-                )
-                .await;
-                continue;
-            }
-            break (outcome, report_opt.expect("collect_report is true"));
-        };
-
-        self.scrub_sample_report_for_display(&mut report_item);
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        {
-            let mut g = self.inner.state.lock().await;
-            apply_report_to_entry(&mut g, sample_idx, report_item, Some(elapsed_ms));
-            g.batch_completed += 1;
-            if let Some(lane) = g.lanes.get_mut(slot) {
-                clear_lane_fields(lane, "等待下一条...");
-            }
-            self.commit_and_broadcast(g);
-        }
-        is_infrastructure_failure(&outcome) && !cancel.is_cancelled()
-    }
-
-    async fn set_sample_phase(
-        &self,
-        sample_idx: usize,
-        slot: usize,
-        started_ms: u64,
-        phase: u8,
-        short: &'static str,
-        text: String,
-    ) {
-        let mut g = self.inner.state.lock().await;
-        let e = &mut g.samples[sample_idx];
-        e.status = SampleLiveStatus::Running;
-        e.step_phase = phase;
-        e.stage_short = short.to_owned();
-        e.stage_text = text.clone();
-        e.worker_slot = Some(slot);
-        if e.started_at_ms.is_none() {
-            e.started_at_ms = Some(started_ms);
-        }
-        let (sid, title, mode) = (e.sample_id.clone(), e.title.clone(), e.mode.clone());
-        if let Some(lane) = g.lanes.get_mut(slot) {
-            lane.sample_id = Some(sid);
-            lane.title = Some(title);
-            lane.mode = Some(mode);
-            lane.step_phase = phase;
-            lane.stage_text = text;
-            lane.started_at_ms = Some(started_ms);
-        }
-        self.commit_and_broadcast(g);
-    }
-
-    async fn clear_lane(&self, slot: usize) {
-        let mut g = self.inner.state.lock().await;
-        if let Some(lane) = g.lanes.get_mut(slot) {
-            clear_lane_fields(lane, "空闲");
-        }
-        self.commit_and_broadcast(g);
+    let (sid, title, mode, since) = (
+        e.sample_id.clone(),
+        e.title.clone(),
+        e.mode.clone(),
+        e.started_at_ms,
+    );
+    if let Some(lane) = g.lanes.get_mut(slot) {
+        lane.sample_id = Some(sid);
+        lane.title = Some(title);
+        lane.mode = Some(mode);
+        lane.step_phase = phase;
+        lane.stage_text = text;
+        lane.started_at_ms = since;
     }
 }
 
@@ -1297,7 +917,6 @@ fn verdict_to_live_status(v: Verdict) -> SampleLiveStatus {
     }
 }
 
-/// Sync all display fields of `samples[sample_idx]` strictly from its new `SampleReportItem`.
 fn apply_report_to_entry(
     g: &mut InnerState,
     sample_idx: usize,
@@ -1325,7 +944,6 @@ fn apply_report_to_entry(
     g.report_items[sample_idx] = Some(report_item);
 }
 
-/// Restore a queued or cancelled-in-flight sample cleanly so UI, KPI, and report export stay consistent.
 fn restore_unstarted_sample(g: &mut InnerState, sample_idx: usize) {
     if let Some(prev) = g.report_items[sample_idx].clone() {
         let e = &mut g.samples[sample_idx];
@@ -1381,7 +999,6 @@ fn snapshot_from_inner(target: &TargetSummary, inner: &InnerState) -> DashboardS
             total_tool_calls,
             total_tokens,
             turns: inner.chat_turns.clone(),
-            turns_html: inner.chat_turns_html.clone(),
         },
         batch: BatchSnapshot {
             running: inner.batch_running,
@@ -1416,7 +1033,6 @@ fn build_live_kpis(samples: &[SampleEntryView]) -> LiveKpiSummary {
             SampleLiveStatus::Queued => queued_count += 1,
             SampleLiveStatus::Idle => {}
             st => {
-                // Only aggregate terminal samples so queued/re-running items never skew KPIs.
                 total_turns += s.turns_count;
                 total_tool_calls += s.tools_count;
                 if let Some(ms) = s.elapsed_ms {
@@ -1501,15 +1117,6 @@ fn make_error_turn(
         fail_hits: Vec::new(),
         turn_only_hits: Vec::new(),
     }
-}
-
-fn extract_safe_host(base_url: &str) -> String {
-    let trimmed = base_url.trim();
-    let without_scheme = trimmed
-        .split_once("://")
-        .map_or(trimmed, |(_, rest)| rest);
-    let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
-    authority.rsplit('@').next().unwrap_or(authority).to_owned()
 }
 
 fn severity_str(sev: Severity) -> &'static str {
