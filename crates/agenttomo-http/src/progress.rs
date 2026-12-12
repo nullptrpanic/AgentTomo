@@ -9,7 +9,7 @@
 //!   ASCII output without `\r` escape garbage.
 //! - Honors `NO_COLOR` and `--quiet`.
 use agenttomo_eval::{SampleEvaluation, SuiteEvaluation, Verdict};
-use agenttomo_http::TargetProfile;
+use crate::TargetProfile;
 use std::{
     collections::BTreeMap,
     io::{IsTerminal, Write},

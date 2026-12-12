@@ -9,6 +9,7 @@ version = "0.1.0"
 [workspace.dependencies]
 agenttomo-core = { path = "crates/agenttomo-core" }
 agenttomo-eval = { path = "crates/agenttomo-eval" }
+agenttomo-http = { path = "crates/agenttomo-http" }
 agenttomo-box = { path = "crates/agenttomo-box" }
 agenttomo-gateway = { path = "crates/agenttomo-gateway" }
 base64 = "0.23.1"

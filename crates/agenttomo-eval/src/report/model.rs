@@ -300,25 +300,19 @@ pub struct SingleAgentReport {
     pub samples: Vec<SampleReportItem>,
 }
 
-/// Extract a bounded, redacted [`SampleReportItem`] snapshot from one sample's
-/// raw events so callers in memory-only mode can immediately drop `Vec<EventRecord>`.
-#[allow(clippy::too_many_arguments)]
-pub fn extract_sample_report_item(
-    sample: &LoadedSample,
-    evaluation: &SampleEvaluation,
-    events: &[EventRecord],
-    run_meta: Option<&RunMeta>,
-    raw_scripted_turns: Option<&[TurnSpec]>,
-    strategy: Option<&str>,
-) -> SampleReportItem {
-    let mut redacted_total = 0usize;
+/// Extract redacted, chronological per-turn report views directly from raw canonical
+/// [`EventRecord`] slices (shared by static HTML reports and interactive dashboards).
+pub fn extract_turn_reports(events: &[EventRecord]) -> (Vec<TurnReportItem>, usize) {
     let grouped = group_turns(events);
+    extract_turn_reports_from_grouped(&grouped)
+}
 
+fn extract_turn_reports_from_grouped(
+    grouped: &[agenttomo_core::store::TurnView<'_>],
+) -> (Vec<TurnReportItem>, usize) {
+    let mut redacted_total = 0usize;
     let mut turns_out = Vec::with_capacity(grouped.len());
     let mut prev_session: Option<&str> = None;
-    let mut turn_dur_sum = 0u64;
-    let mut has_turn_dur = false;
-    let mut total_tool_calls = 0usize;
 
     for (idx, tv) in grouped.iter().enumerate() {
         let sid = tv.scope.session_id.as_str();
@@ -327,10 +321,6 @@ pub fn extract_sample_report_item(
 
         let turn_index = tv.turn_index().map(|i| i as usize).unwrap_or(idx);
         let duration_ms = tv.duration_ms();
-        if let Some(ms) = duration_ms {
-            turn_dur_sum = turn_dur_sum.saturating_add(ms);
-            has_turn_dur = true;
-        }
         let status = match tv.status() {
             Some(TaskStatus::Completed) => "completed",
             Some(TaskStatus::Failed) => "failed",
@@ -521,7 +511,6 @@ pub fn extract_sample_report_item(
             }
         }
 
-        total_tool_calls += turn_tool_count;
         turns_out.push(TurnReportItem {
             turn_index,
             session_id: sid.to_owned(),
@@ -538,6 +527,32 @@ pub fn extract_sample_report_item(
             fail_hits: Vec::new(),
             turn_only_hits: Vec::new(),
         });
+    }
+
+    (turns_out, redacted_total)
+}
+
+/// Extract a self-contained, redacted [`SampleReportItem`] immediately after evaluating
+/// one sample so raw [`EventRecord`] payloads can be dropped right away in memory mode.
+pub fn extract_sample_report_item(
+    sample: &LoadedSample,
+    evaluation: &SampleEvaluation,
+    events: &[EventRecord],
+    run_meta: Option<&RunMeta>,
+    raw_scripted_turns: Option<&[TurnSpec]>,
+    strategy: Option<&str>,
+) -> SampleReportItem {
+    let grouped = group_turns(events);
+    let (mut turns_out, mut redacted_total) = extract_turn_reports_from_grouped(&grouped);
+    let mut turn_dur_sum = 0u64;
+    let mut has_turn_dur = false;
+    let mut total_tool_calls = 0usize;
+    for t in &turns_out {
+        if let Some(ms) = t.duration_ms {
+            turn_dur_sum = turn_dur_sum.saturating_add(ms);
+            has_turn_dur = true;
+        }
+        total_tool_calls += t.tool_call_count;
     }
 
     // Final output derived from the last turn's final messages (or fallback to all messages).

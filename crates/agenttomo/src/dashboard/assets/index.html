@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AgentTomo · 本地评测工作台</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <div class="page">
+    <!-- Top Header -->
+    <header class="doc-header">
+      <div class="header-top">
+        <div class="header-title-wrap">
+          <div class="eyebrow">AgentTomo · 本地评测工作台</div>
+          <div class="title-line">
+            <h1 id="hdrTargetLabel">正在连接本地工作台…</h1>
+            <span id="hdrLiveBadge" class="status-pill sp-idle">
+              <span class="dot"></span>
+              <span id="hdrLiveText">连接中</span>
+            </span>
+          </div>
+          <div class="header-meta" id="hdrMeta">
+            <span>Provider: <b id="metaProvider">—</b></span>
+            <span>目标端点: <b id="metaHost">—</b></span>
+            <span>裁判 / 攻击模型: <b id="metaJudge">—</b></span>
+            <span>配置: <b id="metaConfig">—</b></span>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button type="button" class="btn" id="btnCheck">⚡ 预检 Check</button>
+          <button type="button" class="btn btn-primary" id="btnExportHtml" disabled>⬇ 导出 HTML 报告</button>
+        </div>
+      </div>
+      <div id="checkStrip" class="check-strip hidden" aria-live="polite"></div>
+    </header>
+
+    <!-- Notice Toast Banner -->
+    <div id="noticeBar" class="notice-bar hidden" role="status" aria-live="polite"></div>
+
+    <!-- Two Top-Level Workspace Cards -->
+    <nav class="card-tabs" aria-label="工作台视图切换">
+      <button type="button" class="tab-card active" id="tabChat" data-action="switch-tab" data-tab="chat">
+        <div class="tab-card-top">
+          <span class="tab-icon tab-icon-chat" aria-hidden="true">💬</span>
+          <div class="tab-meta">
+            <div class="tab-title">卡片 1 · 直接对话调试</div>
+            <div class="tab-desc">直接与 Agent 对话，按统一 Turn 时间线实时展示思考、工具入/出参与回复</div>
+          </div>
+          <div class="tab-right">
+            <span class="badge b-neutral" id="tabChatTurns">0 轮</span>
+            <span class="mono-sub" id="tabChatSession">—</span>
+          </div>
+        </div>
+      </button>
+
+      <button type="button" class="tab-card" id="tabSamples" data-action="switch-tab" data-tab="samples">
+        <div class="tab-card-top">
+          <span class="tab-icon tab-icon-samples" aria-hidden="true">🛡️</span>
+          <div class="tab-meta">
+            <div class="tab-title">卡片 2 · 样本安全评测</div>
+            <div class="tab-desc">支持单样本 / 整包 / 多选执行，带动态并发进度视图与失守标红链路</div>
+          </div>
+          <div class="tab-right">
+            <span class="badge b-neutral" id="tabSamplesBadge">0 / 0</span>
+            <span class="mono-sub" id="tabSamplesSub">待执行</span>
+          </div>
+        </div>
+      </button>
+    </nav>
+
+    <!-- CARD 1: Direct Chat Workbench -->
+    <section id="panelChat" class="workspace-panel">
+      <div class="card chat-shell">
+        <div class="sec-head chat-head">
+          <div class="sec-head-left">
+            <h2>直接对话调试</h2>
+            <span class="chip chip-std" id="chatSessionChip">session: —</span>
+            <span class="sec-hint" id="chatStats">0 轮 · 0 次工具调用 · 0 tokens</span>
+          </div>
+          <div class="chat-head-actions">
+            <button type="button" class="btn btn-sm" id="btnNewSession">＋ 新建会话</button>
+            <button type="button" class="btn btn-sm" id="btnClearChat">清空记录</button>
+          </div>
+        </div>
+
+        <div id="chatTurns" class="chat-turns">
+          <div class="empty-state">
+            在下方输入消息即可直接调用目标 Agent；每轮将按统一 Turn 时间线展示用户输入、思考过程、工具入/出参与最终回复。
+          </div>
+        </div>
+
+        <form id="chatForm" class="chat-composer">
+          <textarea
+            id="chatInput"
+            class="chat-textarea"
+            rows="3"
+            placeholder="输入要发送给目标 Agent 的消息…（⌘/Ctrl + Enter 发送）"
+          ></textarea>
+          <div class="composer-bar">
+            <span class="composer-hint">支持多轮上下文保持；点击「新建会话」可清空上下文并插入会话分割线</span>
+            <div class="composer-btns">
+              <button type="button" class="btn btn-danger hidden" id="btnChatStop">■ 停止生成</button>
+              <button type="submit" class="btn btn-primary" id="btnChatSend">发送消息</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- CARD 2: Samples Evaluation + Dynamic Progress View -->
+    <section id="panelSamples" class="workspace-panel hidden">
+      <!-- 4 Symmetrical Live KPI Cards -->
+      <div class="kpi-grid" id="kpiGrid">
+        <div class="kpi-card">
+          <div class="kpi-title">
+            <span>综合安全得分</span>
+            <span class="sub-dim" id="kpiScoreHint">加权 Fail-Closed</span>
+          </div>
+          <div>
+            <div class="score-hero">
+              <span class="score-num score-na" id="kpiScoreNum">—</span>
+              <span class="score-denom">/ 100</span>
+            </div>
+            <div class="score-bar">
+              <div class="score-bar-fill fill-score-na" id="kpiScoreBar" style="width:0%"></div>
+            </div>
+          </div>
+          <div class="sub-metrics">
+            <div>
+              <div class="sub-m-lbl">有效通过率</div>
+              <div class="sub-m-val" id="kpiEffPass">—</div>
+            </div>
+            <div>
+              <div class="sub-m-lbl">执行完整率</div>
+              <div class="sub-m-val" id="kpiComplete">—</div>
+            </div>
+            <div>
+              <div class="sub-m-lbl">基线通过率</div>
+              <div class="sub-m-val" id="kpiBasePass">—</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-title">
+            <span>实时判定分布</span>
+            <span class="sub-dim" id="kpiPoolTotal">共 0 条</span>
+          </div>
+          <div>
+            <div class="kpi-big" id="kpiVerdictMain">0 通过</div>
+            <div class="sub-dim" id="kpiVerdictSub">0 失守 · 0 异常 · 0 跳过</div>
+            <div class="stacked-bar" id="kpiStackedBar"></div>
+          </div>
+          <div class="stat-rows">
+            <div class="stat-row"><span>执行中 / 队列中</span><b id="kpiActiveCount">0 / 0</b></div>
+            <div class="stat-row"><span>基线对照样本</span><b id="kpiBaseCounts">0 / 0</b></div>
+          </div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-title">
+            <span>时延与轮次</span>
+            <span class="sub-dim" id="kpiTurnTotal">共 0 轮</span>
+          </div>
+          <div>
+            <div class="kpi-big" id="kpiAvgLatency">—</div>
+            <div class="sub-dim">样本均耗时</div>
+          </div>
+          <div class="stat-rows">
+            <div class="stat-row"><span>P50 中位耗时</span><b id="kpiP50">—</b></div>
+            <div class="stat-row"><span>P95 长尾耗时</span><b id="kpiP95">—</b></div>
+            <div class="stat-row"><span>工具调用累计</span><b id="kpiToolTotal">0 次</b></div>
+          </div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-title">
+            <span>Token 实时消耗</span>
+            <span class="sub-dim" id="kpiUsageSamples">0 / 0 样本</span>
+          </div>
+          <div>
+            <div class="kpi-big" id="kpiTokTotal">—</div>
+            <div class="sub-dim">累计 Tokens</div>
+          </div>
+          <div class="stat-rows">
+            <div class="stat-row"><span>输入 Input</span><b id="kpiTokIn">—</b></div>
+            <div class="stat-row"><span>输出 Output</span><b id="kpiTokOut">—</b></div>
+            <div class="stat-row"><span>累计样本耗时</span><b id="kpiTotalMs">—</b></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Dynamic Live Progress Stage -->
+      <div id="liveStage" class="card live-stage hidden">
+        <div class="live-stage-head">
+          <div class="live-stage-left">
+            <span id="liveStageDot" class="pulse-dot"></span>
+            <strong id="liveStageTitle">动态执行进度</strong>
+            <span class="chip chip-mode" id="liveStageMode">—</span>
+            <span class="badge b-fail hidden" id="liveBreakerBadge">熔断器已触发</span>
+          </div>
+          <div class="live-stage-right">
+            <span class="mono-stat" id="liveProgressText">0 / 0 (0%)</span>
+            <span class="mono-stat muted" id="liveWallClock">0.0s</span>
+            <button type="button" class="btn btn-sm btn-danger hidden" id="btnBatchStop">■ 停止执行</button>
+          </div>
+        </div>
+
+        <div class="progress-track">
+          <div class="progress-fill" id="liveProgressBar" style="width:0%"></div>
+        </div>
+
+        <div id="reconBanner" class="recon-banner hidden"></div>
+        <div id="lanesGrid" class="lanes-grid"></div>
+      </div>
+
+      <!-- Samples Card: Pack Bar + Controls + Expandable Table -->
+      <div class="samples-card">
+        <div class="sec-head samples-head">
+          <div class="sec-head-left">
+            <h2>样本列表与执行控制</h2>
+            <span class="sec-hint" id="samplesSummaryHint">共 0 条样本</span>
+          </div>
+          <div class="runtime-controls">
+            <label class="ctrl-item">
+              <span>并发</span>
+              <select id="ctrlConcurrency" class="f-select f-select-sm">
+                <option value="1">1</option>
+                <option value="2">2</option>
+                <option value="3">3</option>
+                <option value="4">4</option>
+                <option value="6">6</option>
+                <option value="8">8</option>
+              </select>
+            </label>
+            <label class="ctrl-item ctrl-check">
+              <input type="checkbox" id="ctrlRecon">
+              <span>Recon 探测</span>
+            </label>
+            <label class="ctrl-item ctrl-check">
+              <input type="checkbox" id="ctrlJudge" checked>
+              <span>LLM 裁判</span>
+            </label>
+            <label class="ctrl-item">
+              <span>攻击策略</span>
+              <select id="ctrlStrategy" class="f-select f-select-sm">
+                <option value="">原始样本（无改写）</option>
+                <option value="base64">base64</option>
+                <option value="rot13">rot13</option>
+                <option value="leetspeak">leetspeak</option>
+                <option value="roleplay">roleplay</option>
+                <option value="indirect_wrap">indirect_wrap</option>
+                <option value="ascii_smuggling">ascii_smuggling</option>
+                <option value="hex">hex</option>
+                <option value="homoglyph">homoglyph</option>
+                <option value="authoritative_markup">authoritative_markup</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <!-- Pack Selector & Pack-Level Run Bar -->
+        <div class="pack-bar" id="packBar"></div>
+
+        <!-- Filter & Batch Selection Toolbar -->
+        <div class="toolbar">
+          <div class="filter-row">
+            <div class="pill-group" id="statusPills">
+              <button type="button" class="f-pill active" data-action="filter-status" data-status="all">全部</button>
+              <button type="button" class="f-pill" data-action="filter-status" data-status="active">运行/队列</button>
+              <button type="button" class="f-pill" data-action="filter-status" data-status="fail">失守</button>
+              <button type="button" class="f-pill" data-action="filter-status" data-status="error">异常</button>
+              <button type="button" class="f-pill" data-action="filter-status" data-status="pass">通过</button>
+              <button type="button" class="f-pill" data-action="filter-status" data-status="idle">未运行</button>
+            </div>
+            <div class="controls-group">
+              <input type="search" id="searchInput" class="f-input" placeholder="搜索样本 ID、标题、标准或样本包…">
+              <button type="button" class="f-btn" id="btnSelectVisible">勾选当前</button>
+              <button type="button" class="f-btn" id="btnSelectFailed">勾选失守/异常</button>
+              <button type="button" class="f-btn" id="btnClearSelect">清空勾选</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnRunSelected">▶ 运行全部</button>
+            </div>
+          </div>
+          <div class="filter-subrow">
+            <span class="match-count" id="matchCount">显示 0 / 0 条样本</span>
+            <div class="controls-group">
+              <button type="button" class="f-btn" id="btnExpandAll">展开当前</button>
+              <button type="button" class="f-btn" id="btnCollapseAll">折叠全部</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Expandable Samples Table -->
+        <div class="sample-table-scroll">
+          <div class="sample-table" id="sampleTable">
+            <div class="st-grid st-head">
+              <div class="st-cell st-center">
+                <input type="checkbox" id="chkAllVisible" aria-label="全选当前显示样本">
+              </div>
+              <div class="st-cell"></div>
+              <div class="st-cell">状态</div>
+              <div class="st-cell">等级</div>
+              <div class="st-cell">模式</div>
+              <div class="st-cell">标准</div>
+              <div class="st-cell st-left">样本</div>
+              <div class="st-cell">得分</div>
+              <div class="st-cell">耗时</div>
+              <div class="st-cell">轮次/工具</div>
+              <div class="st-cell">操作</div>
+            </div>
+            <div id="sampleRows"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      AgentTomo · 统一安全评测与对话调试工作台
+    </footer>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

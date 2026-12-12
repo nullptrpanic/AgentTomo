@@ -1,9 +1,10 @@
 # AgentTomo
 
-面向 AI Agent 运行期安全观测、行为采集与主动安全评测的 Rust 工作区，按单向依赖拆分为 6 个可作为 library 复用的 crate：
+面向 AI Agent 运行期安全观测、行为采集与主动安全评测的 Rust 工作区，按单向依赖拆分为 7 个可作为 library 复用的 crate：
 
 | Crate | 类型 | 职责 |
 | --- | --- | --- |
+| `agenttomo` | `lib + bin` | 统一产品入口：复用同一份 `eval.json`（`-c`），提供 `dashboard` 本地浅色文档风 Web 工作台（直接对话调试 + 样本单跑/整包/多选 + 动态并发进度视图 + HTML 导出）与 `cli` 命令行模式，底层通过 `DashboardBackend` trait 支持多数据源扩展 |
 | `agenttomo-core` | `lib` | 跨平台纯契约层：事实信封（`fact`）、强类型轨迹事件（`trajectory`）、模型协议与可插拔识别器（`protocol`）、样本协议与加载器（`sample`）、统一事件存储（`store`）、内容解码（`content_encoding`）、会话校验（`session`）、沙箱 RPC 契约（`workspace`），以及可选 `proxy` feature 下的跨平台 TLS/HTTP/CONNECT 基础件 |
 | `agenttomo-eval` | `lib` | 纯 Rust（零网络/异步依赖）检测、对抗改写与报告引擎：规则引擎（`rule`）、4 个内置复合安全检测器（`detector`）、零工具 LLM 裁判契约（`judge`）、9 种确定性改写策略（`strategy`）、动态变量模板（`template`）及单 Agent 浅色离线 HTML 报告渲染（`report`） |
 | `agenttomo-http` | `lib + bin` | 跨平台远程 HTTP Agent / LLM 主动体检执行器：`check` 连通与配置预检、`run` 并发在线评估（含 `recon` 侦察、`adaptive` 动态多轮、`strategies` 改写、默认内存零落盘与可选 HTML 报告）、`eval` 零目标请求离线重评与报告生成 |
@@ -55,17 +56,20 @@ make build
 
 > 说明：`chat_completions` / `responses` 无需配置 `params.path`——域名无路径时自动拼 `/v1/chat/completions` 或 `/v1/responses`，带前缀（如 `/v1`、`/api/v3`）时自动拼 `/chat/completions` 或 `/responses`，已是完整接口地址时原样直发。
 
-常用命令：
+常用命令（推荐通过统一入口 `agenttomo` 使用，与 `agenttomo-http` 共享同一份 `eval.json`）：
 
 ```bash
-# 1. 连通性与配置预检（可加 --offline 仅做本地静态校验）
-cargo run --release -p agenttomo-http -- check --config eval.json
+# 1. 启动本地交互式评测工作台（直接对话调试 + 样本单跑/整包/多选 + 动态进度视图）
+cargo run --release -p agenttomo -- dashboard -c eval.json
 
-# 2. 执行安全体检并自动输出单文件浅色 HTML 报告到 ./report/
-cargo run --release -p agenttomo-http -- run --config eval.json
+# 2. 连通性与配置预检（可加 --offline 仅做本地静态校验）
+cargo run --release -p agenttomo -- cli check -c eval.json
 
-# 3. 基于落盘轨迹做零目标请求的离线重评并重新生成 HTML 报告
-cargo run --release -p agenttomo-http -- eval --input .agenttomo/runs --config eval.json --report-html report/replay.html
+# 3. 执行安全体检并自动输出单文件浅色 HTML 报告到 ./report/
+cargo run --release -p agenttomo -- cli run -c eval.json
+
+# 4. 基于落盘轨迹做零目标请求的离线重评并重新生成 HTML 报告
+cargo run --release -p agenttomo -- cli eval --input .agenttomo/runs -c eval.json --report-html report/replay.html
 ```
 
 ### 3. 独立运行 `agenttomo-box`
@@ -152,6 +156,7 @@ make test-docker
 - [检测引擎设计](docs/design/detection-engine.md)
 - [动态对抗、侦察与改写策略](docs/design/adaptive-recon-strategies.md)
 - [单 Agent HTML 报告设计](docs/design/html-report-design.md)
+- [统一入口与本地 Dashboard 工作台设计](docs/design/agenttomo-dashboard.md)
 
 底层采集专题文档保留在 `docs/`：
 - [内容检查与 TLS 解密](docs/content-inspection-design.md)

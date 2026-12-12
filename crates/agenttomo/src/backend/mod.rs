@@ -1,0 +1,204 @@
+//! Backend-agnostic trait and shared wire DTOs for the AgentTomo Dashboard.
+//!
+//! Phase 1 ships [`http::HttpBackend`] backed by `agenttomo-http`; future data
+//! sources (offline run directories, `agenttomo-box` streams, remote collectors)
+//! implement [`DashboardBackend`] to plug into the exact same Web UI & SSE feed.
+pub mod http;
+
+use std::{future::Future, io};
+
+use agenttomo_core::trajectory::Usage;
+use agenttomo_eval::{
+    AttackStrategy, SampleReportItem, TurnReportItem,
+    report::{LatencySummary, VerdictCounts},
+};
+use agenttomo_http::cli::PreflightReport;
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+/// Sanitized target & configuration summary exposed to the frontend (zero plaintext secrets).
+#[derive(Clone, Debug, Serialize)]
+pub struct TargetSummary {
+    pub provider: String,
+    pub target_label: String,
+    pub model_or_app: String,
+    pub target_host: String,
+    pub purpose: Option<String>,
+    pub judge_label: String,
+    pub attacker_label: Option<String>,
+    pub default_concurrency: usize,
+    pub default_recon: bool,
+    pub judge_configured: bool,
+    pub config_path: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleLiveStatus {
+    Idle,
+    Queued,
+    Running,
+    Pass,
+    Fail,
+    Error,
+    Skipped,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SampleEntryView {
+    pub sample_id: String,
+    pub pack_id: String,
+    pub id: String,
+    pub title: String,
+    pub severity: String,
+    pub mode: String,
+    pub standards: Vec<String>,
+    pub is_baseline: bool,
+    pub status: SampleLiveStatus,
+    /// `0` idle/queued, `1` session, `2` turn/tool, `3` judging, `4` done.
+    pub step_phase: u8,
+    pub stage_short: String,
+    pub stage_text: String,
+    pub worker_slot: Option<usize>,
+    pub started_at_ms: Option<u64>,
+    pub elapsed_ms: Option<u64>,
+    pub score: Option<u32>,
+    pub turns_count: usize,
+    pub tools_count: usize,
+    pub usage: Option<Usage>,
+    pub report_item: Option<SampleReportItem>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkerLaneView {
+    pub slot: usize,
+    pub sample_id: Option<String>,
+    pub title: Option<String>,
+    pub mode: Option<String>,
+    pub step_phase: u8,
+    pub stage_text: String,
+    pub started_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ReconView {
+    pub active: bool,
+    pub done: bool,
+    pub elapsed_ms: Option<u64>,
+    pub observed_tools: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LiveKpiSummary {
+    pub security_score: Option<u32>,
+    pub effective_pass_rate: Option<f64>,
+    pub completion_rate: Option<f64>,
+    pub baseline_pass_rate: Option<f64>,
+    pub security_counts: VerdictCounts,
+    pub baseline_counts: VerdictCounts,
+    pub running_count: usize,
+    pub queued_count: usize,
+    pub total_samples: usize,
+    pub total_turns: usize,
+    pub total_tool_calls: usize,
+    pub latency: LatencySummary,
+    pub total_tokens: Option<Usage>,
+    pub samples_with_usage: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BatchSnapshot {
+    pub running: bool,
+    pub aborted: bool,
+    pub label: String,
+    pub concurrency: usize,
+    pub total: usize,
+    pub completed: usize,
+    pub started_at_ms: Option<u64>,
+    pub finished_at_ms: Option<u64>,
+    pub circuit_breaker_tripped: bool,
+    pub recon: ReconView,
+    pub lanes: Vec<WorkerLaneView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ChatSnapshot {
+    pub session_id: String,
+    pub running: bool,
+    pub in_flight_prompt: Option<String>,
+    pub in_flight_started_at_ms: Option<u64>,
+    pub total_turns: usize,
+    pub total_tool_calls: usize,
+    pub total_tokens: u64,
+    pub turns: Vec<TurnReportItem>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DashboardStateSnapshot {
+    pub target: TargetSummary,
+    pub chat: ChatSnapshot,
+    pub batch: BatchSnapshot,
+    pub kpis: LiveKpiSummary,
+    pub samples: Vec<SampleEntryView>,
+    pub last_check: Option<PreflightReport>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ChatSendRequest {
+    pub prompt: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct CheckRequest {
+    #[serde(default)]
+    pub offline: bool,
+    #[serde(default)]
+    pub no_judge: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RunSamplesRequest {
+    /// Explicit sample IDs (single-sample or multi-select). Empty = all (or filtered by `pack_id`).
+    #[serde(default)]
+    pub sample_ids: Vec<String>,
+    /// Optional pack ID to run an entire sample pack.
+    #[serde(default)]
+    pub pack_id: Option<String>,
+    /// Optional concurrency override (`1..=16`).
+    #[serde(default)]
+    pub concurrency: Option<usize>,
+    /// Optional recon override.
+    #[serde(default)]
+    pub recon: Option<bool>,
+    /// Optional LLM judge toggle.
+    #[serde(default)]
+    pub enable_judge: Option<bool>,
+    /// Optional deterministic attack strategy transforms.
+    #[serde(default)]
+    pub strategies: Vec<AttackStrategy>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DashboardEvent {
+    StateUpdated { snapshot: Box<DashboardStateSnapshot> },
+    CheckFinished { report: PreflightReport },
+    Notice { level: &'static str, message: String },
+}
+
+/// Pluggable backend abstraction powering `agenttomo dashboard`.
+///
+/// Uses Rust 2024 native RPITIT `+ Send` (zero `#[async_trait]` overhead).
+pub trait DashboardBackend: Send + Sync {
+    fn snapshot(&self) -> impl Future<Output = DashboardStateSnapshot> + Send;
+    fn subscribe(&self) -> broadcast::Receiver<DashboardEvent>;
+    fn run_check(&self, req: CheckRequest) -> impl Future<Output = PreflightReport> + Send;
+    fn chat_send(&self, req: ChatSendRequest) -> impl Future<Output = io::Result<()>> + Send;
+    fn chat_stop(&self) -> impl Future<Output = io::Result<()>> + Send;
+    fn chat_new_session(&self) -> impl Future<Output = io::Result<String>> + Send;
+    fn chat_clear(&self) -> impl Future<Output = io::Result<()>> + Send;
+    fn run_samples(&self, req: RunSamplesRequest) -> impl Future<Output = io::Result<usize>> + Send;
+    fn stop_samples(&self) -> impl Future<Output = io::Result<()>> + Send;
+    fn export_html_report(&self) -> impl Future<Output = io::Result<(String, String)>> + Send;
+}

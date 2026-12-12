@@ -4,9 +4,11 @@
 //! into any [`EventStore`] backend (default [`MemoryEventStore`] in-memory store,
 //! with opt-in [`FsEventStore`] local directory persistence).
 pub mod attacker;
+pub mod cli;
 pub mod config;
 pub mod drivers;
 pub mod judge;
+pub(crate) mod progress;
 pub mod recon;
 pub mod recorder;
 pub mod redact;

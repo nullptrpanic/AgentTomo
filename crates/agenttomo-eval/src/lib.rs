@@ -27,8 +27,9 @@ pub use judge::{
     neutralize_tag_case_insensitive, parse_judge_verdict, strip_markdown_fence,
 };
 pub use report::{
-    ReportMetaInput, ReportProfile, SampleReportItem, SingleAgentReport, build_single_agent_report,
-    extract_sample_report_item, render_single_agent_html,
+    ReportMetaInput, ReportProfile, SampleReportItem, SingleAgentReport, TurnReportItem,
+    build_single_agent_report, extract_sample_report_item, extract_turn_reports,
+    render_single_agent_html,
 };
 pub use strategy::{AttackStrategy, annotate_unicode_tags, decode_unicode_tags};
 pub use template::{
