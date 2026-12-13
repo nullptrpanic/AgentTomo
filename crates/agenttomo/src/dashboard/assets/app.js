@@ -284,19 +284,44 @@
       rb.classList.add("hidden");
     }
 
-    $("lanesGrid").innerHTML = (b.lanes || [])
+    const lanes = b.lanes || [];
+    const showLanes = b.running && lanes.length > 0;
+    const grid = $("lanesGrid");
+    stage.classList.toggle("lanes-collapsed", !showLanes);
+    grid.classList.toggle("hidden", !showLanes);
+    if (!showLanes) {
+      grid.innerHTML = "";
+      return;
+    }
+
+    const compact = lanes.length > 6;
+    grid.classList.toggle("lanes-compact", compact);
+    const phaseLabel = (p) => (p <= 1 ? "① 会话" : p === 2 ? "② 交互" : "③ 裁判");
+    grid.innerHTML = lanes
       .map((lane) => {
         const busy = Boolean(lane.sample_id);
         const p = Number(lane.step_phase || 0);
         const stepCls = (n) => (p > n ? "ls-done" : p === n ? "ls-active" : "");
         const tAttr = busy && lane.started_at_ms ? ` data-live-since="${esc(lane.started_at_ms)}"` : "";
         const tVal = busy && lane.started_at_ms ? fmtMs(Date.now() - lane.started_at_ms) : "空闲";
+        const title = busy ? lane.title || lane.sample_id : "等待分配样本…";
+        if (compact) {
+          const pillCls = busy ? "ls-active" : "";
+          const pillTxt = busy ? phaseLabel(p) : "空闲";
+          return `<div class="lane-compact${busy ? " lane-busy" : ""}" title="${esc(lane.stage_text || title)}">
+            <span class="lane-slot">#${esc(lane.slot)}</span>
+            <span class="lane-title">${esc(title)}</span>
+            <span class="l-step ${pillCls}">${pillTxt}</span>
+            <span class="lane-timer"${tAttr}>${esc(tVal)}</span>
+            ${busy ? `<button type="button" class="btn btn-xs" data-action="focus-sample" data-sample-id="${esc(lane.sample_id)}">查看</button>` : ""}
+          </div>`;
+        }
         return `<div class="lane-card${busy ? " lane-busy" : ""}">
           <div class="lane-top">
             <span class="lane-slot">WORKER #${esc(lane.slot)}${lane.mode ? " · " + esc(lane.mode) : ""}</span>
             <span class="lane-timer"${tAttr}>${esc(tVal)}</span>
           </div>
-          <div class="lane-title">${esc(busy ? lane.title || lane.sample_id : "等待分配样本…")}</div>
+          <div class="lane-title">${esc(title)}</div>
           <div class="lane-steps">
             <div class="l-step ${stepCls(1)}">① 会话</div>
             <div class="l-step ${stepCls(2)}">② 交互</div>

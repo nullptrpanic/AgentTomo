@@ -127,6 +127,8 @@ details.turn-card.turn-live { border-color: #93c5fd; border-left: 3px solid var(
 .mono-stat { font-family: var(--mono); font-size: 12.5px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
 .mono-stat.muted { color: var(--muted); font-weight: 500; }
 .progress-track { height: 8px; border-radius: 999px; background: var(--surface-2); overflow: hidden; margin-bottom: 12px; }
+.live-stage.lanes-collapsed .progress-track { margin-bottom: 0; }
+.live-stage.lanes-collapsed .recon-banner:not(.hidden) { margin-top: 10px; margin-bottom: 0; }
 .progress-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #2563eb, #3b82f6); transition: width 0.25s ease; }
 .progress-fill.pf-done { background: #16a34a; }
 .progress-fill.pf-aborted { background: #d97706; }
@@ -138,12 +140,27 @@ details.turn-card.turn-live { border-color: #93c5fd; border-left: 3px solid var(
 .recon-banner.rb-done { border-color: var(--pass-bd); background: #f0fdf4; color: var(--pass); }
 .recon-banner.rb-err { border-color: var(--err-bd); background: #fffbeb; color: var(--err); }
 
-.lanes-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 10px; }
+.lanes-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 10px;
+  max-height: 260px; overflow-y: auto; padding-right: 2px;
+}
+.lanes-grid.lanes-compact {
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 6px;
+}
 .lane-card {
   border: 1px solid var(--border); border-radius: var(--radius-md); padding: 11px 13px;
   background: var(--surface-3); display: flex; flex-direction: column; gap: 7px;
 }
 .lane-card.lane-busy { border-color: #93c5fd; background: #f8fbff; }
+.lane-compact {
+  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 10px;
+  background: var(--surface-3); display: flex; align-items: center; gap: 8px; min-width: 0;
+}
+.lane-compact.lane-busy { border-color: #93c5fd; background: #f8fbff; }
+.lane-compact .lane-slot { flex-shrink: 0; }
+.lane-compact .lane-title { flex: 1; min-width: 0; font-size: 12px; }
+.lane-compact .l-step { flex-shrink: 0; padding: 2px 7px; font-size: 10.5px; }
+.lane-compact .lane-timer { flex-shrink: 0; font-size: 11px; }
 .lane-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .lane-slot { font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--accent); }
 .lane-timer { font-family: var(--mono); font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
