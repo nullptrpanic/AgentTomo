@@ -466,7 +466,9 @@ fn https_sse_and_wss_use_the_existing_task_ca_path() {
         .signed_by(&leaf_key, &rcgen::Issuer::new(ca, ca_key))
         .unwrap();
     let config = std::sync::Arc::new(
-        rustls::ServerConfig::builder()
+        rustls::ServerConfig::builder_with_provider(agenttomo_core::proxy::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![leaf.der().clone()],

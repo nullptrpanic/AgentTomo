@@ -49,6 +49,13 @@ fn certificate_name(hostname: &str) -> io::Result<String> {
     Ok(format!("*.{base}"))
 }
 
+/// Explicit `rustls` crypto provider backed by `ring` (kept over `aws-lc-rs`
+/// to avoid CMake/NASM native build-toolchain requirements across platforms).
+#[allow(deprecated)]
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Build a rustls client configuration backed by the host's native root CA
 /// certificates with `http/1.1` ALPN.
 pub fn native_client_config() -> io::Result<Arc<ClientConfig>> {
@@ -61,7 +68,9 @@ pub fn native_client_config() -> io::Result<Arc<ClientConfig>> {
             native.errors
         )));
     }
-    let mut client = ClientConfig::builder()
+    let mut client = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
         .with_root_certificates(roots)
         .with_no_client_auth();
     client.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -127,7 +136,9 @@ impl Authority {
         let certificate = params
             .signed_by(&key, &self.issuer)
             .map_err(io::Error::other)?;
-        let mut config = ServerConfig::builder()
+        let mut config = ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
             .with_no_client_auth()
             .with_single_cert(
                 vec![certificate.der().clone(), self.certificate.clone()],
@@ -149,7 +160,9 @@ mod tests {
     fn peer_certificate(authority: &Authority, name: &str) -> CertificateDer<'static> {
         let mut roots = RootCertStore::empty();
         roots.add(authority.certificate.clone()).unwrap();
-        let client_config = ClientConfig::builder()
+        let client_config = ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let mut client = ClientConnection::new(

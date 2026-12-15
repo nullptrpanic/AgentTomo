@@ -1219,18 +1219,26 @@ mod tests {
         let cert = params.self_signed(&key).unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
-        let mut client_cfg = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut client_cfg = ClientConfig::builder_with_provider(
+            agenttomo_core::proxy::tls::crypto_provider(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
 
-        let server_cfg = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.der().clone()],
-                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-            )
-            .unwrap();
+        let server_cfg = ServerConfig::builder_with_provider(
+            agenttomo_core::proxy::tls::crypto_provider(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
 
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();

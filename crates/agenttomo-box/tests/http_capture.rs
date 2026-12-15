@@ -465,13 +465,17 @@ fn tls_server(fixture: &Fixture) -> (std::path::PathBuf, rustls::ServerConfig) {
     .unwrap()
             .signed_by(&leaf_key, &rcgen::Issuer::new(ca, ca_key))
             .unwrap();
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![leaf.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
-        )
-        .unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(
+        agenttomo_core::proxy::tls::crypto_provider(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![leaf.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+    )
+    .unwrap();
     (trust, config)
 }
 
@@ -676,14 +680,17 @@ sys.stdout.buffer.write(ca)
 #[test]
 fn untrusted_upstream_certificates_are_rejected_even_when_the_target_uses_insecure_tls() {
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![certificate.cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der())
-                .into(),
-        )
-        .unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(
+        agenttomo_core::proxy::tls::crypto_provider(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![certificate.cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
+    )
+    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
