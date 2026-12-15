@@ -17,7 +17,7 @@ docker build --pull=false \
 
 | 构建参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `NODE_VERSION` | `24.22.3` | Node.js 版本（构建时自动拉取并校验 `SHASUMS256.txt`） |
+| `NODE_VERSION` | `26.15.0` | Node.js 版本（构建时自动拉取并校验 `SHASUMS256.txt`） |
 | `NODE_MIRROR` | `https://npmmirror.com/mirrors/node` | Node.js 下载源（海外环境可改为 `https://nodejs.org/dist`） |
 | `PROMPTFOO_VERSION` | `0.127.0` | Promptfoo 版本 |
 | `NPM_REGISTRY` | `https://registry.npmmirror.com` | npm 仓库源 |

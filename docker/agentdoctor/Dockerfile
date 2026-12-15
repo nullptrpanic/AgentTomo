@@ -3,7 +3,7 @@ FROM ubuntu:24.04
 LABEL org.opencontainers.image.title="AgentDoctor (Promptfoo)" \
       org.opencontainers.image.description="Minimal non-root Promptfoo evaluation runner image"
 
-ARG NODE_VERSION=24.22.3
+ARG NODE_VERSION=26.15.0
 ARG NODE_MIRROR=https://npmmirror.com/mirrors/node
 ARG PROMPTFOO_VERSION=0.127.0
 ARG NPM_REGISTRY=https://registry.npmmirror.com
