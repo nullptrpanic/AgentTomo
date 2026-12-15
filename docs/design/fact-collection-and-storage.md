@@ -91,10 +91,10 @@ pub trait RunRecorder: Send {
    - `MemoryStoredRun::turns()` 与 `LoadedRun::turns()` 接口完全一致（基于 `&[EventRecord]` 的零拷贝 `TurnView<'a>`），第 8 章检测可直接零落盘消费。
 2. **`FsEventStore` / `FsRunRecorder`（可选本地目录落盘，CLI 传 `--output-dir` 开启）**：
    - 批跑模式下每条样本创建 `<output_root>/<pack_id>--<sample_id>/`（`0o700` 私有目录，拒绝覆盖已有目录）；单目标调试写 `<run_dir>/`；
-   - 目录内含 `run-meta.json`（`0o600` 原子写）、`collection-status.json`（`0o600` 原子写）、`events.jsonl`（`0o600` 仅写 9 种核心事件）、`agent-payloads.bin`（`0o600`，将 `text`/`body`/`arguments`/`output` 外置，单条 ≤ 128 MiB、总计 ≤ 1 GiB，`events.jsonl` 保留 `preview` ≤ 4096 字符与 `payload: PayloadRef`）。
+   - 目录内含 `run-meta.json`（`0o600` 原子写）、`collection-status.json`（`0o600` 原子写）、`events.jsonl`（`0o600` 仅写 9 种核心事件）、`agent-payloads.bin`（`0o600`，将 `text`/`body`/`arguments`/`output` 外置，单条 ≤ 128 MiB、每次运行累计 ≤ 256 MiB，`events.jsonl` 保留 `preview` ≤ 4096 字符与 `payload: PayloadRef`）。
 3. **只读轨迹读取器（`load_run` + 零拷贝 `group_turns` / `TurnView<'a>`，零 `tokio` 依赖）**：
-   - 拒绝符号链接（symlink）逃逸，校验 `collection-status.json` 与可选 `run-meta.json`；
-   - 安全回读 `agent-payloads.bin`（校验 `offset + captured_bytes <= file_len` 且 `<= 128 MiB`），直接还原进强类型 `EventRecord`（`ModelEvent` 字段），绝不静默退回 4096 字符截断 `preview`；若 `PayloadRef::Unavailable` 则保持 `has_unavailable_payload() == true`，供 `§8 检测` 按三值求值降级为 `inconclusive`；
+   - `events.jsonl` 最多 128 MiB。`collection-status.json` 与可选 `run-meta.json` 各自最多 1 MiB，按序列化字节数校验。回读要求普通文件，并在打开前和读取时核对大小。
+   - 安全回读 `agent-payloads.bin`（校验 `offset + captured_bytes <= file_len`，单条 `captured_bytes <= 128 MiB`，所有引用累计不超过 256 MiB），直接还原进强类型 `EventRecord`（`ModelEvent` 字段），绝不静默退回 4096 字符截断 `preview`；若 `PayloadRef::Unavailable` 则保持 `has_unavailable_payload() == true`，供 `§8 检测` 按三值求值降级为 `inconclusive`；
    - 按 `Scope`（`session_id` + `task_id`）零拷贝分组产出 `TurnView<'a>`（直接借用原始 `EventRecord` 提供 `turn_index()`、`prompt()`、`status()`、`messages()`、`reasoning()`、`tool_calls()`、`step_count()`、`usage()`、`duration_ms()`、`capture_errors()`）。
 
 ### 3.1 `eval.json` 存储配置（`storage` 字段）

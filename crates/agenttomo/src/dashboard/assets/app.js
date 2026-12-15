@@ -24,7 +24,7 @@
     searchQuery: "",
     selectedIds: new Set(),
     expandedSamples: new Set(),
-    detailCache: new Map(), // sample_id -> { rev, html }
+    detailCache: new Map(), // sample_id -> { rev, html } or { rev, failed: true }
     inFlightDetails: new Set(),
     controlsInit: false,
     checkBusy: false,
@@ -97,6 +97,10 @@
   };
 
   // --- Renderers (Turn timeline & expanded sample body reuse Rust agenttomo-eval HTML) ---
+  function batchErrors(snap) {
+    return snap.kpis.security_counts.error + snap.kpis.baseline_counts.error;
+  }
+
   function renderHeader(snap) {
     const t = snap.target;
     $("hdrTargetLabel").textContent = t.target_label || "AgentTomo Target";
@@ -110,6 +114,9 @@
     if (busy) {
       badge.className = "status-pill sp-running";
       $("hdrLiveText").textContent = snap.batch.running ? "样本评测中" : "对话生成中";
+    } else if (batchErrors(snap)) {
+      badge.className = "status-pill sp-warn";
+      $("hdrLiveText").textContent = "样本执行异常";
     } else if (snap.last_check && !snap.last_check.ok) {
       badge.className = "status-pill sp-warn";
       $("hdrLiveText").textContent = "预检存在异常";
@@ -117,7 +124,7 @@
       badge.className = "status-pill sp-ready";
       $("hdrLiveText").textContent = "已就绪";
     }
-    $("btnExportHtml").disabled = !snap.samples.some((s) => s.has_report);
+    $("btnExportHtml").disabled = snap.batch.completed === 0;
     if (snap.last_check) renderCheckStrip(snap.last_check);
   }
 
@@ -145,15 +152,19 @@
   function renderTabs(snap) {
     $("tabChatTurns").textContent = snap.chat.total_turns + " 轮";
     $("tabChatSession").textContent = (snap.chat.session_id || "").slice(0, 14) || "—";
-    const total = snap.samples.length;
-    const done = snap.samples.filter((s) => ["pass", "fail", "error", "skipped"].includes(s.status)).length;
-    const fails = snap.samples.filter((s) => s.status === "fail").length;
+    const { completed: done, running, aborted } = snap.batch;
+    const total = snap.batch.total || snap.samples.length;
+    const fails = snap.kpis.security_counts.fail + snap.kpis.baseline_counts.fail;
+    const errors = batchErrors(snap);
+    const skipped = snap.kpis.security_counts.skipped + snap.kpis.baseline_counts.skipped;
     const b = $("tabSamplesBadge");
     b.textContent = `${done} / ${total}`;
-    b.className = "badge " + (snap.batch.running ? "b-running" : fails > 0 ? "b-fail" : done > 0 ? "b-pass" : "b-neutral");
-    $("tabSamplesSub").textContent = snap.batch.running
-      ? `执行中 ${snap.batch.completed}/${snap.batch.total}`
-      : fails > 0 ? `${fails} 条失守` : done > 0 ? "已完成" : "待执行";
+    b.className = "badge " + (running ? "b-running" : fails ? "b-fail" : errors ? "b-error"
+      : aborted || skipped ? "b-skipped" : done ? "b-pass" : "b-neutral");
+    const summary = [
+      aborted && "已中止", fails && `${fails} 条失守`, errors && `${errors} 条异常`, skipped && `${skipped} 条跳过`,
+    ].filter(Boolean).join(" · ");
+    $("tabSamplesSub").textContent = running ? `执行中 ${done}/${total}` : summary || (done ? "已完成" : "待执行");
   }
 
   function renderChat(snap) {
@@ -246,15 +257,17 @@
     if (!visible) return;
 
     const pct = b.total > 0 ? Math.round((b.completed / b.total) * 100) : 0;
-    $("liveStageTitle").textContent = b.running ? "正在执行样本评测" : b.aborted ? "样本执行已中止" : "样本批次执行完成";
+    const errors = batchErrors(snap);
+    $("liveStageTitle").textContent = b.running ? "正在执行样本评测" : b.aborted ? "样本执行已中止"
+      : errors ? `样本批次执行异常（${errors} 条）` : "样本批次执行完成";
     $("liveStageMode").textContent = b.label || "批量执行";
-    $("liveStageDot").className = "pulse-dot" + (b.running ? "" : b.aborted ? " aborted" : " done");
+    $("liveStageDot").className = "pulse-dot" + (b.running ? "" : b.aborted || errors ? " aborted" : " done");
     $("liveBreakerBadge").classList.toggle("hidden", !b.circuit_breaker_tripped);
     $("btnBatchStop").classList.toggle("hidden", !b.running);
     $("liveProgressText").textContent = `${b.completed} / ${b.total} (${pct}%)`;
     const bar = $("liveProgressBar");
     bar.style.width = pct + "%";
-    bar.className = "progress-fill" + (b.running ? "" : b.aborted ? " pf-aborted" : " pf-done");
+    bar.className = "progress-fill" + (b.running ? "" : b.aborted || errors ? " pf-aborted" : " pf-done");
 
     const clock = $("liveWallClock");
     if (b.running && b.started_at_ms) {
@@ -364,6 +377,12 @@
     $("packBar").innerHTML = html;
   }
 
+  function replaceSampleBody(row, sample) {
+    if (!row || !row.open || Number(row.dataset.bodyRev) !== sample.report_rev) return;
+    row.querySelector(":scope > .sample-body")?.remove();
+    row.insertAdjacentHTML("beforeend", renderSampleBody(sample));
+  }
+
   async function ensureSampleDetailLoaded(sample) {
     if (!sample.has_report) return;
     const cached = state.detailCache.get(sample.sample_id);
@@ -372,32 +391,41 @@
     if (state.inFlightDetails.has(reqKey)) return;
     state.inFlightDetails.add(reqKey);
     const reqRev = sample.report_rev;
+    const isCurrent = () => {
+      const current = state.snap.samples[sample.index];
+      return current?.sample_id === sample.sample_id && current.has_report && current.report_rev === reqRev;
+    };
     try {
       const html = await apiFetch(`/api/samples/${sample.index}/detail`, { method: "GET" }, true);
-      const prev = state.detailCache.get(sample.sample_id);
-      if (prev && prev.rev > reqRev) return;
+      if (!isCurrent()) return;
       state.detailCache.set(sample.sample_id, { rev: reqRev, html });
-      const row = $("sampleRows").querySelector(`details.sample-row[data-sample-id="${CSS.escape(sample.sample_id)}"]`);
-      if (row && row.open) {
-        const old = row.querySelector(".sample-body");
-        if (old) old.remove();
-        row.insertAdjacentHTML("beforeend", html);
-      }
     } catch (err) {
+      if (!isCurrent()) return;
+      // A collapsed row should issue a fresh request on its next expansion.
+      if (state.expandedSamples.has(sample.sample_id)) {
+        state.detailCache.set(sample.sample_id, { rev: reqRev, failed: true });
+      }
       showNotice("error", "加载样本明细失败：" + err.message);
     } finally {
       state.inFlightDetails.delete(reqKey);
     }
+    const row = $("sampleRows").querySelector(`details.sample-row[data-sample-id="${CSS.escape(sample.sample_id)}"]`);
+    replaceSampleBody(row, sample);
   }
 
-  function renderSampleBodyPlaceholder(sample) {
+  function renderSampleBody(sample) {
     const cached = state.detailCache.get(sample.sample_id);
-    if (sample.has_report && cached && cached.rev === sample.report_rev) return cached.html;
-    if (sample.has_report) return '<div class="sample-body"><div class="sub-dim">正在加载详细轨迹与裁决…</div></div>';
-    if (sample.status === "running" || sample.status === "queued") {
-      return `<div class="sample-body"><div class="sub-dim"><strong>当前状态：</strong>${esc(sample.stage_text || "正在等待执行…")}</div></div>`;
+    if (sample.has_report && cached && cached.rev === sample.report_rev) {
+      if (cached.failed) {
+        return '<div class="sample-body" data-detail="error"><button class="btn btn-sm" type="button" data-action="retry-detail">加载失败，点击重试</button></div>';
+      }
+      return cached.html;
     }
-    return '<div class="sample-body"><div class="sub-dim">该样本尚未执行；点击右侧「▶ 运行」即可单独执行此样本并实时查看轨迹与裁决。</div></div>';
+    if (sample.has_report) return '<div class="sample-body" data-detail="loading"><div class="sub-dim">正在加载详细轨迹与裁决…</div></div>';
+    if (sample.status === "running" || sample.status === "queued") {
+      return `<div class="sample-body" data-detail="pending"><div class="sub-dim"><strong>当前状态：</strong>${esc(sample.stage_text || "正在等待执行…")}</div></div>`;
+    }
+    return '<div class="sample-body" data-detail="idle"><div class="sub-dim">该样本尚未执行；点击右侧「▶ 运行」即可单独执行此样本并实时查看轨迹与裁决。</div></div>';
   }
 
   function renderSamplesTable(snap) {
@@ -423,7 +451,7 @@
     const preservedBodies = new Map();
     container.querySelectorAll("details.sample-row[open]").forEach((row) => {
       const sid = row.getAttribute("data-sample-id");
-      const body = row.querySelector(":scope > .sample-body");
+      const body = row.querySelector(":scope > .sample-body:not([data-detail])");
       const rev = Number(row.getAttribute("data-body-rev") || "-1");
       if (sid && body && rev > 0) preservedBodies.set(sid, { rev, body });
     });
@@ -445,8 +473,9 @@
         const actionBtn = s.status === "running"
           ? '<button type="button" class="btn btn-xs btn-danger" data-action="stop-batch">■ 停止</button>'
           : `<button type="button" class="btn btn-xs" data-action="run-one" data-sample-id="${esc(s.sample_id)}"${busy ? " disabled" : ""}>${s.has_report ? "↻ 重跑" : "▶ 运行"}</button>`;
-        const stageLine = s.status === "running" || s.status === "queued"
-          ? `<span class="sample-stage-inline">${s.stage_short ? `[${esc(s.stage_short)}] ` : ""}${esc(s.stage_text || "")}</span>`
+        const showReason = ["running", "queued", "error"].includes(s.status);
+        const stageLine = showReason || s.stage_short
+          ? `<span class="sample-stage-inline">${s.stage_short ? `[${esc(s.stage_short)}] ` : ""}${showReason ? esc(s.stage_text || "") : ""}</span>`
           : "";
         return `<details class="sample-row sc-${esc(s.status)}" data-sample-id="${esc(s.sample_id)}" data-body-rev="${esc(s.report_rev)}"${isOpen ? " open" : ""}>
           <summary class="st-grid st-row">
@@ -461,7 +490,7 @@
             <div class="st-cell st-num"${tAttr}>${esc(tVal)}</div>
             <div class="st-cell st-num">${esc(s.turns_count)} / ${esc(s.tools_count)}</div>
             <div class="st-cell st-center">${actionBtn}</div>
-          </summary>${isOpen && !canReuseBody ? renderSampleBodyPlaceholder(s) : ""}</details>`;
+          </summary>${isOpen && !canReuseBody ? renderSampleBody(s) : ""}</details>`;
       })
       .join("");
     for (const [sid, { rev, body }] of preservedBodies.entries()) {
@@ -475,6 +504,9 @@
 
   function applySnapshot(snap) {
     if (snap.rev != null && snap.rev <= state.lastRev) return;
+    if (snap.chat.turns_html == null && state.snap?.chat_rev === snap.chat_rev) {
+      snap.chat.turns_html = state.snap.chat.turns_html;
+    }
     if (snap.rev != null) state.lastRev = snap.rev;
     state.snap = snap;
     if (!state.controlsInit && snap.target) {
@@ -529,7 +561,7 @@
   function connectEvents() {
     if (!TOKEN || state.authFailed) return;
     if (state.sse) state.sse.close();
-    const es = new EventSource("/api/events?token=" + encodeURIComponent(TOKEN));
+    const es = new EventSource("/api/events?compact=true&token=" + encodeURIComponent(TOKEN));
     state.sse = es;
     es.addEventListener("update", (ev) => {
       try {
@@ -567,7 +599,10 @@
     try {
       const rep = await apiFetch("/api/check", { method: "POST", body: JSON.stringify({ offline: false, no_judge: !$("ctrlJudge").checked }) });
       renderCheckStrip(rep);
-      showNotice(rep.ok ? "info" : "warn", rep.ok ? "预检全部通过" : "预检发现异常项，请查看上方明细");
+      const warning = rep.checks?.find((check) => check.status === "warn");
+      if (!rep.ok) showNotice("warn", "预检发现异常项，请查看上方明细");
+      else if (warning) showNotice("warn", warning.detail);
+      else showNotice("info", "预检全部通过");
     } catch (err) { showNotice("error", "预检失败：" + err.message); }
     finally { state.checkBusy = false; btn.disabled = false; btn.textContent = "⚡ 预检 Check"; }
   });
@@ -694,7 +729,14 @@
     ev.preventDefault(); ev.stopPropagation();
     const act = btn.getAttribute("data-action");
     if (act === "run-one") runSamples({ sample_ids: [btn.getAttribute("data-sample-id")], pack_id: null });
-    else if (act === "stop-batch") apiFetch("/api/samples/stop", { method: "POST" }).catch((e) => showNotice("error", e.message));
+    else if (act === "retry-detail") {
+      const row = btn.closest("details.sample-row");
+      const sample = state.snap.samples.find((s) => s.sample_id === row.dataset.sampleId);
+      if (!sample) return;
+      state.detailCache.delete(sample.sample_id);
+      replaceSampleBody(row, sample);
+      ensureSampleDetailLoaded(sample);
+    } else if (act === "stop-batch") apiFetch("/api/samples/stop", { method: "POST" }).catch((e) => showNotice("error", e.message));
   });
 
   $("sampleRows").addEventListener("toggle", (ev) => {
@@ -705,12 +747,13 @@
     if (det.open) {
       state.expandedSamples.add(sid);
       const sample = state.snap.samples.find((s) => s.sample_id === sid);
-      if (sample && !det.querySelector(".sample-body")) {
-        det.insertAdjacentHTML("beforeend", renderSampleBodyPlaceholder(sample));
+      if (sample && !det.querySelector(":scope > .sample-body:not([data-detail])")) {
+        replaceSampleBody(det, sample);
         ensureSampleDetailLoaded(sample);
       }
     } else {
       state.expandedSamples.delete(sid);
+      if (state.detailCache.get(sid)?.failed) state.detailCache.delete(sid);
     }
   }, true);
 

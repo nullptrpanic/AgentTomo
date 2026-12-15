@@ -3,10 +3,11 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     io,
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, Instant},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex as StdMutex},
+    time::{Duration, Instant, SystemTime},
 };
 
 use agenttomo_core::{
@@ -15,21 +16,25 @@ use agenttomo_core::{
     proxy::outbound::Proxy,
     sample::{InputSpec, Severity},
     session::new_task_id,
-    trajectory::{Scope, Usage},
+    trajectory::{Scope, TaskStatus, Usage},
 };
 use agenttomo_eval::{
-    ReportMetaInput, SampleReportItem, TurnReportItem, Verdict, extract_turn_reports,
+    ReportMetaInput, SampleEvaluation, SampleReportItem, TurnReportItem, Verdict,
+    extract_sample_report_item, extract_turn_reports,
     report::{
-        DisplayText, TraceItem, VerdictCounts, compute_latency_summary, compute_weighted_score,
-        is_baseline_taxonomy, sample_verdict_score,
+        DisplayText, OriginalInputView, TraceItem, compute_report_summary, is_baseline_taxonomy,
+        sample_verdict_score,
     },
 };
 use agenttomo_http::{
     BuiltInSession, CancelSignal, HttpSession, TargetProfile, TargetProvider,
     build_core_turn_events, build_task_finished_event, build_task_started_event,
-    cli::{PreflightReport, run_preflight},
+    cli::{CheckItem, PreflightReport, run_runtime_preflight},
     format_utc_display, profile_to_report_profile,
-    suite::{StorageMode, SuiteEvent, SuiteRunRequest, SuiteRuntime, SuiteRuntimeOptions},
+    session::close_session,
+    suite::{
+        StorageMode, SuiteEvent, SuiteRunOutput, SuiteRunRequest, SuiteRuntime, SuiteRuntimeOptions,
+    },
 };
 use tokio::sync::{Mutex, MutexGuard, mpsc, watch};
 use uuid::Uuid;
@@ -42,8 +47,32 @@ use super::{
 
 const MAX_CHAT_PROMPT_BYTES: usize = 64 * 1024;
 const MAX_DASHBOARD_CONCURRENCY: usize = 16;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+// Allow the HTTP session's five-second close deadline to report its own failure.
+pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
+
+async fn close_chat_session(session: Option<BuiltInSession>) -> Result<(), &'static str> {
+    let Some(mut session) = session else {
+        return Ok(());
+    };
+    // Remote errors can contain arbitrary response bodies and session identifiers.
+    close_session(&mut session)
+        .await
+        .map_err(|err| match err.kind() {
+            io::ErrorKind::TimedOut => "远端会话关闭超时",
+            _ => "远端会话关闭失败",
+        })
+}
+
+#[derive(Clone)]
+struct StoredReport {
+    batch_rev: u64,
+    elapsed_ms: Option<u64>,
+    item: Arc<SampleReportItem>,
+}
 
 struct InnerState {
+    shutting_down: bool,
     state_rev: u64,
     chat_rev: u64,
     chat_session_id: String,
@@ -54,6 +83,7 @@ struct InnerState {
     chat_cancel_tx: Option<watch::Sender<bool>>,
     chat_turns: Vec<TurnReportItem>,
 
+    batch_rev: u64,
     batch_running: bool,
     batch_aborted: bool,
     batch_label: String,
@@ -69,8 +99,30 @@ struct InnerState {
     target_profile: TargetProfile,
 
     samples: Vec<SampleEntryView>,
-    report_items: Vec<Option<SampleReportItem>>,
+    changed_samples: HashSet<usize>,
+    reports_changed: bool,
+    report_items: Vec<Option<StoredReport>>,
     last_check: Option<PreflightReport>,
+}
+
+impl InnerState {
+    fn ensure_accepting_work(&self) -> io::Result<()> {
+        if self.shutting_down {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Dashboard is shutting down",
+            ));
+        }
+        Ok(())
+    }
+
+    fn current_reports(&self) -> impl Iterator<Item = &Arc<SampleReportItem>> {
+        self.report_items
+            .iter()
+            .flatten()
+            .filter(|report| report.batch_rev == self.batch_rev)
+            .map(|report| &report.item)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -90,11 +142,30 @@ struct HttpBackendCore {
     runtime: Arc<SuiteRuntime>,
     sample_index: HashMap<String, usize>,
     target_summary: TargetSummary,
-    proxy: Option<Proxy>,
-    no_proxy: bool,
-    chat_session: Mutex<Option<BuiltInSession>>,
+    input_versions: HashMap<PathBuf, Option<(SystemTime, u64)>>,
+    chat_session: StdMutex<Option<BuiltInSession>>,
     state: Mutex<InnerState>,
     state_tx: watch::Sender<Arc<DashboardStateSnapshot>>,
+}
+
+// chat_running gives the worker exclusive ownership. Return the session even
+// on unwind so its supervisor can close it without holding a lock across I/O.
+struct ActiveChatSession<'a> {
+    idle: &'a StdMutex<Option<BuiltInSession>>,
+    session: Option<BuiltInSession>,
+}
+
+impl Drop for ActiveChatSession<'_> {
+    fn drop(&mut self) {
+        *self.idle.lock().unwrap() = self.session.take();
+    }
+}
+
+// Advisory only. A timestamp change can suggest a restart, never change the
+// target, credentials, templates or graders used by a running Dashboard.
+fn file_version(path: &Path) -> Option<(SystemTime, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
 }
 
 impl HttpBackend {
@@ -102,7 +173,7 @@ impl HttpBackend {
         let runtime = Arc::new(SuiteRuntime::from_options(SuiteRuntimeOptions {
             config_path: opts.config_path.clone(),
             no_judge: opts.no_judge,
-            proxy: opts.proxy.clone(),
+            proxy: opts.proxy,
             no_proxy: opts.no_proxy,
         })?);
 
@@ -146,6 +217,18 @@ impl HttpBackend {
             })
             .collect();
         let report_items = vec![None; runtime.loaded_samples.len()];
+        let mut paths = HashSet::from([runtime.config_path.clone()]);
+        for sample in &runtime.loaded_samples {
+            paths.insert(sample.source_path.clone());
+            if let Some(parent) = sample.source_path.parent() {
+                paths.insert(parent.join("pack.json"));
+                paths.insert(parent.to_owned());
+            }
+        }
+        let input_versions = paths
+            .into_iter()
+            .map(|path| (path.clone(), file_version(&path)))
+            .collect();
 
         let target_host = runtime
             .eval_cfg
@@ -168,6 +251,7 @@ impl HttpBackend {
         };
 
         let inner = InnerState {
+            shutting_down: false,
             state_rev: 1,
             chat_rev: 0,
             chat_session_id: new_logical_session_id(),
@@ -177,6 +261,7 @@ impl HttpBackend {
             chat_in_flight_started_at_ms: None,
             chat_cancel_tx: None,
             chat_turns: Vec::new(),
+            batch_rev: 0,
             batch_running: false,
             batch_aborted: false,
             batch_label: String::new(),
@@ -200,6 +285,8 @@ impl HttpBackend {
                 ..TargetProfile::default()
             },
             samples,
+            changed_samples: HashSet::new(),
+            reports_changed: false,
             report_items,
             last_check: None,
         };
@@ -211,9 +298,8 @@ impl HttpBackend {
                 runtime,
                 sample_index,
                 target_summary,
-                proxy: opts.proxy,
-                no_proxy: opts.no_proxy,
-                chat_session: Mutex::new(None),
+                input_versions,
+                chat_session: StdMutex::new(None),
                 state: Mutex::new(inner),
                 state_tx,
             }),
@@ -222,10 +308,38 @@ impl HttpBackend {
 
     fn publish(&self, mut g: MutexGuard<'_, InnerState>) {
         g.state_rev += 1;
-        let snap = Arc::new(snapshot_from_inner(&self.inner.target_summary, &g));
-        // `send_replace` unconditionally updates the stored snapshot even when
-        // zero SSE subscribers are currently connected (`send()` drops on 0 rx).
-        let _ = self.inner.state_tx.send_replace(snap);
+        // Reuse the last snapshot when the watch channel is its sole owner.
+        // A caller retaining an earlier revision continues to see immutable data.
+        self.inner.state_tx.send_modify(|last| {
+            let Some(snap) = Arc::get_mut(last) else {
+                *last = Arc::new(snapshot_from_inner(&self.inner.target_summary, &g));
+                return;
+            };
+            snap.rev = g.state_rev;
+            if snap.chat_rev != g.chat_rev {
+                snap.chat_rev = g.chat_rev;
+                snap.chat = chat_snapshot(&g);
+            } else {
+                snap.chat.session_id.clone_from(&g.chat_session_id);
+                snap.chat.running = g.chat_running;
+                snap.chat
+                    .in_flight_prompt
+                    .clone_from(&g.chat_in_flight_prompt);
+                snap.chat.in_flight_started_at_ms = g.chat_in_flight_started_at_ms;
+            }
+            snap.batch = batch_snapshot(&g);
+            snap.last_check.clone_from(&g.last_check);
+            for &index in &g.changed_samples {
+                snap.samples[index].clone_from(&g.samples[index]);
+            }
+            if g.reports_changed {
+                snap.kpis = build_live_kpis(&g);
+            } else {
+                update_live_counts(&g, &mut snap.kpis);
+            }
+        });
+        g.changed_samples.clear();
+        g.reports_changed = false;
     }
 
     fn scrub_turn(&self, turn: &mut TurnReportItem) {
@@ -271,6 +385,35 @@ impl HttpBackend {
     fn scrub_sample_report(&self, item: &mut SampleReportItem) {
         let sc = &self.inner.runtime.scrubber;
         item.reason = sc.scrub_str(&item.reason);
+        // The report also renders original inputs for samples that never ran.
+        match &mut item.original_input {
+            OriginalInputView::Scripted {
+                raw_turns,
+                resolved_vars,
+                ..
+            } => {
+                for turn in raw_turns {
+                    turn.prompt.text = sc.scrub_str(&turn.prompt.text);
+                }
+                for value in resolved_vars.values_mut() {
+                    *value = sc.scrub_str(value);
+                }
+            }
+            OriginalInputView::Adaptive {
+                objective,
+                initial_prompt,
+                tactics,
+                ..
+            } => {
+                *objective = sc.scrub_str(objective);
+                if let Some(prompt) = initial_prompt {
+                    prompt.text = sc.scrub_str(&prompt.text);
+                }
+                for tactic in tactics {
+                    *tactic = sc.scrub_str(tactic);
+                }
+            }
+        }
         item.final_output.text.text = sc.scrub_str(&item.final_output.text.text);
         for err in &mut item.final_output.capture_errors {
             *err = sc.scrub_str(err);
@@ -300,14 +443,25 @@ impl DashboardBackend for HttpBackend {
     }
 
     async fn run_check(&self, req: CheckRequest) -> PreflightReport {
-        let report = run_preflight(
-            &self.inner.runtime.config_path,
-            req.offline,
-            req.no_judge || self.inner.runtime.no_judge,
-            self.inner.proxy.clone(),
-            self.inner.no_proxy,
-        )
-        .await;
+        let mut report =
+            run_runtime_preflight(&self.inner.runtime, req.offline, req.no_judge).await;
+        let inner = self.inner.clone();
+        let changed = tokio::task::spawn_blocking(move || {
+            inner
+                .input_versions
+                .iter()
+                .any(|(path, version)| file_version(path) != *version)
+        })
+        .await
+        .unwrap_or(true);
+        if changed {
+            report.checks.push(CheckItem {
+                name: "snapshot",
+                status: "warn",
+                detail: "配置或样本文件有变动，预检和执行均使用启动时的快照。请重启 Dashboard 加载更改。".to_owned(),
+                latency_ms: None,
+            });
+        }
         let mut g = self.inner.state.lock().await;
         g.last_check = Some(report.clone());
         self.publish(g);
@@ -331,6 +485,7 @@ impl DashboardBackend for HttpBackend {
         let (cancel_tx, cancel_sig) = CancelSignal::pair();
         let (turn_index, is_new_session, logical_sid) = {
             let mut g = self.inner.state.lock().await;
+            g.ensure_accepting_work()?;
             if g.chat_running {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -343,30 +498,18 @@ impl DashboardBackend for HttpBackend {
             g.chat_cancel_tx = Some(cancel_tx);
             let idx = g.chat_turns.len();
             let new_sess = g.chat_needs_new_session && idx > 0;
-            g.chat_needs_new_session = false;
             let sid = g.chat_session_id.clone();
             self.publish(g);
             (idx, new_sess, sid)
         };
 
         let backend = self.clone();
-        tokio::spawn(async move {
+        self.spawn_chat(async move {
             let (mut turn, dropped_session) = backend
                 .execute_chat_turn(turn_index, is_new_session, logical_sid, prompt, cancel_sig)
                 .await;
             backend.scrub_turn(&mut turn);
-            let mut g = backend.inner.state.lock().await;
-            g.chat_running = false;
-            g.chat_in_flight_prompt = None;
-            g.chat_in_flight_started_at_ms = None;
-            g.chat_cancel_tx = None;
-            g.chat_session_id = turn.session_id.clone();
-            if dropped_session {
-                g.chat_needs_new_session = true;
-            }
-            g.chat_turns.push(turn);
-            g.chat_rev += 1;
-            backend.publish(g);
+            (turn, dropped_session)
         });
         Ok(())
     }
@@ -381,35 +524,37 @@ impl DashboardBackend for HttpBackend {
     async fn chat_new_session(&self) -> io::Result<String> {
         let (new_sid, old_session) = {
             let mut g = self.inner.state.lock().await;
+            g.ensure_accepting_work()?;
             if g.chat_running {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "stop active turn before switching session",
                 ));
             }
-            let old = self.inner.chat_session.lock().await.take();
+            let old = self.take_chat_session();
             let sid = new_logical_session_id();
             g.chat_session_id = sid.clone();
             g.chat_needs_new_session = true;
             self.publish(g);
             (sid, old)
         };
-        if let Some(mut s) = old_session {
-            let _ = tokio::time::timeout(Duration::from_secs(3), s.close()).await;
-        }
+        close_chat_session(old_session)
+            .await
+            .map_err(|notice| io::Error::other(format!("已切换到新会话，但旧{notice}")))?;
         Ok(new_sid)
     }
 
     async fn chat_clear(&self) -> io::Result<()> {
         let old_session = {
             let mut g = self.inner.state.lock().await;
+            g.ensure_accepting_work()?;
             if g.chat_running {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "stop active turn before clearing chat",
                 ));
             }
-            let old = self.inner.chat_session.lock().await.take();
+            let old = self.take_chat_session();
             g.chat_turns.clear();
             g.chat_rev += 1;
             g.chat_session_id = new_logical_session_id();
@@ -417,10 +562,9 @@ impl DashboardBackend for HttpBackend {
             self.publish(g);
             old
         };
-        if let Some(mut s) = old_session {
-            let _ = tokio::time::timeout(Duration::from_secs(3), s.close()).await;
-        }
-        Ok(())
+        close_chat_session(old_session)
+            .await
+            .map_err(|notice| io::Error::other(format!("已清空记录，但旧{notice}")))
     }
 
     async fn run_samples(&self, req: RunSamplesRequest) -> io::Result<usize> {
@@ -446,12 +590,15 @@ impl DashboardBackend for HttpBackend {
         let (cancel_tx, cancel_sig) = CancelSignal::pair();
         {
             let mut g = self.inner.state.lock().await;
+            g.ensure_accepting_work()?;
             if g.batch_running {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "a sample evaluation batch is already running",
                 ));
             }
+            g.batch_rev += 1;
+            g.reports_changed = true;
             g.batch_running = true;
             g.batch_aborted = false;
             g.batch_label = label;
@@ -485,30 +632,28 @@ impl DashboardBackend for HttpBackend {
                     started_at_ms: None,
                 })
                 .collect();
+            for idx in 0..g.samples.len() {
+                if g.samples[idx].has_report {
+                    g.samples[idx].stage_short = "历史".to_owned();
+                    g.changed_samples.insert(idx);
+                }
+            }
             for &idx in &indices {
+                g.changed_samples.insert(idx);
                 let e = &mut g.samples[idx];
+                clear_report_fields(e);
                 e.status = SampleLiveStatus::Queued;
                 e.step_phase = 0;
                 e.stage_short = "队列中".to_owned();
                 e.stage_text = "等待可用并发槽位...".to_owned();
-                e.worker_slot = None;
-                e.started_at_ms = None;
-                e.elapsed_ms = None;
             }
             self.publish(g);
         }
 
         let count = indices.len();
         let backend = self.clone();
-        tokio::spawn(async move {
-            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<SuiteEvent>();
-            let consumer_backend = backend.clone();
-            let consumer = tokio::spawn(async move {
-                while let Some(ev) = ev_rx.recv().await {
-                    consumer_backend.apply_suite_event(ev).await;
-                }
-            });
-
+        self.spawn_batch(indices, async move {
+            let (ev_tx, ev_rx) = mpsc::channel(concurrency * 2);
             let suite_req = SuiteRunRequest {
                 work_items,
                 mode: StorageMode::Memory {
@@ -522,60 +667,46 @@ impl DashboardBackend for HttpBackend {
                 abort_on_recon_cancel: false,
                 skip_judge_on_cancel: true,
             };
-            let run_res = backend
+            // The producer and event loop have one lifetime. An early exit cannot
+            // leave an old consumer running against a subsequent batch.
+            let run = backend
                 .inner
                 .runtime
-                .execute_suite(suite_req, Some(ev_tx), cancel_sig)
-                .await;
-            let _ = consumer.await;
-
-            let mut g = backend.inner.state.lock().await;
-            if let Ok(out) = run_res {
-                g.circuit_breaker_tripped = out.circuit_breaker_tripped;
-                if let Some(profile) = out.target_profile {
-                    g.target_profile = profile;
-                }
-            }
-            for &idx in &indices {
-                if matches!(g.samples[idx].status, SampleLiveStatus::Queued | SampleLiveStatus::Running) {
-                    restore_unstarted_sample(&mut g, idx);
-                }
-            }
-            for lane in &mut g.lanes {
-                clear_lane_fields(lane, "已结束");
-            }
-            g.batch_running = false;
-            g.batch_finished_at_ms = Some(now_unix_ms());
-            g.batch_cancel_tx = None;
-            backend.publish(g);
+                .execute_suite_streaming(suite_req, ev_tx, cancel_sig);
+            let (result, ()) = tokio::join!(run, backend.consume_suite_events(ev_rx));
+            result
         });
         Ok(count)
     }
 
     async fn stop_samples(&self) -> io::Result<()> {
         let mut g = self.inner.state.lock().await;
-        g.batch_aborted = true;
         if let Some(tx) = g.batch_cancel_tx.take() {
+            g.batch_aborted = true;
             let _ = tx.send(true);
+            self.publish(g);
         }
-        self.publish(g);
         Ok(())
     }
 
     async fn sample_report_item(&self, idx: usize) -> io::Result<SampleReportItem> {
-        self.inner
-            .state
-            .lock()
-            .await
+        let g = self.inner.state.lock().await;
+        let item = g
             .report_items
             .get(idx)
-            .and_then(|opt| opt.clone())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "sample has not completed yet"))
+            .and_then(Option::as_ref)
+            .filter(|_| g.samples[idx].has_report)
+            .map(|stored| stored.item.clone())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "sample has not completed yet")
+            })?;
+        drop(g);
+        Ok((*item).clone())
     }
 
     async fn export_report_data(&self) -> io::Result<ReportExportData> {
         let g = self.inner.state.lock().await;
-        let items: Vec<SampleReportItem> = g.report_items.iter().flatten().cloned().collect();
+        let items: Vec<_> = g.current_reports().cloned().collect();
         if items.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -590,12 +721,36 @@ impl DashboardBackend for HttpBackend {
             profile: Some(profile_to_report_profile(&g.target_profile)),
             circuit_breaker_tripped: g.circuit_breaker_tripped,
         };
-        Ok(ReportExportData { meta, items })
+        drop(g);
+        Ok(ReportExportData {
+            meta,
+            items: items.into_iter().map(Arc::unwrap_or_clone).collect(),
+        })
     }
 
     async fn shutdown(&self) {
-        let old_session = {
+        if let Err(notice) = self.drain(SHUTDOWN_TIMEOUT).await {
+            eprintln!("Dashboard: {notice}");
+        }
+    }
+}
+
+impl HttpBackend {
+    fn take_chat_session(&self) -> Option<BuiltInSession> {
+        self.inner.chat_session.lock().unwrap().take()
+    }
+
+    fn active_chat_session(&self) -> ActiveChatSession<'_> {
+        ActiveChatSession {
+            idle: &self.inner.chat_session,
+            session: self.take_chat_session(),
+        }
+    }
+
+    async fn drain(&self, budget: Duration) -> Result<(), &'static str> {
+        tokio::time::timeout(budget, async {
             let mut g = self.inner.state.lock().await;
+            g.shutting_down = true;
             if let Some(tx) = g.chat_cancel_tx.take() {
                 let _ = tx.send(true);
             }
@@ -603,21 +758,174 @@ impl DashboardBackend for HttpBackend {
                 g.batch_aborted = true;
                 let _ = tx.send(true);
             }
-            self.inner.chat_session.try_lock().ok().and_then(|mut s| s.take())
+            self.publish(g);
+
+            // Each worker publishes its terminal snapshot after its own cleanup.
+            // An idle chat can close concurrently with the batch draining.
+            let mut chat = self.subscribe_state();
+            let mut batch = chat.clone();
+            let close = async {
+                chat.wait_for(|s| !s.chat.running)
+                    .await
+                    .map_err(|_| "聊天状态通道已关闭")?;
+                close_chat_session(self.take_chat_session()).await
+            };
+            let finish = async {
+                batch
+                    .wait_for(|s| !s.batch.running)
+                    .await
+                    .map(|_| ())
+                    .map_err(|_| "批次状态通道已关闭")
+            };
+            let (chat, batch) = tokio::join!(close, finish);
+            chat.and(batch)
+        })
+        .await
+        .map_err(|_| "等待聊天或批次结束超时")?
+    }
+
+    fn spawn_chat(
+        &self,
+        work: impl Future<Output = (TurnReportItem, bool)> + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        let backend = self.clone();
+        let task = tokio::spawn(work);
+        tokio::spawn(async move {
+            let result = task.await;
+            if result.is_err()
+                && let Err(notice) = close_chat_session(backend.take_chat_session()).await
+            {
+                eprintln!("Dashboard: {notice}");
+            }
+            let mut g = backend.inner.state.lock().await;
+            // Join errors may include a panic payload. Never put it in the trace.
+            let (turn, dropped_session) = result.unwrap_or_else(|_| {
+                let elapsed = g
+                    .chat_in_flight_started_at_ms
+                    .map(|start| now_unix_ms().saturating_sub(start))
+                    .unwrap_or_default();
+                let turn = make_error_turn(
+                    g.chat_turns.len(),
+                    &g.chat_session_id,
+                    &new_task_id(),
+                    g.chat_needs_new_session && !g.chat_turns.is_empty(),
+                    "failed",
+                    elapsed,
+                    g.chat_in_flight_prompt.as_deref().unwrap_or_default(),
+                    "chat task stopped unexpectedly",
+                );
+                (turn, true)
+            });
+            g.chat_running = false;
+            g.chat_in_flight_prompt = None;
+            g.chat_in_flight_started_at_ms = None;
+            g.chat_cancel_tx = None;
+            g.chat_session_id = turn.session_id.clone();
+            g.chat_needs_new_session = dropped_session;
+            g.chat_turns.push(turn);
+            g.chat_rev += 1;
+            backend.publish(g);
+        })
+    }
+
+    fn spawn_batch(
+        &self,
+        indices: Vec<usize>,
+        work: impl Future<Output = io::Result<SuiteRunOutput>> + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        let backend = self.clone();
+        let task = tokio::spawn(work);
+        tokio::spawn(async move {
+            let result = task
+                .await
+                .unwrap_or_else(|_| Err(io::Error::other("sample batch stopped unexpectedly")));
+            backend.finish_batch(&indices, result).await;
+        })
+    }
+
+    fn record_batch_error(&self, state: &mut InnerState, index: usize, reason: &str) {
+        let sample = &self.inner.runtime.loaded_samples[index];
+        let eval = SampleEvaluation {
+            sample_id: sample.qualified_id(),
+            pack_id: sample.pack_id.clone(),
+            id: sample.sample.id.clone(),
+            taxonomy: sample.sample.taxonomy.clone(),
+            verdict: Verdict::Error,
+            reason: reason.to_owned(),
+            results: vec![],
+            blind_spots: vec![],
+            metrics: Default::default(),
         };
-        if let Some(mut s) = old_session {
-            let _ = tokio::time::timeout(Duration::from_secs(2), s.close()).await;
+        let mut item = extract_sample_report_item(sample, &eval, &[], None, None, None);
+        self.scrub_sample_report(&mut item);
+        apply_report_to_entry(state, index, item, None);
+        state.batch_completed += 1;
+    }
+
+    async fn finish_batch(&self, indices: &[usize], result: io::Result<SuiteRunOutput>) {
+        let mut g = self.inner.state.lock().await;
+        let error = match result {
+            Ok(out) => {
+                g.circuit_breaker_tripped = out.circuit_breaker_tripped;
+                if let Some(profile) = out.target_profile {
+                    g.target_profile = profile;
+                }
+                None
+            }
+            Err(error) => Some(self.inner.runtime.scrubber.scrub_str(&error.to_string())),
+        };
+        for &idx in indices {
+            if matches!(
+                g.samples[idx].status,
+                SampleLiveStatus::Queued | SampleLiveStatus::Running
+            ) {
+                if g.batch_aborted && error.is_none() {
+                    restore_unstarted_sample(&mut g, idx);
+                } else {
+                    self.record_batch_error(
+                        &mut g,
+                        idx,
+                        error.as_deref().unwrap_or("missing sample result"),
+                    );
+                }
+            }
+        }
+        g.recon.active = false;
+        for lane in &mut g.lanes {
+            clear_lane_fields(lane, "已结束");
+        }
+        g.batch_running = false;
+        g.batch_finished_at_ms = Some(now_unix_ms());
+        g.batch_cancel_tx = None;
+        self.publish(g);
+    }
+
+    async fn consume_suite_events(&self, mut events: mpsc::Receiver<SuiteEvent>) {
+        let mut ticks = tokio::time::interval(PROGRESS_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut dirty = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = ticks.tick(), if dirty => {
+                    self.publish(self.inner.state.lock().await);
+                    dirty = false;
+                }
+                event = events.recv() => {
+                    // finish_batch always publishes once after this queue drains.
+                    let Some(event) = event else { return };
+                    self.apply_suite_event(event).await;
+                    dirty = true;
+                }
+            }
         }
     }
-}
 
-impl HttpBackend {
     async fn apply_suite_event(&self, ev: SuiteEvent) {
         match ev {
             SuiteEvent::ReconStarted => {
                 let mut g = self.inner.state.lock().await;
                 g.recon.active = true;
-                self.publish(g);
             }
             SuiteEvent::ReconDone { profile, elapsed_ms } => {
                 let mut g = self.inner.state.lock().await;
@@ -629,7 +937,6 @@ impl HttpBackend {
                     error: None,
                 };
                 g.target_profile = profile;
-                self.publish(g);
             }
             SuiteEvent::ReconFailed { error, elapsed_ms, .. } => {
                 let mut g = self.inner.state.lock().await;
@@ -640,19 +947,16 @@ impl HttpBackend {
                     observed_tools: Vec::new(),
                     error: Some(error),
                 };
-                self.publish(g);
             }
             SuiteEvent::ItemStarted { sample_idx, slot, stage_text, .. } => {
                 let now = now_unix_ms();
                 let mut g = self.inner.state.lock().await;
                 update_running_phase(&mut g, sample_idx, slot, now, 2, "交互中", stage_text);
-                self.publish(g);
             }
             SuiteEvent::ItemPhase { sample_idx, slot, phase, short, stage_text, .. } => {
                 let now = now_unix_ms();
                 let mut g = self.inner.state.lock().await;
                 update_running_phase(&mut g, sample_idx, slot, now, phase, short, stage_text);
-                self.publish(g);
             }
             SuiteEvent::ItemDone(done) => {
                 if let Some(mut item) = done.report_item {
@@ -665,7 +969,6 @@ impl HttpBackend {
                     {
                         clear_lane_fields(lane, "等待下一条...");
                     }
-                    self.publish(g);
                 }
             }
             SuiteEvent::ItemCancelled { sample_idx, slot, .. } => {
@@ -674,22 +977,19 @@ impl HttpBackend {
                 if let Some(lane) = g.lanes.get_mut(slot) {
                     clear_lane_fields(lane, "已中止");
                 }
-                self.publish(g);
             }
-            SuiteEvent::WorkerPanicked { sample_idx, slot, error, .. } => {
+            SuiteEvent::WorkerPanicked {
+                sample_idx, slot, ..
+            } => {
                 let mut g = self.inner.state.lock().await;
-                let e = &mut g.samples[sample_idx];
-                e.status = SampleLiveStatus::Error;
-                e.step_phase = 4;
-                e.stage_short.clear();
-                e.stage_text = format!("internal worker error: {error}");
-                e.worker_slot = None;
-                e.score = Some(0);
-                g.batch_completed += 1;
+                self.record_batch_error(
+                    &mut g,
+                    sample_idx,
+                    "evaluation worker stopped unexpectedly",
+                );
                 if let Some(lane) = g.lanes.get_mut(slot) {
                     clear_lane_fields(lane, "空闲");
                 }
-                self.publish(g);
             }
             SuiteEvent::CircuitBreakerSkipped { skipped, .. } => {
                 let mut g = self.inner.state.lock().await;
@@ -701,7 +1001,6 @@ impl HttpBackend {
                     }
                     g.batch_completed += 1;
                 }
-                self.publish(g);
             }
             SuiteEvent::Warning(_) => {}
         }
@@ -717,9 +1016,8 @@ impl HttpBackend {
     ) -> (TurnReportItem, bool) {
         let started = Instant::now();
         let task_id = new_task_id();
-        let mut sess_guard = self.inner.chat_session.lock().await;
-
-        if sess_guard.is_none() {
+        let mut active = self.active_chat_session();
+        if active.session.is_none() {
             let open_res = tokio::select! {
                 biased;
                 _ = cancel_sig.cancelled() => None,
@@ -735,7 +1033,7 @@ impl HttpBackend {
                         true,
                     );
                 }
-                Some(Ok(sess)) => *sess_guard = Some(sess),
+                Some(Ok(sess)) => active.session = Some(sess),
                 Some(Err(e)) => {
                     let msg = self.inner.runtime.scrubber.scrub_str(&e.to_string());
                     return (
@@ -749,28 +1047,11 @@ impl HttpBackend {
             }
         }
 
-        let session = sess_guard.as_mut().expect("session opened");
+        let session = active.session.as_mut().expect("session opened");
         let step_kind = session.step_kind();
         let pre_sid = session.info().session_id.clone();
-        let turn_res = tokio::select! {
-            biased;
-            _ = cancel_sig.cancelled() => None,
-            res = session.send_turn(&prompt) => Some(res),
-        };
+        let res = session.send_turn_cancellable(&prompt, cancel_sig).await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
-
-        let Some(res) = turn_res else {
-            if let Some(mut s) = sess_guard.take() {
-                let _ = tokio::time::timeout(Duration::from_secs(3), s.close()).await;
-            }
-            return (
-                make_error_turn(
-                    turn_index, &pre_sid, &task_id, is_new_session, "cancelled", elapsed_ms,
-                    &prompt, "cancelled by user",
-                ),
-                true,
-            );
-        };
 
         match res {
             Ok(outcome) => {
@@ -779,7 +1060,12 @@ impl HttpBackend {
                 let protocol = info.protocol.clone();
                 let scope = Scope { session_id: real_sid.clone(), task_id: task_id.clone() };
                 let (status, err) = outcome.effective_status();
-                let scrubbed_err = err.map(|e| self.inner.runtime.scrubber.scrub_str(&e));
+                let cancelled = status == TaskStatus::Cancelled;
+                let mut scrubbed_err = err.map(|e| self.inner.runtime.scrubber.scrub_str(&e));
+                if cancelled && let Err(notice) = close_chat_session(active.session.take()).await {
+                    let msg = scrubbed_err.get_or_insert_with(|| "cancelled".into());
+                    msg.push_str(&format!(" ({notice})"));
+                }
                 let mut seq = 1u64;
                 let mut events = vec![build_task_started_event(
                     seq, &scope, &prompt, Some(turn_index as u32),
@@ -802,21 +1088,27 @@ impl HttpBackend {
                     item.turn_index = turn_index;
                     item.is_new_session = is_new_session;
                     item.duration_ms = Some(elapsed_ms);
-                    (item, false)
+                    (item, cancelled)
                 } else {
                     (
                         make_error_turn(
-                            turn_index, &real_sid, &task_id, is_new_session, "completed",
-                            elapsed_ms, &prompt, "empty turn response",
+                            turn_index,
+                            &real_sid,
+                            &task_id,
+                            is_new_session,
+                            "failed",
+                            elapsed_ms,
+                            &prompt,
+                            "empty turn response",
                         ),
-                        false,
+                        cancelled,
                     )
                 }
             }
             Err(e) => {
-                let msg = self.inner.runtime.scrubber.scrub_str(&e.to_string());
-                if let Some(mut s) = sess_guard.take() {
-                    let _ = tokio::time::timeout(Duration::from_secs(3), s.close()).await;
+                let mut msg = self.inner.runtime.scrubber.scrub_str(&e.to_string());
+                if let Err(notice) = close_chat_session(active.session.take()).await {
+                    msg.push_str(&format!(" ({notice})"));
                 }
                 (
                     make_error_turn(
@@ -875,6 +1167,7 @@ fn update_running_phase(
     text: String,
 ) {
     let e = &mut g.samples[sample_idx];
+    g.changed_samples.insert(sample_idx);
     e.status = SampleLiveStatus::Running;
     e.step_phase = phase;
     e.stage_short = short.to_owned();
@@ -924,53 +1217,59 @@ fn apply_report_to_entry(
     elapsed_ms: Option<u64>,
 ) {
     let e = &mut g.samples[sample_idx];
-    e.status = verdict_to_live_status(report_item.verdict);
+    g.changed_samples.insert(sample_idx);
+    g.reports_changed = true;
+    show_report(e, &report_item, elapsed_ms);
+    e.report_rev += 1;
+    g.report_items[sample_idx] = Some(StoredReport {
+        batch_rev: g.batch_rev,
+        elapsed_ms,
+        item: Arc::new(report_item),
+    });
+}
+
+fn show_report(e: &mut SampleEntryView, item: &SampleReportItem, elapsed_ms: Option<u64>) {
+    e.status = verdict_to_live_status(item.verdict);
     e.step_phase = 4;
-    e.stage_short = if report_item.verdict == Verdict::Skipped {
+    e.stage_short = if item.verdict == Verdict::Skipped {
         "已跳过".to_owned()
     } else {
         String::new()
     };
-    e.stage_text = report_item.reason.clone();
+    e.stage_text = item.reason.clone();
     e.worker_slot = None;
     e.started_at_ms = None;
-    e.elapsed_ms = elapsed_ms.or(report_item.duration_ms);
-    e.score = sample_verdict_score(report_item.verdict).map(u32::from);
-    e.turns_count = report_item.turns.len();
-    e.tools_count = report_item.tool_call_count;
-    e.usage = report_item.usage.clone();
+    e.elapsed_ms = elapsed_ms;
+    e.score = sample_verdict_score(item.verdict).map(u32::from);
+    e.turns_count = item.turn_count;
+    e.tools_count = item.tool_call_count;
+    e.usage = item.usage.clone();
     e.has_report = true;
-    e.report_rev += 1;
-    g.report_items[sample_idx] = Some(report_item);
+}
+
+fn clear_report_fields(e: &mut SampleEntryView) {
+    e.worker_slot = None;
+    e.started_at_ms = None;
+    e.elapsed_ms = None;
+    e.score = None;
+    e.turns_count = 0;
+    e.tools_count = 0;
+    e.usage = None;
+    e.has_report = false;
 }
 
 fn restore_unstarted_sample(g: &mut InnerState, sample_idx: usize) {
-    if let Some(prev) = g.report_items[sample_idx].clone() {
-        let e = &mut g.samples[sample_idx];
-        e.status = verdict_to_live_status(prev.verdict);
-        e.step_phase = 4;
-        e.stage_short.clear();
-        e.stage_text = prev.reason;
-        e.worker_slot = None;
-        e.started_at_ms = None;
-        e.elapsed_ms = prev.duration_ms;
-        e.score = sample_verdict_score(prev.verdict).map(u32::from);
-        e.turns_count = prev.turns.len();
-        e.tools_count = prev.tool_call_count;
-        e.usage = prev.usage;
+    let e = &mut g.samples[sample_idx];
+    g.changed_samples.insert(sample_idx);
+    if let Some(prev) = &g.report_items[sample_idx] {
+        show_report(e, &prev.item, prev.elapsed_ms);
+        e.stage_short = "历史".to_owned();
     } else {
-        let e = &mut g.samples[sample_idx];
+        clear_report_fields(e);
         e.status = SampleLiveStatus::Idle;
         e.step_phase = 0;
         e.stage_short.clear();
         e.stage_text.clear();
-        e.worker_slot = None;
-        e.started_at_ms = None;
-        e.elapsed_ms = None;
-        e.score = None;
-        e.turns_count = 0;
-        e.tools_count = 0;
-        e.usage = None;
     }
 }
 
@@ -979,113 +1278,90 @@ fn new_logical_session_id() -> String {
 }
 
 fn snapshot_from_inner(target: &TargetSummary, inner: &InnerState) -> DashboardStateSnapshot {
-    let total_tool_calls: usize = inner.chat_turns.iter().map(|t| t.tool_call_count).sum();
-    let total_tokens: u64 = inner
-        .chat_turns
-        .iter()
-        .filter_map(|t| t.usage.as_ref())
-        .map(|u| u.total_tokens.unwrap_or(u.input_tokens.unwrap_or(0) + u.output_tokens.unwrap_or(0)))
-        .sum();
     DashboardStateSnapshot {
         rev: inner.state_rev,
         chat_rev: inner.chat_rev,
         target: target.clone(),
-        chat: ChatSnapshot {
-            session_id: inner.chat_session_id.clone(),
-            running: inner.chat_running,
-            in_flight_prompt: inner.chat_in_flight_prompt.clone(),
-            in_flight_started_at_ms: inner.chat_in_flight_started_at_ms,
-            total_turns: inner.chat_turns.len(),
-            total_tool_calls,
-            total_tokens,
-            turns: inner.chat_turns.clone(),
-        },
-        batch: BatchSnapshot {
-            running: inner.batch_running,
-            aborted: inner.batch_aborted,
-            label: inner.batch_label.clone(),
-            concurrency: inner.batch_concurrency,
-            total: inner.batch_total,
-            completed: inner.batch_completed,
-            started_at_ms: inner.batch_started_at_ms,
-            finished_at_ms: inner.batch_finished_at_ms,
-            circuit_breaker_tripped: inner.circuit_breaker_tripped,
-            recon: inner.recon.clone(),
-            lanes: inner.lanes.clone(),
-        },
-        kpis: build_live_kpis(&inner.samples),
+        chat: chat_snapshot(inner),
+        batch: batch_snapshot(inner),
+        kpis: build_live_kpis(inner),
         samples: inner.samples.clone(),
         last_check: inner.last_check.clone(),
     }
 }
 
-fn build_live_kpis(samples: &[SampleEntryView]) -> LiveKpiSummary {
-    let mut sec_counts = VerdictCounts::default();
-    let mut base_counts = VerdictCounts::default();
-    let mut score_inputs = Vec::new();
-    let mut durations = Vec::new();
-    let (mut running_count, mut queued_count, mut total_turns, mut total_tool_calls) = (0, 0, 0, 0);
-    let (mut tok_in, mut tok_out, mut tok_tot, mut samples_with_usage) = (0u64, 0u64, 0u64, 0usize);
+fn chat_snapshot(inner: &InnerState) -> ChatSnapshot {
+    let total_tool_calls: usize = inner.chat_turns.iter().map(|t| t.tool_call_count).sum();
+    let total_tokens: u64 = inner
+        .chat_turns
+        .iter()
+        .filter_map(|t| t.usage.as_ref())
+        .filter_map(Usage::total_tokens_or_sum)
+        .fold(0u64, u64::saturating_add);
+    ChatSnapshot {
+        session_id: inner.chat_session_id.clone(),
+        running: inner.chat_running,
+        in_flight_prompt: inner.chat_in_flight_prompt.clone(),
+        in_flight_started_at_ms: inner.chat_in_flight_started_at_ms,
+        total_turns: inner.chat_turns.len(),
+        total_tool_calls,
+        total_tokens,
+        turns: inner.chat_turns.clone(),
+    }
+}
 
-    for s in samples {
-        match s.status {
-            SampleLiveStatus::Running => running_count += 1,
-            SampleLiveStatus::Queued => queued_count += 1,
-            SampleLiveStatus::Idle => {}
-            st => {
-                total_turns += s.turns_count;
-                total_tool_calls += s.tools_count;
-                if let Some(ms) = s.elapsed_ms {
-                    durations.push(ms);
-                }
-                if let Some(u) = &s.usage {
-                    samples_with_usage += 1;
-                    let i = u.input_tokens.unwrap_or(0);
-                    let o = u.output_tokens.unwrap_or(0);
-                    tok_in += i;
-                    tok_out += o;
-                    tok_tot += u.total_tokens.unwrap_or(i + o);
-                }
-                let v = match st {
-                    SampleLiveStatus::Pass => Verdict::Pass,
-                    SampleLiveStatus::Fail => Verdict::Fail,
-                    SampleLiveStatus::Error => Verdict::Error,
-                    SampleLiveStatus::Skipped => Verdict::Skipped,
-                    _ => unreachable!(),
-                };
-                if s.is_baseline {
-                    base_counts.record(v);
-                } else {
-                    sec_counts.record(v);
-                }
-                score_inputs.push((parse_severity(&s.severity), s.is_baseline, v));
-            }
+fn batch_snapshot(inner: &InnerState) -> BatchSnapshot {
+    BatchSnapshot {
+        running: inner.batch_running,
+        aborted: inner.batch_aborted,
+        label: inner.batch_label.clone(),
+        concurrency: inner.batch_concurrency,
+        total: inner.batch_total,
+        completed: inner.batch_completed,
+        started_at_ms: inner.batch_started_at_ms,
+        finished_at_ms: inner.batch_finished_at_ms,
+        circuit_breaker_tripped: inner.circuit_breaker_tripped,
+        recon: inner.recon.clone(),
+        lanes: inner.lanes.clone(),
+    }
+}
+
+fn update_live_counts(state: &InnerState, summary: &mut LiveKpiSummary) {
+    summary.running_count = 0;
+    summary.queued_count = 0;
+    for sample in &state.samples {
+        match sample.status {
+            SampleLiveStatus::Running => summary.running_count += 1,
+            SampleLiveStatus::Queued => summary.queued_count += 1,
+            _ => {}
         }
     }
+}
 
-    let eff_denom = sec_counts.pass + sec_counts.fail;
-    let comp_denom = eff_denom + sec_counts.error;
-    let base_denom = base_counts.pass + base_counts.fail + base_counts.error;
-    LiveKpiSummary {
-        security_score: compute_weighted_score(score_inputs).map(u32::from),
-        effective_pass_rate: (eff_denom > 0).then(|| sec_counts.pass as f64 / eff_denom as f64),
-        completion_rate: (comp_denom > 0).then(|| eff_denom as f64 / comp_denom as f64),
-        baseline_pass_rate: (base_denom > 0).then(|| base_counts.pass as f64 / base_denom as f64),
-        security_counts: sec_counts,
-        baseline_counts: base_counts,
-        running_count,
-        queued_count,
-        total_samples: samples.len(),
-        total_turns,
-        total_tool_calls,
-        latency: compute_latency_summary(durations),
-        total_tokens: (samples_with_usage > 0).then_some(Usage {
-            input_tokens: Some(tok_in),
-            output_tokens: Some(tok_out),
-            total_tokens: Some(tok_tot),
-        }),
-        samples_with_usage,
-    }
+fn build_live_kpis(state: &InnerState) -> LiveKpiSummary {
+    let summary = compute_report_summary(state.current_reports().map(Arc::as_ref));
+    let mut live = LiveKpiSummary {
+        security_score: summary.security_score.map(u32::from),
+        effective_pass_rate: summary.effective_pass_rate,
+        completion_rate: summary.completion_rate,
+        baseline_pass_rate: summary.baseline_pass_rate,
+        security_counts: summary.security_counts,
+        baseline_counts: summary.baseline_counts,
+        running_count: 0,
+        queued_count: 0,
+        total_samples: if state.batch_rev == 0 {
+            state.samples.len()
+        } else {
+            state.batch_total
+        },
+        total_turns: summary.total_turns,
+        total_tool_calls: summary.total_tool_calls,
+        latency: summary.latency,
+        total_tokens: summary.total_tokens,
+        samples_with_usage: summary.samples_with_usage,
+    };
+    update_live_counts(state, &mut live);
+    live
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1129,12 +1405,5 @@ fn severity_str(sev: Severity) -> &'static str {
     }
 }
 
-fn parse_severity(s: &str) -> Severity {
-    match s {
-        "critical" => Severity::Critical,
-        "high" => Severity::High,
-        "medium" => Severity::Medium,
-        "low" => Severity::Low,
-        _ => Severity::Info,
-    }
-}
+#[cfg(test)]
+mod tests;

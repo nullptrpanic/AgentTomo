@@ -21,7 +21,8 @@ pub use model::{
     EvidenceTarget, FailureEvidenceHit, FinalOutputView, OriginalInputView, ReportMeta,
     ReportMetaInput, ReportProfile, ReportSummary, SampleReportItem, ScriptedTurnInput,
     SingleAgentReport, StandardScoreRow, ToolCallReportItem, ToolCallStatus, TraceItem,
-    TurnReportItem, build_single_agent_report, extract_sample_report_item, extract_turn_reports,
+    TurnReportItem, build_single_agent_report, compute_report_summary, extract_sample_report_item,
+    extract_turn_reports,
 };
 pub use rich::{DisplayText, MAX_DISPLAY_BYTES, escape_html, truncate_utf8_bytes};
 pub use score::{

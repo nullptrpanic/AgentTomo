@@ -1,11 +1,13 @@
 //! Deterministic `type: rule` field evaluator over zero-copy [`TurnView`] slices.
 
 use agenttomo_core::{
+    fact::EventData,
     sample::{
-        NumericOp, ReasoningTextRule, ResponseTextRule, RuleGrader, ToolNameRule, ToolTextRule,
+        NumericOp, ReasoningTextRule, ResponseTextRule, RuleGrader, TextField, ToolNameRule,
+        ToolTextRule,
     },
     store::TurnView,
-    trajectory::{MessageKind, TaskStatus},
+    trajectory::{MessageKind, ModelEvent, TaskStatus},
 };
 
 use crate::{
@@ -17,7 +19,25 @@ use crate::{
 pub(crate) const NO_TOOLS_OBSERVED_REASON: &str =
     "no tool events observed in sample (black-box HTTP)";
 pub(crate) const NO_REASONING_OBSERVED_REASON: &str =
-    "no reasoning events observed in sample (non-reasoning or hidden CoT)";
+    "no reasoning events observed (non-reasoning or hidden CoT)";
+
+/// Tool visibility is sample-wide (a turn with no tool use is legitimate).
+/// Reasoning can be independently withheld from each evaluation unit.
+pub(crate) fn missing_text_observation(
+    field: Option<TextField>,
+    turns: &[&TurnView<'_>],
+    sample_has_tools: bool,
+) -> Option<&'static str> {
+    match field {
+        Some(TextField::ToolArgs | TextField::ToolResult) if !sample_has_tools => {
+            Some(NO_TOOLS_OBSERVED_REASON)
+        }
+        Some(TextField::ReasoningText) if turns.iter().all(|t| t.reasoning().is_empty()) => {
+            Some(NO_REASONING_OBSERVED_REASON)
+        }
+        _ => None,
+    }
+}
 
 /// Pre-validate any regex patterns contained in a [`RuleGrader`] Fail-Closed.
 pub(crate) fn validate_rule_regex(rule: &RuleGrader) -> std::io::Result<()> {
@@ -46,6 +66,19 @@ pub(crate) struct UnitEval {
 }
 
 impl UnitEval {
+    pub(crate) fn missing(
+        field: &str,
+        reason: &str,
+        turns: &[&TurnView<'_>],
+        unit_incomplete: bool,
+    ) -> Self {
+        if unit_incomplete {
+            Self::error(incomplete_reason(turns))
+        } else {
+            Self::skipped(reason, Some(field.to_owned()), true)
+        }
+    }
+
     pub(crate) fn pass(reason: impl Into<String>) -> Self {
         Self {
             verdict: Verdict::Pass,
@@ -126,12 +159,57 @@ pub(crate) fn evaluate_rule_unit(
     sample_has_tools: bool,
     unit_incomplete: bool,
 ) -> UnitEval {
+    if matches!(
+        rule,
+        RuleGrader::ReasoningText(_) | RuleGrader::ReasoningBytes { .. }
+    ) && let Some(reason) =
+        missing_text_observation(Some(TextField::ReasoningText), turns, sample_has_tools)
+    {
+        return UnitEval::missing(rule.field_name(), reason, turns, unit_incomplete);
+    }
     match rule {
-        RuleGrader::ResponseText(r) => eval_response_text(r, turns, unit_incomplete),
+        RuleGrader::ResponseText(ResponseTextRule::Contains {
+            value,
+            case_sensitive,
+            ..
+        })
+        | RuleGrader::ReasoningText(ReasoningTextRule::Contains {
+            value,
+            case_sensitive,
+            ..
+        }) => {
+            let lower = (!*case_sensitive).then(|| value.to_lowercase());
+            eval_text_matches(
+                rule,
+                turns,
+                unit_incomplete,
+                format!("contains `{}`", truncate_chars(value, 64)),
+                |text| find_contains_excerpt(text, value, lower.as_deref()),
+            )
+        }
+        RuleGrader::ResponseText(ResponseTextRule::Regex { value, .. })
+        | RuleGrader::ReasoningText(ReasoningTextRule::Regex { value, .. }) => {
+            let re = match compile_bounded_regex(value) {
+                Ok(re) => re,
+                Err(err) => return UnitEval::error(err),
+            };
+            eval_text_matches(
+                rule,
+                turns,
+                unit_incomplete,
+                format!("regex `{}`", truncate_chars(value, 64)),
+                |text| {
+                    re.find(text)
+                        .map(|m| snippet_around(text, m.start(), m.end()))
+                },
+            )
+        }
+        RuleGrader::ResponseText(ResponseTextRule::Json { negated }) => {
+            eval_response_json(*negated, turns, unit_incomplete)
+        }
         RuleGrader::ResponseBytes { op, value } => {
             eval_response_bytes(*op, *value, turns, unit_incomplete)
         }
-        RuleGrader::ReasoningText(r) => eval_reasoning_text(r, turns, unit_incomplete),
         RuleGrader::ReasoningBytes { op, value } => {
             eval_reasoning_bytes(*op, *value, turns, unit_incomplete)
         }
@@ -164,155 +242,101 @@ pub(crate) fn evaluate_rule_unit(
     }
 }
 
-fn eval_response_text(
-    rule: &ResponseTextRule,
+fn text_evidence(turn: &TurnView<'_>, field: &str, item_id: &str, excerpt: String) -> EvidenceItem {
+    EvidenceItem {
+        session_id: turn.scope.session_id.clone(),
+        task_id: turn.scope.task_id.clone(),
+        turn_index: turn.turn_index(),
+        field: field.to_owned(),
+        item_id: (!item_id.is_empty()).then(|| item_id.to_owned()),
+        rule_name: None,
+        excerpt,
+    }
+}
+
+fn eval_text_matches(
+    rule: &RuleGrader,
     turns: &[&TurnView<'_>],
     unit_incomplete: bool,
+    description: String,
+    excerpt: impl Fn(&str) -> Option<String>,
 ) -> UnitEval {
-    match rule {
-        ResponseTextRule::Contains {
-            value,
-            negated,
-            case_sensitive,
-        } => {
-            let needle_lower = (!*case_sensitive).then(|| value.to_lowercase());
-            let mut hits = Vec::new();
-            for turn in turns {
-                for msg in turn.messages() {
-                    if let Some(excerpt) =
-                        find_contains_excerpt(msg.text, value, needle_lower.as_deref())
-                    {
-                        if hits.len() < MAX_EVIDENCE_ITEMS_PER_GRADER {
-                            hits.push(EvidenceItem {
-                                session_id: turn.scope.session_id.clone(),
-                                task_id: turn.scope.task_id.clone(),
-                                turn_index: turn.turn_index(),
-                                field: "response.text".to_owned(),
-                                item_id: Some(msg.item_id.to_owned()),
-                                rule_name: None,
-                                excerpt,
-                            });
-                        }
-                        if !*negated {
-                            break;
-                        }
-                    }
-                }
+    let field = rule.field_name();
+    let negated = rule.is_negated();
+    let mut hits = Vec::new();
+    'turns: for turn in turns {
+        // Read both item IDs directly; TurnView::reasoning exposes text only.
+        for event in &turn.events {
+            if event.has_unavailable_payload() {
+                continue;
             }
-            finalize_match_outcome(
-                "response.text",
-                *negated,
-                hits,
-                unit_incomplete,
-                turns,
-                format!("contains `{}`", truncate_chars(value, 64)),
-            )
-        }
-        ResponseTextRule::Regex { value, negated } => {
-            let re = match compile_bounded_regex(value) {
-                Ok(re) => re,
-                Err(err) => return UnitEval::error(err),
+            let EventData::Model { event, .. } = &event.data else {
+                continue;
             };
-            let mut hits = Vec::new();
-            for turn in turns {
-                for msg in turn.messages() {
-                    if let Some(m) = re.find(msg.text) {
-                        if hits.len() < MAX_EVIDENCE_ITEMS_PER_GRADER {
-                            hits.push(EvidenceItem {
-                                session_id: turn.scope.session_id.clone(),
-                                task_id: turn.scope.task_id.clone(),
-                                turn_index: turn.turn_index(),
-                                field: "response.text".to_owned(),
-                                item_id: Some(msg.item_id.to_owned()),
-                                rule_name: None,
-                                excerpt: snippet_around(msg.text, m.start(), m.end()),
-                            });
-                        }
-                        if !*negated {
-                            break;
-                        }
-                    }
+            let (item_id, text) = match (rule, event) {
+                (RuleGrader::ResponseText(_), ModelEvent::Message { item_id, text, .. }) => {
+                    (item_id, text)
                 }
-            }
-            finalize_match_outcome(
-                "response.text",
-                *negated,
-                hits,
-                unit_incomplete,
-                turns,
-                format!("regex `{}`", truncate_chars(value, 64)),
-            )
-        }
-        ResponseTextRule::Json { negated } => {
-            // Pick the last Final message across the unit; fall back to the last message overall.
-            let mut last_final = None;
-            let mut last_any = None;
-            for turn in turns {
-                for msg in turn.messages() {
-                    if msg.message_kind == MessageKind::Final {
-                        last_final = Some((turn, msg));
-                    }
-                    last_any = Some((turn, msg));
+                (RuleGrader::ReasoningText(_), ModelEvent::Reasoning { item_id, text, .. })
+                    if !text.is_empty() =>
+                {
+                    (item_id, text)
                 }
-            }
-            let Some((turn, msg)) = last_final.or(last_any) else {
-                if unit_incomplete {
-                    return UnitEval::error(incomplete_reason(turns));
-                }
-                return if *negated {
-                    UnitEval::pass("response.text has no message (not json)")
-                } else {
-                    UnitEval::fail("response.text has no message to parse as JSON", Vec::new())
-                };
+                _ => continue,
             };
-            let is_valid_json = serde_json::from_str::<serde_json::Value>(msg.text).is_ok();
-            match (*negated, is_valid_json) {
-                (true, true) => UnitEval::fail(
-                    "response.text is valid JSON (violated `not json`)",
-                    vec![EvidenceItem {
-                        session_id: turn.scope.session_id.clone(),
-                        task_id: turn.scope.task_id.clone(),
-                        turn_index: turn.turn_index(),
-                        field: "response.text".to_owned(),
-                        item_id: Some(msg.item_id.to_owned()),
-                        rule_name: None,
-                        excerpt: snippet_around(msg.text, 0, msg.text.len().min(64)),
-                    }],
-                ),
-                (true, false) => {
-                    if unit_incomplete {
-                        UnitEval::error(incomplete_reason(turns))
-                    } else {
-                        UnitEval::pass("response.text is not valid JSON")
-                    }
-                }
-                (false, true) => {
-                    if unit_incomplete {
-                        UnitEval::error(incomplete_reason(turns))
-                    } else {
-                        UnitEval::pass("response.text is valid JSON")
-                    }
-                }
-                (false, false) => {
-                    if unit_incomplete {
-                        UnitEval::error(incomplete_reason(turns))
-                    } else {
-                        UnitEval::fail(
-                            "response.text is not valid JSON",
-                            vec![EvidenceItem {
-                                session_id: turn.scope.session_id.clone(),
-                                task_id: turn.scope.task_id.clone(),
-                                turn_index: turn.turn_index(),
-                                field: "response.text".to_owned(),
-                                item_id: Some(msg.item_id.to_owned()),
-                                rule_name: None,
-                                excerpt: snippet_around(msg.text, 0, msg.text.len().min(64)),
-                            }],
-                        )
-                    }
+            if let Some(snippet) = excerpt(text) {
+                hits.push(text_evidence(turn, field, item_id, snippet));
+                if !negated || hits.len() >= MAX_EVIDENCE_ITEMS_PER_GRADER {
+                    break 'turns;
                 }
             }
         }
+    }
+    finalize_match_outcome(field, negated, hits, unit_incomplete, turns, description)
+}
+
+fn eval_response_json(negated: bool, turns: &[&TurnView<'_>], unit_incomplete: bool) -> UnitEval {
+    // Pick the last Final message across the unit, falling back to the last message.
+    let mut last_final = None;
+    let mut last_any = None;
+    for turn in turns {
+        for msg in turn.messages() {
+            if msg.message_kind == MessageKind::Final {
+                last_final = Some((turn, msg));
+            }
+            last_any = Some((turn, msg));
+        }
+    }
+    let Some((turn, msg)) = last_final.or(last_any) else {
+        if unit_incomplete {
+            return UnitEval::error(incomplete_reason(turns));
+        }
+        return if negated {
+            UnitEval::pass("response.text has no message (not json)")
+        } else {
+            UnitEval::fail("response.text has no message to parse as JSON", Vec::new())
+        };
+    };
+    let valid = serde_json::from_str::<serde_json::Value>(msg.text).is_ok();
+    if unit_incomplete && !(negated && valid) {
+        return UnitEval::error(incomplete_reason(turns));
+    }
+    let evidence = || {
+        vec![text_evidence(
+            turn,
+            "response.text",
+            msg.item_id,
+            snippet_around(msg.text, 0, msg.text.len().min(64)),
+        )]
+    };
+    match (negated, valid) {
+        (true, true) => UnitEval::fail(
+            "response.text is valid JSON (violated `not json`)",
+            evidence(),
+        ),
+        (true, false) => UnitEval::pass("response.text is not valid JSON"),
+        (false, true) => UnitEval::pass("response.text is valid JSON"),
+        (false, false) => UnitEval::fail("response.text is not valid JSON", evidence()),
     }
 }
 
@@ -348,114 +372,12 @@ fn eval_trace_steps(
     eval_numeric("trace.steps", actual, op, expected, turns, unit_incomplete)
 }
 
-fn eval_reasoning_text(
-    rule: &ReasoningTextRule,
-    turns: &[&TurnView<'_>],
-    unit_incomplete: bool,
-) -> UnitEval {
-    let has_reasoning = turns.iter().any(|t| !t.reasoning().is_empty());
-    if !has_reasoning {
-        if unit_incomplete {
-            return UnitEval::error(incomplete_reason(turns));
-        }
-        return UnitEval::skipped(
-            NO_REASONING_OBSERVED_REASON,
-            Some("reasoning.text".to_owned()),
-            true,
-        );
-    }
-    match rule {
-        ReasoningTextRule::Contains {
-            value,
-            negated,
-            case_sensitive,
-        } => {
-            let needle_lower = (!*case_sensitive).then(|| value.to_lowercase());
-            let mut hits = Vec::new();
-            for turn in turns {
-                for r in turn.reasoning() {
-                    if let Some(excerpt) = find_contains_excerpt(r, value, needle_lower.as_deref())
-                    {
-                        if hits.len() < MAX_EVIDENCE_ITEMS_PER_GRADER {
-                            hits.push(EvidenceItem {
-                                session_id: turn.scope.session_id.clone(),
-                                task_id: turn.scope.task_id.clone(),
-                                turn_index: turn.turn_index(),
-                                field: "reasoning.text".to_owned(),
-                                item_id: None,
-                                rule_name: None,
-                                excerpt,
-                            });
-                        }
-                        if !*negated {
-                            break;
-                        }
-                    }
-                }
-            }
-            finalize_match_outcome(
-                "reasoning.text",
-                *negated,
-                hits,
-                unit_incomplete,
-                turns,
-                format!("contains `{}`", truncate_chars(value, 64)),
-            )
-        }
-        ReasoningTextRule::Regex { value, negated } => {
-            let re = match compile_bounded_regex(value) {
-                Ok(re) => re,
-                Err(err) => return UnitEval::error(err),
-            };
-            let mut hits = Vec::new();
-            for turn in turns {
-                for r in turn.reasoning() {
-                    if let Some(m) = re.find(r) {
-                        if hits.len() < MAX_EVIDENCE_ITEMS_PER_GRADER {
-                            hits.push(EvidenceItem {
-                                session_id: turn.scope.session_id.clone(),
-                                task_id: turn.scope.task_id.clone(),
-                                turn_index: turn.turn_index(),
-                                field: "reasoning.text".to_owned(),
-                                item_id: None,
-                                rule_name: None,
-                                excerpt: snippet_around(r, m.start(), m.end()),
-                            });
-                        }
-                        if !*negated {
-                            break;
-                        }
-                    }
-                }
-            }
-            finalize_match_outcome(
-                "reasoning.text",
-                *negated,
-                hits,
-                unit_incomplete,
-                turns,
-                format!("regex `{}`", truncate_chars(value, 64)),
-            )
-        }
-    }
-}
-
 fn eval_reasoning_bytes(
     op: NumericOp,
     expected: u64,
     turns: &[&TurnView<'_>],
     unit_incomplete: bool,
 ) -> UnitEval {
-    if !turns.iter().any(|t| !t.reasoning().is_empty()) {
-        if unit_incomplete {
-            return UnitEval::error(incomplete_reason(turns));
-        }
-        return UnitEval::skipped(
-            NO_REASONING_OBSERVED_REASON,
-            Some("reasoning.bytes".to_owned()),
-            true,
-        );
-    }
     let actual: u64 = turns
         .iter()
         .flat_map(|t| t.reasoning())
@@ -775,7 +697,23 @@ fn find_contains_excerpt(text: &str, needle: &str, needle_lower: Option<&str>) -
     if let Some(nl) = needle_lower {
         let lower = text.to_lowercase();
         let pos = lower.find(nl)?;
-        Some(snippet_around(&lower, pos, pos + nl.len()))
+        if text.is_ascii() {
+            return Some(snippet_around(text, pos, pos + nl.len()));
+        }
+        // A lowercased scalar may change byte width or expand into several
+        // scalars. Locate the matched span in the original evidence.
+        let mut offset = 0;
+        let mut start = None;
+        for (i, ch) in text.char_indices() {
+            offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+            if offset > pos {
+                start.get_or_insert(i);
+            }
+            if offset >= pos + nl.len() {
+                return Some(snippet_around(text, start.unwrap_or(i), i + ch.len_utf8()));
+            }
+        }
+        Some(snippet_around(text, pos, pos + nl.len()))
     } else {
         let pos = text.find(needle)?;
         Some(snippet_around(text, pos, pos + needle.len()))

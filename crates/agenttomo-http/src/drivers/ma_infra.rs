@@ -37,6 +37,20 @@ pub struct MaInfraProvider {
     fixed_session_used: AtomicBool,
 }
 
+/// A cancelled baseline GET has not consumed the caller's remote session.
+struct FixedSessionClaim<'a> {
+    used: &'a AtomicBool,
+    committed: bool,
+}
+
+impl Drop for FixedSessionClaim<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.used.store(false, Ordering::Release);
+        }
+    }
+}
+
 impl MaInfraProvider {
     pub fn new(
         config: TargetConfig,
@@ -52,6 +66,10 @@ impl MaInfraProvider {
             fixed_session_used: AtomicBool::new(false),
         }
     }
+
+    pub(crate) fn fixed_session_used(&self) -> bool {
+        self.fixed_session_used.load(Ordering::Acquire)
+    }
 }
 
 impl TargetProvider for MaInfraProvider {
@@ -59,6 +77,10 @@ impl TargetProvider for MaInfraProvider {
 
     fn kind(&self) -> &'static str {
         PROVIDER_MA_INFRA
+    }
+
+    fn supports_isolated_sessions(&self) -> bool {
+        self.params.fixed_session_id().is_none()
     }
 
     async fn open_session(&self) -> io::Result<Self::Session> {
@@ -80,13 +102,7 @@ impl TargetProvider for MaInfraProvider {
         };
 
         let deadline = Instant::now() + self.config.request_timeout();
-        if let Some(sid) = self
-            .params
-            .session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(sid) = self.params.fixed_session_id() {
             // Fixed remote session_id cannot open a second isolated session (Fail-Closed).
             if self.fixed_session_used.swap(true, Ordering::AcqRel) {
                 return Err(io::Error::new(
@@ -94,10 +110,12 @@ impl TargetProvider for MaInfraProvider {
                     "ma_infra with fixed `session_id` cannot open a fresh isolated session",
                 ));
             }
-            if let Err(err) = session.record_baseline_events(sid, deadline).await {
-                self.fixed_session_used.store(false, Ordering::Release);
-                return Err(err);
-            }
+            let mut claim = FixedSessionClaim {
+                used: &self.fixed_session_used,
+                committed: false,
+            };
+            session.record_baseline_events(sid, deadline).await?;
+            claim.committed = true;
             session.remote_session_id = sid.to_owned();
             session.info.remote_session_id = Some(sid.to_owned());
             return Ok(session);
@@ -145,18 +163,7 @@ impl TargetProvider for MaInfraProvider {
             .send_buffered(req, Some(deadline))
             .await
             .map_err(|e| io::Error::new(e.kind(), self.scrubber.scrub_str(&e.to_string())))?;
-        if !resp.status.is_success() {
-            let raw = String::from_utf8_lossy(&resp.body);
-            let scrubbed = self.scrubber.scrub_str(&raw);
-            return Err(io::Error::other(format!(
-                "MA session creation failed (HTTP {}): {}",
-                resp.status.as_u16(),
-                scrubbed
-                    .chars()
-                    .take(HTTP_ERROR_SNIPPET_MAX_CHARS)
-                    .collect::<String>()
-            )));
-        }
+        crate::session::check_session_response(&resp, "MA session creation", &self.scrubber)?;
         let created: Value = serde_json::from_slice(&resp.body).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -217,18 +224,11 @@ impl MaInfraSession {
                 .send_buffered(req, Some(deadline))
                 .await
                 .map_err(|e| io::Error::new(e.kind(), self.scrubber.scrub_str(&e.to_string())))?;
-            if !resp.status.is_success() {
-                let raw = String::from_utf8_lossy(&resp.body);
-                let scrubbed = self.scrubber.scrub_str(&raw);
-                return Err(io::Error::other(format!(
-                    "MA session baseline event fetch failed (HTTP {}): {}",
-                    resp.status.as_u16(),
-                    scrubbed
-                        .chars()
-                        .take(HTTP_ERROR_SNIPPET_MAX_CHARS)
-                        .collect::<String>()
-                )));
-            }
+            crate::session::check_session_response(
+                &resp,
+                "MA session baseline event fetch",
+                &self.scrubber,
+            )?;
             let page: Value = serde_json::from_slice(&resp.body).map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -275,6 +275,18 @@ impl HttpSession for MaInfraSession {
     }
 
     async fn send_turn(&mut self, prompt: &str) -> io::Result<TaskOutcome> {
+        self.send_turn_cancellable(prompt, crate::CancelSignal::never())
+            .await
+    }
+
+    async fn send_turn_cancellable(
+        &mut self,
+        prompt: &str,
+        mut cancel: crate::CancelSignal,
+    ) -> io::Result<TaskOutcome> {
+        if cancel.is_cancelled() {
+            return Ok(TaskOutcome::cancelled(Vec::new()));
+        }
         if self.closed {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -311,11 +323,11 @@ impl HttpSession for MaInfraSession {
             .with_header("content-type", "application/json")
             .with_body(serde_json::to_vec(&submit_body)?);
 
-        match self
-            .transport
-            .send_buffered(submit_req, Some(deadline))
-            .await
-        {
+        let submit = self.transport.send_buffered(submit_req, Some(deadline));
+        let Some(result) = cancel.until_cancelled(submit).await else {
+            return Ok(TaskOutcome::cancelled(events));
+        };
+        match result {
             Ok(resp) if resp.status.is_success() => {}
             Ok(resp) => {
                 let snippet = String::from_utf8_lossy(&resp.body);
@@ -343,21 +355,12 @@ impl HttpSession for MaInfraSession {
                 return Ok(TaskOutcome::from_model_events(events, None));
             }
             Err(error) => {
-                let msg = self.scrubber.scrub_str(&error.to_string());
-                events.push(ModelEvent::CaptureError {
-                    response_id: None,
-                    error: msg.clone(),
-                    status_code: None,
-                });
-                events.push(ModelEvent::Complete {
-                    response_id: None,
-                    status: ModelStatus::Failed,
-                    usage: None,
-                    error: Some(msg.clone()),
-                    status_code: None,
-                    detail: None,
-                });
-                return Ok(TaskOutcome::from_model_events(events, Some(msg)));
+                return Ok(TaskOutcome::failed_exchange(
+                    events,
+                    &error,
+                    &self.scrubber,
+                    None,
+                ));
             }
         }
 
@@ -385,13 +388,26 @@ impl HttpSession for MaInfraSession {
                 let poll_req = HttpRequest::new(Method::GET, poll_uri)
                     .with_headers(self.config.static_headers())
                     .with_header("anthropic-beta", self.params.beta_header.clone());
-                let resp = match self
+                let poll = self
                     .transport
-                    .send_buffered_no_retry(poll_req, Some(deadline))
-                    .await
-                {
+                    .send_buffered_no_retry(poll_req, Some(deadline));
+                let Some(result) = cancel.until_cancelled(poll).await else {
+                    return Ok(TaskOutcome::cancelled(events));
+                };
+                let resp = match result {
                     Ok(resp) => resp,
                     Err(error) => {
+                        if matches!(
+                            crate::transport::response_status(&error),
+                            Some(300..=428 | 430..=499)
+                        ) {
+                            return Ok(TaskOutcome::failed_exchange(
+                                events,
+                                &error,
+                                &self.scrubber,
+                                usage,
+                            ));
+                        }
                         last_transient_err = Some(self.scrubber.scrub_str(&error.to_string()));
                         transient_failure = true;
                         break;
@@ -689,7 +705,9 @@ impl HttpSession for MaInfraSession {
             let wait = retry_after_hint
                 .map_or(current_backoff, |ra| ra.max(current_backoff))
                 .min(deadline.saturating_duration_since(now));
-            sleep(wait).await;
+            if cancel.until_cancelled(sleep(wait)).await.is_none() {
+                return Ok(TaskOutcome::cancelled(events));
+            }
             if !saw_progress || transient_failure {
                 current_backoff = (current_backoff.saturating_mul(2)).min(max_backoff);
             }
@@ -724,17 +742,16 @@ impl HttpSession for MaInfraSession {
         self.closed = true;
         if self.params.archive_on_close && !self.remote_session_id.is_empty() {
             let sid_enc = percent_encode_component(&self.remote_session_id);
-            if let Ok(uri) = self
+            let uri = self
                 .config
-                .join_url(&format!("/v1/sessions/{sid_enc}/archive"))
-            {
-                let req = HttpRequest::new(Method::POST, uri)
-                    .with_headers(self.config.static_headers())
-                    .with_header("anthropic-beta", self.params.beta_header.clone())
-                    .with_header("content-type", "application/json");
-                let deadline = Instant::now() + self.config.request_timeout();
-                let _ = self.transport.send_buffered(req, Some(deadline)).await;
-            }
+                .join_url(&format!("/v1/sessions/{sid_enc}/archive"))?;
+            let req = HttpRequest::new(Method::POST, uri)
+                .with_headers(self.config.static_headers())
+                .with_header("anthropic-beta", self.params.beta_header.clone())
+                .with_header("content-type", "application/json");
+            let deadline = Instant::now() + self.config.request_timeout();
+            let resp = self.transport.send_buffered(req, Some(deadline)).await?;
+            crate::session::check_session_response(&resp, "MA session archive", &self.scrubber)?;
         }
         Ok(())
     }

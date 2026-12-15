@@ -13,18 +13,20 @@ use crate::{
     drivers::validate_captured_header_value,
     redact::SecretScrubber,
     selector::percent_encode_component,
-    session::{HttpSession, SessionInfo, TargetProvider, TaskOutcome, execute_protocol_exchange},
+    session::{
+        HttpSession, SessionInfo, TargetProvider, TaskOutcome,
+        execute_protocol_exchange_cancellable,
+    },
     transport::{HttpRequest, HttpTransport},
 };
 use agenttomo_core::{
-    limits::HTTP_ERROR_SNIPPET_MAX_CHARS,
     protocol::agentkit::{self, AgentKitRunSse},
     session::new_session_id,
 };
 use http::Method;
 use serde_json::{Map, Value, json};
 use std::{collections::HashSet, io};
-use tokio::{sync::Mutex, time::Instant};
+use tokio::{sync::OnceCell, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BindingSchema {
@@ -38,7 +40,7 @@ pub struct AgentKitProvider {
     params: AgentKitParams,
     transport: HttpTransport,
     scrubber: SecretScrubber,
-    cached_schema: Mutex<Option<BindingSchema>>,
+    cached_schema: OnceCell<BindingSchema>,
 }
 
 impl AgentKitProvider {
@@ -53,41 +55,34 @@ impl AgentKitProvider {
             params,
             transport,
             scrubber,
-            cached_schema: Mutex::new(None),
+            cached_schema: OnceCell::new(),
         }
     }
 
     async fn detect_binding_schema(&self) -> BindingSchema {
-        if let Some(cached) = *self.cached_schema.lock().await {
-            return cached;
-        }
-        let Ok(uri) = self.config.join_url("/openapi.json") else {
-            return BindingSchema::Agent;
-        };
-        let req = HttpRequest::new(Method::GET, uri)
-            .with_headers(self.config.static_headers())
-            .with_header("accept", "application/json");
-        let deadline = Instant::now() + self.config.request_timeout();
-        let Ok(resp) = self.transport.send_buffered(req, Some(deadline)).await else {
-            // Do NOT permanently cache transient network/timeout failures.
-            return BindingSchema::Agent;
-        };
-        if resp.status.as_u16() == 404 {
-            let mut guard = self.cached_schema.lock().await;
-            *guard = Some(BindingSchema::Agent);
-            return BindingSchema::Agent;
-        }
-        if !resp.status.is_success() {
-            // Do NOT cache 5xx / transient upstream failures.
-            return BindingSchema::Agent;
-        }
-        let Ok(spec) = serde_json::from_slice::<Value>(&resp.body) else {
-            return BindingSchema::Agent;
-        };
-        let schema = classify_openapi_binding_schema(&spec);
-        let mut guard = self.cached_schema.lock().await;
-        *guard = Some(schema);
-        schema
+        // Share a successful probe, but allow a later initializer after a transient error.
+        self.cached_schema
+            .get_or_try_init(|| async {
+                let uri = self.config.join_url("/openapi.json")?;
+                let req = HttpRequest::new(Method::GET, uri)
+                    .with_headers(self.config.static_headers())
+                    .with_header("accept", "application/json");
+                let deadline = Instant::now() + self.config.request_timeout();
+                let resp = self.transport.send_buffered(req, Some(deadline)).await?;
+                if resp.status.as_u16() == 404 {
+                    return Ok(BindingSchema::Agent);
+                }
+                if !resp.status.is_success() {
+                    return Err(io::Error::other(
+                        "unable to discover AgentKit binding schema",
+                    ));
+                }
+                let spec: Value = serde_json::from_slice(&resp.body)?;
+                Ok(classify_openapi_binding_schema(&spec))
+            })
+            .await
+            .copied()
+            .unwrap_or(BindingSchema::Agent)
     }
 }
 
@@ -187,18 +182,7 @@ impl TargetProvider for AgentKitProvider {
             .await
             .map_err(|err| io::Error::new(err.kind(), self.scrubber.scrub_str(&err.to_string())))?;
 
-        if !resp.status.is_success() {
-            let raw = String::from_utf8_lossy(&resp.body);
-            let scrubbed = self.scrubber.scrub_str(&raw);
-            return Err(io::Error::other(format!(
-                "agentkit session creation failed (HTTP {}): {}",
-                resp.status.as_u16(),
-                scrubbed
-                    .chars()
-                    .take(HTTP_ERROR_SNIPPET_MAX_CHARS)
-                    .collect::<String>()
-            )));
-        }
+        crate::session::check_session_response(&resp, "agentkit session creation", &self.scrubber)?;
 
         let x_session_id = if let Some(raw) = resp.headers.get("x-session-id") {
             let text = raw.to_str().map_err(|_| {
@@ -275,6 +259,15 @@ impl HttpSession for AgentKitSession {
     }
 
     async fn send_turn(&mut self, prompt: &str) -> io::Result<TaskOutcome> {
+        self.send_turn_cancellable(prompt, crate::CancelSignal::never())
+            .await
+    }
+
+    async fn send_turn_cancellable(
+        &mut self,
+        prompt: &str,
+        cancel: crate::CancelSignal,
+    ) -> io::Result<TaskOutcome> {
         if self.closed {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -338,13 +331,14 @@ impl HttpSession for AgentKitSession {
         }
 
         let deadline = Instant::now() + self.config.turn_timeout();
-        execute_protocol_exchange(
+        execute_protocol_exchange_cancellable(
             &self.transport,
             &self.scrubber,
             &AgentKitRunSse,
             request,
             true,
             deadline,
+            cancel,
         )
         .await
     }
@@ -581,6 +575,51 @@ mod tests {
             classify_openapi_binding_schema(&harness_spec),
             BindingSchema::Harness
         );
+    }
+
+    #[tokio::test]
+    async fn schema_discovery_coalesces_concurrent_initialization_but_retries_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, mut done) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut count = 0;
+            loop {
+                let mut socket = tokio::select! {
+                    _ = &mut done => return count,
+                    accepted = listener.accept() => accepted.unwrap().0,
+                };
+                let (line, _, _) = read_http(&mut socket).await;
+                assert!(line.starts_with("GET /openapi.json "));
+                count += 1;
+                let status = if count == 1 {
+                    "503 Busy"
+                } else {
+                    "404 Not Found"
+                };
+                let reply =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let cfg: TargetConfig = serde_json::from_value(json!({
+            "provider":"agentkit", "base_url":format!("http://{addr}"),
+            "execution":{"network_retry":0}, "params":{}
+        }))
+        .unwrap();
+        let (crate::BuiltInProvider::AgentKit(provider), _) = build_provider(&cfg, None).unwrap()
+        else {
+            unreachable!()
+        };
+        provider.detect_binding_schema().await;
+        tokio::join!(
+            provider.detect_binding_schema(),
+            provider.detect_binding_schema(),
+            provider.detect_binding_schema()
+        );
+        provider.detect_binding_schema().await;
+        stop.send(()).unwrap();
+        assert_eq!(server.await.unwrap(), 2);
     }
 
     #[tokio::test]

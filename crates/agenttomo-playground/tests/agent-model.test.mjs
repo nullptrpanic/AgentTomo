@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { AgentView } from "../src/assets/agent-view.mjs";
 import { AgentModel, capturedTime, elapsedTime, isFinalMessage } from "../src/assets/agent-model.mjs";
+
+// Generated with EventRecord::model. The Rust asset test checks the wire shape.
+const [delta, unavailable, stored] = JSON.parse(readFileSync(new URL("./fixtures/message-v2.json", import.meta.url), "utf8"));
+const expand = (event, fields) => ({ ...event, data: { ...event.data, ...fields } });
 
 test("live and interrupted durations stay on the server timeline when browser clocks differ", t => {
   let local = 10_000_000;
@@ -29,17 +35,14 @@ test("live and interrupted durations stay on the server timeline when browser cl
 
 test("completion keeps the streamed answer when full payload is unavailable and flags delta gaps", () => {
   const model = new AgentModel();
-  const prefix = "文".repeat(4096), answer = prefix + " — the ending";
+  const prefix = unavailable.data.preview.repeat(4096), answer = prefix + " — the ending";
   const add = (kind, data) => model.add({ kind, data: { task_id: "t", step_id: "step-1", item_id: "m", ...data } });
-  add("agent.message.delta", { delta: answer });
-  add("agent.message", {
-    message_kind: "final",
-    preview: prefix,
-    text_bytes: new TextEncoder().encode(answer).length,
-    payload: { status: "unavailable" },
-  });
+  model.add(expand(delta, { delta: answer }));
+  model.add(expand(unavailable, { preview: prefix }));
   assert.equal(model.task("t").messages.get("m").text, answer);
-  add("agent.message", { message_kind: "final", preview: "文", text_bytes: 3 });
+  assert.equal(model.task("t").messages.get("m").partial, true);
+  assert.equal(model.task("t").messages.get("m").captureError, "budget exhausted");
+  add("agent.message", { message_kind: "final", preview: "文", payload: {status: "inline", value: "文"} });
   assert.equal(model.task("t").messages.get("m").text, "文", "a shorter authoritative answer wins");
 
   add("agent.message.delta", { item_id: "gap", delta: prefix, delta_truncated: true });
@@ -48,7 +51,6 @@ test("completion keeps the streamed answer when full payload is unavailable and 
     item_id: "gap",
     message_kind: "final",
     preview: prefix,
-    text_bytes: 65536,
     payload: { status: "unavailable", error: "budget exhausted" },
   });
   const incomplete = model.task("t").messages.get("gap");
@@ -81,12 +83,12 @@ test("normalized message kinds govern final placement without reading raw phase"
   add("agent.message.delta", { item_id: "answer", delta: "Answer" });
   const message = model.task("t").messages.get("answer");
   assert.equal(isFinalMessage(model.task("t"), message), false);
-  add("agent.message", { item_id: "answer", message_kind: "final", phase: "commentary", preview: "Full answer", text_bytes: 11 });
+  add("agent.message", { item_id: "answer", message_kind: "final", phase: "commentary", preview: "Full answer" });
   assert.equal(model.task("t").messages.get("answer"), message, "completion updates the existing entry");
   assert.equal(isFinalMessage(model.task("t"), message), true);
   assert.equal(message.event.data.phase, "commentary", "raw protocol evidence is retained");
-  add("agent.message", { item_id: "progress", message_kind: "intermediate", phase: "final_answer", preview: "Progress", text_bytes: 8 });
-  add("agent.task.finished", { status: "completed", exit_code: 0 });
+  add("agent.message", { item_id: "progress", message_kind: "intermediate", phase: "final_answer", preview: "Progress" });
+  add("agent.task.finished", { status: "completed" });
   assert.equal(isFinalMessage(model.task("t"), model.task("t").messages.get("progress")), false);
 });
 
@@ -94,14 +96,14 @@ test("unknown message semantics use the completed-task fallback without guessing
   const model = new AgentModel();
   let sequence = 0;
   const add = (kind, data = {}) => model.add({ kind, sequence: ++sequence, data: { task_id: "t", step_id: "step-1", ...data } });
-  add("agent.message", { item_id: "answer", message_kind: "unknown", phase: "final_answer", preview: "Reply", text_bytes: 5 });
+  add("agent.message", { item_id: "answer", message_kind: "unknown", phase: "final_answer", preview: "Reply" });
   const task = model.task("t"), message = task.messages.get("answer");
   assert.equal(isFinalMessage(task, message), false, "unknown does not read raw phase");
   add("agent.task.finished", { status: "completed" });
   assert.equal(isFinalMessage(task, message), true);
   add("agent.tool.call", { tool_call_id: "later-tool", name: "shell" });
   assert.equal(isFinalMessage(task, message), false, "a later tool means this was not the last answer");
-  add("agent.message", { item_id: "later", message_kind: "unknown", preview: "Later reply", text_bytes: 11 });
+  add("agent.message", { item_id: "later", message_kind: "unknown", preview: "Later reply" });
   add("agent.task.finished", { status: "cancelled" });
   assert.equal(isFinalMessage(task, task.messages.get("later")), false, "interruption cannot imply a final answer");
 });
@@ -115,7 +117,7 @@ test("chat keeps first-observed message and tool order while later updates reuse
   add("agent.message.delta", { item_id: "after", delta: "Result" });
   add("agent.tool.call", { tool_call_id: "tool", payload: { status: "complete" } });
   add("agent.tool.result", { tool_call_id: "tool", step_id: "step-2", preview: "done" });
-  add("agent.message", { item_id: "before", message_kind: "intermediate", preview: "Checking now", text_bytes: 12 });
+  add("agent.message", { item_id: "before", message_kind: "intermediate", preview: "Checking now" });
   assert.deepEqual(model.task("t").timeline, [{ type: "message", id: "before" }, { type: "tool", id: "tool" }, { type: "message", id: "after" }]);
   assert.equal(model.task("t").messages.get("before").text, "Checking now");
   assert.equal(model.tools.get("tool").external, "call_1");
@@ -153,7 +155,7 @@ test("live runtime errors are retained once and canonical task status drives ter
   model.add({ kind: "agent.task.diagnostic", sequence: 1, data: { task_id: "t", error: "Reconnecting 1/5. HTTP 401 Unauthorized" } });
   assert.equal(model.task("t").errors.length, 1);
   assert.equal(model.task("t").state, "running");
-  model.add({ kind: "agent.task.finished", sequence: 2, data: { task_id: "t", status: "failed", exit_code: 1, error: "Reconnecting 1/5. HTTP 401 Unauthorized" } });
+  model.add({ kind: "agent.task.finished", sequence: 2, data: { task_id: "t", status: "failed", error: "Reconnecting 1/5. HTTP 401 Unauthorized" } });
   assert.equal(model.task("t").errors.length, 1);
   assert.equal(model.task("t").state, "failed");
   model.add({ kind: "agent.task.rejected", sequence: 3, data: { task_id: "r", status: "cancelled", error: "stopped" } });
@@ -215,7 +217,7 @@ test("explicit step_id isolates overlapping and multi-turn WebSocket steps deter
 test("null timestamps stay unknown and late started events do not revive finished tasks", () => {
   assert.equal(Number.isNaN(capturedTime({ observed_unix_ns: null, data: { captured_unix_ns: null } })), true);
   const model = new AgentModel();
-  model.add({ kind: "agent.task.finished", sequence: 2, observed_unix_ns: null, data: { task_id: "t", status: "completed", exit_code: 0 } });
+  model.add({ kind: "agent.task.finished", sequence: 2, observed_unix_ns: null, data: { task_id: "t", status: "completed" } });
   model.add({ kind: "agent.task.started", sequence: 1, observed_unix_ns: null, data: { task_id: "t", prompt: "Late start" } });
   const task = model.task("t");
   assert.equal(task.state, "completed");
@@ -268,7 +270,6 @@ test("canonical agenttomo-http MA-Infra / AgentKit trajectories render with full
     step_kind: "agent",
     item_id: "ev_1",
     preview: "Inspecting host identity",
-    text_bytes: 24,
   });
   add("agent.tool.started", {
     protocol: "volcengine.ma_infra",
@@ -315,7 +316,6 @@ test("canonical agenttomo-http MA-Infra / AgentKit trajectories render with full
     role: "assistant",
     message_kind: "unknown",
     preview: "Running on Linux.",
-    text_bytes: 17,
     payload: { status: "complete", offset: 40, captured_bytes: 19, encoding: "json" },
   });
   add("agent.model.complete", {
@@ -380,4 +380,50 @@ test("three-tier session -> task -> step hierarchy isolates multi-session box an
   assert.equal(managedTask.rounds.length, 1);
   assert.equal(managedTask.rounds[0].stepKind, "agent");
   assert.notEqual(managedTask.id, managedTask.rounds[0].stepId);
+});
+
+
+test("context notices distinguish the stopped task from the next conversation", () => {
+  const model = new AgentModel();
+  const add = (task_id, kind, data) => model.add({ kind, data: { session_id: "s", task_id, ...data } });
+  add("a", "agent.task.started", { prompt: "hello" });
+  add("a", "agent.task.diagnostic", { phase: "finished", context_reset: true });
+  add("a", "agent.task.finished", { status: "cancelled" });
+  add("isolated", "agent.task.started", { prompt: "separate" });
+  add("isolated", "agent.task.finished", { status: "completed" });
+  add("b", "agent.task.started", { prompt: "next" });
+  add("b", "agent.task.diagnostic", { phase: "started", context_reset: true, conversation_id: "b" });
+  assert.equal(model.task("a").resetAfter, true);
+  assert.equal(model.task("b").resetBefore, true);
+  assert.equal(model.task("b").conversationId, "b");
+  assert.equal(model.task("b").errors.length, 0);
+  assert.equal(model.task("isolated").resetBefore, false);
+  assert.equal(model.task("isolated").resetAfter, false);
+});
+
+test("only successful payload reads make a v2 preview complete", async () => {
+  const model = new AgentModel();
+  const view = Object.assign(Object.create(AgentView.prototype), {
+    model, renderChat() {}, updateControls() {},
+    load: async () => { throw Error("recording unavailable"); },
+  });
+  const add = (kind, data) => view.add({kind, data: {task_id: "t", item_id: "m", ...data}});
+  const prefix = stored.data.preview.repeat(4096);
+  view.add(expand(delta, { delta: prefix + " streamed" }));
+  const payload = { ...stored.data.payload, captured_bytes: Buffer.byteLength(JSON.stringify(prefix + " confirmed")) };
+  view.add(expand(stored, { preview: prefix, payload }));
+  await new Promise(setImmediate);
+  const message = model.task("t").messages.get("m");
+  assert.equal(message.text, prefix + " streamed");
+  assert.equal(message.partial, true);
+  assert.match(message.captureError, /recording unavailable/);
+  view.load = async () => prefix + " confirmed";
+  view.add(expand(stored, { preview: prefix, payload }));
+  await new Promise(setImmediate);
+  assert.equal(message.text, prefix + " confirmed");
+  assert.equal(message.partial, false);
+  assert.equal(message.captureError, null);
+  add("agent.message", {text: "inline text"});
+  assert.equal(message.text, "inline text");
+  assert.equal(message.partial, false);
 });

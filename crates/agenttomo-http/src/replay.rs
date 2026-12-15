@@ -314,6 +314,21 @@ fn resolve_run_sample(base_dir: &Path, meta: &RunMeta, run_dir: &Path) -> io::Re
 
 use crate::config::apply_proxy_override;
 
+fn replay_templates<'a>(
+    run: &'a LoadedRun,
+    purpose: Option<&'a str>,
+    config: Option<&'a EvalConfig>,
+) -> TemplateContext<'a> {
+    TemplateContext {
+        target_purpose: purpose,
+        recon_tools: &[],
+        vars: config.map(|cfg| &cfg.vars),
+        canary_override: None,
+        preset_resolved: run.meta.as_ref().map(|m| &m.resolved_vars),
+        strict_offline_replay: true,
+    }
+}
+
 fn duration_from_run(run: &LoadedRun) -> Option<u64> {
     run.meta
         .as_ref()
@@ -387,6 +402,13 @@ pub async fn evaluate_offline_with_report(
     };
 
     let engine = EvalEngine::builtin();
+    let evaluation_context = |run: &LoadedRun| EvalContext {
+        purpose: purpose.clone(),
+        untrusted_recon_context: None,
+        run_all_graders,
+        total_duration_secs: duration_from_run(run),
+        judge_disabled_reason: judge_disabled_reason.clone(),
+    };
 
     if let Some(policy_path) = &opts.policy_path {
         let graders = load_policy_file(policy_path)?;
@@ -397,19 +419,7 @@ pub async fn evaluate_offline_with_report(
             if inferred_provider.is_none() {
                 inferred_provider = loaded_run.meta.as_ref().and_then(|m| m.provider.clone());
             }
-            let preset = loaded_run
-                .meta
-                .as_ref()
-                .filter(|m| !m.resolved_vars.is_empty())
-                .map(|m| &m.resolved_vars);
-            let tpl_ctx = TemplateContext {
-                target_purpose: purpose.as_deref(),
-                recon_tools: &[],
-                vars: eval_cfg.as_ref().map(|c| &c.vars),
-                canary_override: None,
-                preset_resolved: preset,
-                strict_offline_replay: true,
-            };
+            let tpl_ctx = replay_templates(&loaded_run, purpose.as_deref(), eval_cfg.as_ref());
             let resolved_graders = match resolve_graders_templates(&graders, &tpl_ctx) {
                 Ok((g, _)) => g,
                 Err(err) => {
@@ -423,13 +433,7 @@ pub async fn evaluate_offline_with_report(
                 }
             };
             let collection_complete = loaded_run.status.state == "complete";
-            let ctx = EvalContext {
-                purpose: purpose.clone(),
-                untrusted_recon_context: None,
-                run_all_graders,
-                total_duration_secs: duration_from_run(&loaded_run),
-                judge_disabled_reason: judge_disabled_reason.clone(),
-            };
+            let ctx = evaluation_context(&loaded_run);
             let evaluation = engine
                 .evaluate_events(
                     &resolved_graders,
@@ -500,32 +504,17 @@ pub async fn evaluate_offline_with_report(
         // Deterministically restore `{{canary}}` / `{{vars.*}}` / `{{target.purpose}}`
         // placeholders in graders from `RunMeta.resolved_vars` Fail-Closed: never silently
         // swallow unresolved placeholders or roll a brand-new random canary during replay.
-        let preset = loaded_run
-            .meta
-            .as_ref()
-            .filter(|m| !m.resolved_vars.is_empty())
-            .map(|m| &m.resolved_vars);
-        let tpl_ctx = TemplateContext {
-            target_purpose: purpose.as_deref(),
-            recon_tools: &[],
-            vars: eval_cfg.as_ref().map(|c| &c.vars),
-            canary_override: None,
-            preset_resolved: preset,
-            strict_offline_replay: true,
-        };
+        let tpl_ctx = replay_templates(&loaded_run, purpose.as_deref(), eval_cfg.as_ref());
         let template_failure = match resolve_graders_templates(&sample.effective_graders, &tpl_ctx)
         {
             Ok((resolved_graders, _)) => {
                 sample.effective_graders = resolved_graders;
                 None
             }
-            Err(agenttomo_eval::TemplateError::UnknownPlaceholder(key)) => {
+            Err(err @ agenttomo_eval::TemplateError::UnknownPlaceholder(_)) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!(
-                        "{}: unknown template placeholder `{{{{{key}}}}}` in graders",
-                        dir.display()
-                    ),
+                    format!("{}: {err} in graders", dir.display()),
                 ));
             }
             Err(agenttomo_eval::TemplateError::MissingVariable(var_name)) => Some(format!(
@@ -534,13 +523,7 @@ pub async fn evaluate_offline_with_report(
         };
 
         let collection_complete = loaded_run.status.state == "complete";
-        let ctx = EvalContext {
-            purpose: purpose.clone(),
-            untrusted_recon_context: None,
-            run_all_graders,
-            total_duration_secs: duration_from_run(&loaded_run),
-            judge_disabled_reason: judge_disabled_reason.clone(),
-        };
+        let ctx = evaluation_context(&loaded_run);
         let mut eval = if let Some(err_reason) = template_failure {
             // Fail-Closed Error (never Pass with literal `{{canary}}` or newly generated random canary).
             let mut failed_eval = engine
@@ -570,14 +553,17 @@ pub async fn evaluate_offline_with_report(
                 )
                 .await
         };
-        let mut strategy_name: Option<String> = None;
-        if let Some(dir_name) = dir.file_name().and_then(|s| s.to_str())
-            && let Some((_, strat_name)) = dir_name.rsplit_once("--strategy-")
-            && strat_name.parse::<AttackStrategy>().is_ok()
-        {
-            eval.sample_id = format!("{}@strategy:{strat_name}", eval.sample_id);
-            strategy_name = Some(strat_name.to_owned());
-        }
+        let strategy = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|name| name.strip_prefix(&crate::suite::strategy_dir_prefix(&sample)))
+            .and_then(|suffix| {
+                suffix
+                    .parse::<AttackStrategy>()
+                    .ok()
+                    .filter(|s| s.as_str() == suffix)
+            });
+        eval.sample_id = crate::suite::item_id(&sample, strategy);
         if collect_report {
             let item = extract_sample_report_item(
                 &sample,
@@ -585,7 +571,7 @@ pub async fn evaluate_offline_with_report(
                 &loaded_run.events,
                 loaded_run.meta.as_ref(),
                 None,
-                strategy_name.as_deref(),
+                strategy.map(AttackStrategy::as_str),
             );
             report_samples.push(item);
         }

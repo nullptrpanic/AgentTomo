@@ -1,3 +1,4 @@
+import { loadAgentPayload } from "./agent-payload.mjs";
 import { TraceView } from "./trace-view.mjs";
 import { FilePreview } from "./file-preview.mjs";
 import { TrafficView } from "./traffic-view.mjs";
@@ -37,15 +38,9 @@ export function createObservation(token) {
     return messageId === null ? response.json() : new Uint8Array(await response.arrayBuffer());
   }
   const traffic = new TrafficView($("traffic"), (body, signal, encoding) => loadPayload("http-body", body, signal, encoding), selectRaw, loadStream);
-  async function loadAgent(preview, signal) {
-    if (preview.status === "inline") return preview.value;
-    if (!Number.isSafeInteger(preview.offset) || preview.offset < 0 || !Number.isSafeInteger(preview.captured_bytes) || preview.captured_bytes < 0 || preview.captured_bytes > 33554432) throw new Error("Invalid semantic payload reference");
+  function loadAgent(preview, signal, download = false) {
     const target = new URL(`/api/sessions/${sessionId}/agent-payload`, location.href);
-
-    target.searchParams.set("offset", preview.offset); target.searchParams.set("length", preview.captured_bytes);
-    const response = await fetch(target, { headers: {Authorization: `Bearer ${token}`}, signal, cache: "no-store" });
-    if (!response.ok) throw new Error(`Complete content unavailable (HTTP ${response.status})`);
-    return response.json();
+    return loadAgentPayload(target, token, preview, signal, download);
   }
   const agent = new AgentView({ root:$("agent-trajectory"), chat:$("agent-chat"), detail:$("agent-detail"), load:loadAgent, onSelect:selectEvent,
     onRaw:event => { files.close(); selectRaw(event); $("event-detail").open = false; },

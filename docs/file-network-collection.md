@@ -43,9 +43,9 @@ flowchart LR
 
 运行环境需允许创建 user/net namespace、在其内部使用 NET_ADMIN/NET_RAW、安装 seccomp、跟踪自启动子进程及读取其 `/proc`。必须有 `ip`、`iptables`、`ip6tables`，内核支持 IPv4/IPv6 TPROXY、socket match 和策略路由。程序也会在 `/usr/sbin`、`/sbin` 查找工具，不要求修改 shell 配置。
 
-helper 映射调用者原 UID/GID，临时能力只属于新 user namespace；配置完毕后清空 capabilities 与 bounding/ambient 集合，启用 no_new_privs，再释放用户命令。网络或跟踪初始化失败以 125 退出，报告原因，不执行用户命令，也不退回 ptrace 重定向。这里的 namespace 是网络后端必需条件；挂载 namespace、OverlayFS 仍是独立的可选能力。
+网络初始化在新用户命名空间中完成。普通会话随后清空临时能力，根会话只保留切换身份所需的 `SETGID` 和 `SETUID`，再启用 `no_new_privs`。网络或跟踪初始化失败会报告原因并以 125 退出，不执行用户命令。
 
-Docker 默认 seccomp/AppArmor 可能禁止嵌套 namespace。Playground 开发容器设置 `seccomp=unconfined`、`apparmor=unconfined`，同时保留 `cap-drop=ALL`、当前 UID/GID 和 no-new-privileges；不添加 privileged，不修改 Docker daemon。这个开发配置放宽了容器安全策略，不能当作恶意代码隔离方案。
+Playground 开发容器使用 `0:0` 和 `no-new-privileges`，在 `--cap-drop=ALL` 后为启动添加 `SETUID`、`SETGID`、`SETFCAP`、`DAC_OVERRIDE`。为支持嵌套命名空间，Docker 启动参数放宽了 seccomp 和 AppArmor。被测进程使用独立挂载视图隐藏本次记录并保护控制目录。具体限制见 [Playground 镜像说明](../docker/playground/README.md)。
 
 ## 进程归属
 

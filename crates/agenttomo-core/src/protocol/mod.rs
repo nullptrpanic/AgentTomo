@@ -167,8 +167,8 @@ pub trait ModelDecoder: Send {
     fn event(&mut self, event: &StreamEvent<'_>) -> io::Result<Vec<ModelEvent>>;
     fn websocket_request(&mut self, bytes: &[u8]) -> io::Result<Vec<ModelEvent>>;
     /// Finalize a streaming response when the transport ends without an earlier
-    /// terminal event. Protocols with explicit terminal events (e.g. OpenAI
-    /// Responses) keep this as a no-op.
+    /// terminal event. Protocols that require a terminal frame should report
+    /// missing completion here, even on clean EOF.
     fn finish(&mut self, _end: StreamEnd) -> io::Result<Vec<ModelEvent>> {
         Ok(Vec::new())
     }

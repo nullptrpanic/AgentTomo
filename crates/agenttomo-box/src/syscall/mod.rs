@@ -7,7 +7,7 @@ use nix::{errno::Errno, libc, unistd::Pid};
 use std::io;
 
 pub use filter::{install, prepare};
-pub const SUPPORTED: bool = cfg!(target_arch = "x86_64");
+pub const SUPPORTED: bool = cfg!(all(target_arch = "x86_64", target_pointer_width = "64"));
 pub const NATIVE_ARCH: u32 = 0xc000003e;
 
 // Linux UAPI ptrace_syscall_info. The oversized union buffer allows the kernel
@@ -28,7 +28,7 @@ impl Stop {
         let mut stop = Self::default();
         let count = unsafe {
             libc::ptrace(
-                0x420e_u32,
+                0x420e,
                 tid.as_raw(),
                 std::mem::size_of::<Self>(),
                 &mut stop as *mut Self,

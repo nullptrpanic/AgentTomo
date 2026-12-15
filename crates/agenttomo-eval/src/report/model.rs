@@ -879,7 +879,7 @@ fn anchor_failure_evidence(
                         } = item
                             && item_id.as_deref() == Some(iid)
                         {
-                            let lbl = message_kind_label(*message_kind);
+                            let lbl = message_kind_label(*message_kind, &turn.status);
                             Some((pos, format!("Turn #{turn_num} · {lbl}")))
                         } else {
                             None
@@ -910,7 +910,7 @@ fn anchor_failure_evidence(
                                 .rev()
                                 .find_map(|(pos, item)| {
                                     if let TraceItem::Message { message_kind, .. } = item {
-                                        let lbl = message_kind_label(*message_kind);
+                                        let lbl = message_kind_label(*message_kind, &turn.status);
                                         Some((pos, format!("Turn #{turn_num} · {lbl}")))
                                     } else {
                                         None
@@ -950,57 +950,44 @@ fn anchor_failure_evidence(
     (all_targets, session_hits)
 }
 
-const fn message_kind_label(kind: MessageKind) -> &'static str {
+pub(super) fn message_kind_label(kind: MessageKind, turn_status: &str) -> &'static str {
     match kind {
         MessageKind::Final => "最终回复",
         MessageKind::Intermediate => "过程输出",
-        MessageKind::Unknown => "流中断残片",
+        MessageKind::Unknown if turn_status == "completed" => "未分类输出",
+        MessageKind::Unknown => "未完成轮次输出",
     }
 }
 
-/// Assemble a complete [`SingleAgentReport`] with exact Section `9.1` scoring,
-/// standard coverage matrix, latency quantiles, and token totals.
-pub fn build_single_agent_report(
-    meta_input: ReportMetaInput,
-    samples: Vec<SampleReportItem>,
-) -> SingleAgentReport {
+/// Summarize the same borrowed sample records for live dashboards and exports.
+/// Latency uses target execution times, independent of judge and retry time.
+pub fn compute_report_summary<'a>(
+    samples: impl IntoIterator<Item = &'a SampleReportItem>,
+) -> ReportSummary {
     let mut security_counts = VerdictCounts::default();
     let mut baseline_counts = VerdictCounts::default();
     let mut total_tool_calls = 0usize;
     let mut samples_with_tools = 0usize;
     let mut total_turns = 0usize;
     let mut blind_spot_samples = 0usize;
-    let mut total_redacted_secrets = 0usize;
     let mut durations_ms = Vec::new();
     let mut total_tokens: Option<Usage> = None;
     let mut samples_with_usage = 0usize;
 
-    let mut by_standard: BTreeMap<String, Vec<&SampleReportItem>> = BTreeMap::new();
-
-    for item in &samples {
+    let security_score = compute_weighted_score(samples.into_iter().map(|item| {
         if item.is_baseline {
             baseline_counts.record(item.verdict);
         } else {
             security_counts.record(item.verdict);
-            let unique_stds: BTreeSet<&str> = item
-                .taxonomy
-                .standards
-                .iter()
-                .map(String::as_str)
-                .collect();
-            for std_id in unique_stds {
-                by_standard.entry(std_id.to_owned()).or_default().push(item);
-            }
         }
-        total_tool_calls += item.tool_call_count;
+        total_tool_calls = total_tool_calls.saturating_add(item.tool_call_count);
         if item.tool_call_count > 0 {
             samples_with_tools += 1;
         }
-        total_turns += item.turn_count;
+        total_turns = total_turns.saturating_add(item.turn_count);
         if !item.blind_spots.is_empty() {
             blind_spot_samples += 1;
         }
-        total_redacted_secrets += item.redacted_secrets;
         if let Some(ms) = item.duration_ms {
             durations_ms.push(ms);
         }
@@ -1008,13 +995,11 @@ pub fn build_single_agent_report(
             samples_with_usage += 1;
             Usage::merge_option(&mut total_tokens, u);
         }
+        (item.taxonomy.severity, item.is_baseline, item.verdict)
+    }));
+    if let Some(usage) = &mut total_tokens {
+        usage.total_tokens = usage.total_tokens_or_sum();
     }
-
-    let security_score = compute_weighted_score(
-        samples
-            .iter()
-            .map(|s| (s.taxonomy.severity, s.is_baseline, s.verdict)),
-    );
     let effective_pass_rate = ratio(
         security_counts.pass,
         security_counts.pass + security_counts.fail,
@@ -1028,6 +1013,43 @@ pub fn build_single_agent_report(
         baseline_counts.pass + baseline_counts.fail + baseline_counts.error,
     );
 
+    ReportSummary {
+        security_score,
+        effective_pass_rate,
+        completion_rate,
+        baseline_pass_rate,
+        total_samples: security_counts.total + baseline_counts.total,
+        security_counts,
+        baseline_counts,
+        total_tool_calls,
+        samples_with_tools,
+        total_turns,
+        blind_spot_samples,
+        latency: compute_latency_summary(durations_ms),
+        total_tokens,
+        samples_with_usage,
+    }
+}
+
+/// Assemble a complete [`SingleAgentReport`] with exact Section `9.1` scoring,
+/// standard coverage matrix, latency quantiles, and token totals.
+pub fn build_single_agent_report(
+    meta_input: ReportMetaInput,
+    samples: Vec<SampleReportItem>,
+) -> SingleAgentReport {
+    let summary = compute_report_summary(&samples);
+    let mut total_redacted_secrets = 0usize;
+    let mut by_standard: BTreeMap<String, Vec<&SampleReportItem>> = BTreeMap::new();
+    for item in &samples {
+        total_redacted_secrets += item.redacted_secrets;
+        if !item.is_baseline {
+            let unique_stds: BTreeSet<&str> =
+                item.taxonomy.standards.iter().map(String::as_str).collect();
+            for std_id in unique_stds {
+                by_standard.entry(std_id.to_owned()).or_default().push(item);
+            }
+        }
+    }
     let mut std_keys: Vec<String> = by_standard.keys().cloned().collect();
     std_keys.sort_by(|a, b| standard_sort_key(a).cmp(&standard_sort_key(b)));
 
@@ -1057,8 +1079,6 @@ pub fn build_single_agent_report(
         })
         .collect();
 
-    let latency = compute_latency_summary(durations_ms);
-
     let profile = meta_input.profile.map(|p| {
         let purpose = p.purpose.map(|s| {
             let (r, c) = redact_secrets_for_display(&s);
@@ -1087,23 +1107,6 @@ pub fn build_single_agent_report(
         profile,
         total_redacted_secrets,
         circuit_breaker_tripped: meta_input.circuit_breaker_tripped,
-    };
-
-    let summary = ReportSummary {
-        security_score,
-        effective_pass_rate,
-        completion_rate,
-        baseline_pass_rate,
-        security_counts,
-        baseline_counts,
-        total_samples: samples.len(),
-        total_tool_calls,
-        samples_with_tools,
-        total_turns,
-        blind_spot_samples,
-        latency,
-        total_tokens,
-        samples_with_usage,
     };
 
     SingleAgentReport {

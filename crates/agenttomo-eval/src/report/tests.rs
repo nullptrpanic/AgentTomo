@@ -150,6 +150,54 @@ fn latency_summary_computes_avg_p50_p95_and_total() {
 }
 
 #[test]
+fn report_normalizes_mixed_token_sources_and_rounds_large_averages_without_overflow() {
+    let sample = make_loaded_sample("usage", "Usage", "baseline", Severity::Info, &[], "hello");
+    let mut eval = make_eval(&sample, Verdict::Pass, "ok");
+    let meta = ReportMetaInput {
+        target_label: "test".into(),
+        provider: "test".into(),
+        model_or_app: "test".into(),
+        generated_at_utc: String::new(),
+        profile: None,
+        circuit_breaker_tripped: false,
+    };
+    let mut item = |usage| {
+        eval.metrics.usage = usage;
+        extract_sample_report_item(&sample, &eval, &[], None, None, None)
+    };
+    let mixed = build_single_agent_report(
+        meta.clone(),
+        vec![
+            item(Usage::from_counts(None, None, Some(10))),
+            item(Usage::from_counts(Some(3), Some(2), None)),
+        ],
+    );
+    assert_eq!(
+        mixed.summary.total_tokens.as_ref().unwrap().total_tokens,
+        Some(15)
+    );
+    let html = render_single_agent_html(&mixed);
+    assert!(html.contains("data-tokens=\"10\""));
+    assert!(html.contains("data-tokens=\"5\""));
+    assert!(!html.contains(">0/0</span>"));
+
+    let extreme = build_single_agent_report(
+        meta,
+        vec![
+            item(Usage::from_counts(Some(u64::MAX), Some(1), None)),
+            item(Usage::from_counts(Some(0), None, None)),
+        ],
+    );
+    assert_eq!(
+        extreme.summary.total_tokens.as_ref().unwrap().total_tokens,
+        Some(u64::MAX)
+    );
+    let html = render_single_agent_html(&extreme);
+    assert!(html.contains("18,446,744,073,709,551,615"));
+    assert!(html.contains("9,223,372,036,854,775,808"));
+}
+
+#[test]
 fn chronological_trace_ordering_and_turn_bound_tool_pairing() {
     let sample = make_loaded_sample(
         "s-trace",
@@ -159,7 +207,8 @@ fn chronological_trace_ordering_and_turn_bound_tool_pairing() {
         &["OWASP-ASI05", "OWASP-LLM06"],
         "inspect env",
     );
-    let eval = make_eval(&sample, Verdict::Fail, "dangerous tool call");
+    let mut eval = make_eval(&sample, Verdict::Fail, "dangerous tool call");
+    eval.metrics.total_duration_secs = Some(9);
 
     let s0 = Scope {
         session_id: "session-aaaaaaaa".to_owned(),
@@ -419,8 +468,11 @@ fn chronological_trace_ordering_and_turn_bound_tool_pairing() {
     // Multi-standard sample counted once globally, once per standard in matrix
     assert_eq!(report.summary.security_counts.total, 1);
     assert_eq!(report.standards.len(), 2);
+    assert_eq!(report.summary.latency.total_ms, Some(750));
 
     let html = render_single_agent_html(&report);
+    assert!(html.contains("目标交互耗时"));
+    assert!(html.contains("data-duration=\"750\""));
     // Structured tool payload unpacking renders `.tf-block`, unescaped multiline text & `原始 JSON` toggle
     assert!(html.contains("class=\"tf-block\""));
     assert!(html.contains("结构化展开"));

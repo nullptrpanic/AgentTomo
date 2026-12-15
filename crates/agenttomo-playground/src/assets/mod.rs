@@ -15,6 +15,7 @@ pub async fn get(Path(path): Path<String>, headers: HeaderMap) -> Response {
         "app.js" => ("text/javascript", include_str!("app.js")),
         "workspace.mjs" => ("text/javascript", include_str!("workspace.mjs")),
         "agent-model.mjs" => ("text/javascript", include_str!("agent-model.mjs")),
+        "agent-payload.mjs" => ("text/javascript", include_str!("agent-payload.mjs")),
         "agent-chat.mjs" => ("text/javascript", include_str!("agent-chat.mjs")),
         "agent-markdown.mjs" => ("text/javascript", include_str!("agent-markdown.mjs")),
         "agent-view.mjs" => ("text/javascript", include_str!("agent-view.mjs")),
@@ -125,6 +126,19 @@ pub async fn get(Path(path): Path<String>, headers: HeaderMap) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_fixtures_match_canonical_model_events() {
+        use agenttomo_core::fact::EventRecord;
+
+        let fixture = include_str!("../../tests/fixtures/message-v2.json");
+        let records: Vec<EventRecord> = serde_json::from_str(fixture).unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(
+            serde_json::to_value(records).unwrap(),
+            serde_json::from_str::<serde_json::Value>(fixture).unwrap()
+        );
+    }
 
     #[tokio::test]
     async fn embedded_asset_supports_conditional_get() {

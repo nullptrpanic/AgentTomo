@@ -1,3 +1,4 @@
+import { displayLimit, downloadOnly, payloadDownload } from "./agent-payload.mjs";
 import { AgentModel, isFinalMessage, orderedRounds } from "./agent-model.mjs";
 import { AgentChat } from "./agent-chat.mjs";
 import { closeIcon, copyIcon, externalLinkIcon } from "./icons.mjs";
@@ -33,7 +34,7 @@ export class AgentView {
     this.form = chat.querySelector("form"); this.prompt = chat.querySelector("textarea");
     this.send = chat.querySelector(".agent-send"); this.stop = chat.querySelector(".agent-stop");
     this.status = chat.querySelector(".agent-chat-status");
-    this.chatHistory = new AgentChat({root:this.history,section:this.section.bind(this),
+    this.chatHistory = new AgentChat({root:this.history,section:this.section.bind(this),load:(...args) => this.load(...args),
       onTool:id => { this.focus(id); this.showTool(this.model.tools.get(id)); },
       onMessage:message => { this.focus(`message-${message.id}`); this.showMessage(message); },
       onModel:(round,title) => { this.focus(round.id); this.showModel(round,title); },
@@ -141,13 +142,18 @@ export class AgentView {
       this.detail.querySelectorAll(".agent-content-section")[1]?.remove();
       this.section("Model response", event, this.abort.signal);
     }
-    if (event.kind === "agent.message" && ["complete", "inline"].includes(event.data.payload?.status)) {
+    if (event.kind === "agent.message" && event.data.payload?.status === "complete") {
       const id = event.data.item_id || `message-${event.data.step_id || event.sequence}`;
       const message = task?.messages.get(id);
-      if (message && !message.fullPreview) this.load(event.data.payload).then(value => {
+      if (message && downloadOnly(event.data.payload)) {
+        message.captureError = displayLimit;
+        return;
+      }
+      if (message) this.load(event.data.payload).then(value => {
         if (message.event !== event) return;
-        message.text = display(value); message.partial = false; message.captureError = null;
-      }, error => {
+        if (typeof value !== "string") throw new Error("Saved answer is not text");
+        message.text = value; message.partial = false; message.captureError = null;
+      }).catch(error => {
         if (message.event === event && message.partial) message.captureError = error.message;
       }).then(() => {
         if (message.event !== event) return;
@@ -442,6 +448,11 @@ export class AgentView {
     try {
       const payload = event.data.payload;
       if (!payload || !["complete", "inline"].includes(payload.status)) throw new Error(payload?.error || "Complete payload unavailable");
+      if (downloadOnly(payload)) {
+        body.textContent = displayLimit;
+        details.append(payloadDownload(payload, this.load, signal));
+        return;
+      }
       text = display(await this.load(payload, signal));
       if (signal.aborted) return;
       body.textContent = text; copy.disabled = false;

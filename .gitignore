@@ -6,6 +6,7 @@
 !.dockerignore
 Cargo.lock
 /config.json
+/eval.json
 
 # Local agent instructions and implementation plans.
 /AGENTS.md

@@ -23,7 +23,6 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -327,6 +326,19 @@ pub fn group_turns(events: &[EventRecord]) -> Vec<TurnView<'_>> {
     turns
 }
 
+/// Read a bounded completion marker without loading the event or payload files.
+pub fn read_collection_status(directory: &Path) -> io::Result<CollectionStatus> {
+    reject_symlink(directory)?;
+    let status_path = directory.join(COLLECTION_STATUS_FILE);
+    let status_bytes = read_regular_bounded(&status_path, MAX_META_FILE_BYTES)?;
+    serde_json::from_slice(&status_bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid {COLLECTION_STATUS_FILE}: {e}"),
+        )
+    })
+}
+
 /// Load a recorded run directory from disk, validating symlinks, reading `run-meta.json`
 /// (optional) and `collection-status.json`, and safely resolving out-of-band payloads
 /// from `agent-payloads.bin`.
@@ -334,15 +346,8 @@ pub fn load_run(directory: &Path) -> io::Result<LoadedRun> {
     reject_symlink(directory)?;
 
     let meta_path = directory.join(RUN_META_FILE);
-    let meta = match fs::symlink_metadata(&meta_path) {
-        Ok(m) => {
-            if m.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("refusing symlinked {}", meta_path.display()),
-                ));
-            }
-            let bytes = read_bounded(&meta_path, MAX_META_FILE_BYTES)?;
+    let meta = match read_regular_bounded(&meta_path, MAX_META_FILE_BYTES) {
+        Ok(bytes) => {
             let parsed: RunMeta = serde_json::from_slice(&bytes).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -355,36 +360,17 @@ pub fn load_run(directory: &Path) -> io::Result<LoadedRun> {
         Err(e) => return Err(e),
     };
 
-    let status_path = directory.join(COLLECTION_STATUS_FILE);
-    let status_bytes = read_bounded(&status_path, MAX_META_FILE_BYTES)?;
-    let status: CollectionStatus = serde_json::from_slice(&status_bytes).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid {COLLECTION_STATUS_FILE}: {e}"),
-        )
-    })?;
+    let status = read_collection_status(directory)?;
 
     let payload_path = directory.join(PAYLOAD_FILE);
-    let mut payload_file = match fs::symlink_metadata(&payload_path) {
-        Ok(m) => {
-            if m.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("refusing symlinked {}", payload_path.display()),
-                ));
-            }
-            let f = File::open(&payload_path)?;
-            let len = f.metadata()?.len();
-            Some((f, len))
-        }
+    let payload_file = match open_regular(&payload_path) {
+        Ok(file) => Some(file),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
 
     let events_path = directory.join(EVENTS_FILE);
-    reject_symlink(&events_path)?;
-    let events_file = File::open(&events_path)?;
-    let events_len = events_file.metadata()?.len();
+    let (events_file, events_len) = open_regular(&events_path)?;
     if events_len > MAX_EVENTS_FILE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -392,10 +378,26 @@ pub fn load_run(directory: &Path) -> io::Result<LoadedRun> {
         ));
     }
 
-    let reader = BufReader::new(events_file.take(MAX_EVENTS_FILE_BYTES + 1));
+    let events = read_events(events_file, events_len, payload_file)?;
+    Ok(LoadedRun {
+        directory: directory.to_path_buf(),
+        meta,
+        status,
+        events,
+    })
+}
+
+fn read_events(
+    events_file: impl Read,
+    expected_len: u64,
+    mut payload_file: Option<(File, u64)>,
+) -> io::Result<Vec<EventRecord>> {
+    // The opened file is already bounded by MAX_EVENTS_FILE_BYTES. Keep one
+    // sentinel byte to detect growth even at a valid JSONL record boundary.
+    let mut reader = BufReader::new(events_file.take(expected_len + 1));
     let mut events = Vec::new();
     let mut total_resolved_payload_bytes: usize = 0;
-    for (idx, line_res) in reader.lines().enumerate() {
+    for (idx, line_res) in reader.by_ref().lines().enumerate() {
         let line = line_res?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -414,13 +416,14 @@ pub fn load_run(directory: &Path) -> io::Result<LoadedRun> {
         )?;
         events.push(record);
     }
+    if reader.get_ref().limit() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{EVENTS_FILE} size changed during read"),
+        ));
+    }
 
-    Ok(LoadedRun {
-        directory: directory.to_path_buf(),
-        meta,
-        status,
-        events,
-    })
+    Ok(events)
 }
 
 fn resolve_event_payload(
@@ -439,8 +442,17 @@ fn resolve_event_payload(
         PayloadRef::Complete {
             offset,
             captured_bytes,
-            ..
+            encoding,
         } => {
+            if encoding != "json" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "unsupported payload encoding on sequence {}",
+                        record.sequence
+                    ),
+                ));
+            }
             let offset = *offset;
             let captured_bytes = *captured_bytes;
             if captured_bytes > MAX_CONTENT {
@@ -522,45 +534,65 @@ pub fn reject_symlink(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Read a non-symlinked regular file up to `limit` bytes (single source of truth across crates).
-pub fn read_regular_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    reject_symlink(path)?;
-    let meta = fs::metadata(path)?;
-    if !meta.is_file() {
+/// Check the path before opening (notably, do not block on a FIFO), then
+/// validate the opened handle before reading any data.
+fn open_regular(path: &Path) -> io::Result<(File, u64)> {
+    let before = fs::symlink_metadata(path)?;
+    if !before.is_file() {
+        let kind = if before.is_symlink() {
+            "symlinked"
+        } else {
+            "non-regular"
+        };
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing {kind} file {}", path.display()),
+        ));
+    }
+    let file = File::open(path)?;
+    let actual = file.metadata()?;
+    if !actual.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("refusing non-regular file {}", path.display()),
         ));
     }
-    let file = File::open(path)?;
-    let mut buf = Vec::new();
-    file.take(limit + 1).read_to_end(&mut buf)?;
-    if buf.len() as u64 > limit {
-        return Err(io::Error::new(
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (before.dev(), before.ino()) != (actual.dev(), actual.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("file changed while opening {}", path.display()),
+            ));
+        }
+    }
+    Ok((file, actual.len()))
+}
+
+/// Read a non-symlinked regular file up to `limit` bytes (single source of truth across crates).
+pub fn read_regular_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let (file, len) = open_regular(path)?;
+    let oversized = || {
+        io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{} exceeds {limit} byte limit", path.display()),
-        ));
+        )
+    };
+    if len > limit {
+        return Err(oversized());
+    }
+    let mut buf = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        return Err(oversized());
     }
     Ok(buf)
 }
 
-fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    read_regular_bounded(path, limit)
-}
-
 /// Synchronous atomic private (`0o600`) write using a unique sibling temporary file + rename.
 pub fn atomic_write_private_sync(path: &Path, body: &[u8]) -> io::Result<()> {
-    static NEXT_SYNC_TMP: AtomicU64 = AtomicU64::new(0);
-    let seq = NEXT_SYNC_TMP.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("artifact");
-    let temp = path.with_file_name(format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        seq
-    ));
+    let temp = super::private_temp_path(path);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -580,4 +612,35 @@ pub fn atomic_write_private_sync(path: &Path, body: &[u8]) -> io::Result<()> {
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_reader_rejects_growth_even_when_the_extra_byte_is_a_newline() {
+        let first = EventRecord::task_finished(
+            1,
+            "test",
+            1,
+            crate::trajectory::TaskFinished {
+                scope: Scope {
+                    session_id: "s".into(),
+                    task_id: "t".into(),
+                },
+                status: TaskStatus::Completed,
+                error: None,
+            },
+        );
+        let mut file = serde_json::to_vec(&first).unwrap();
+        let observed_len = file.len() as u64;
+        assert_eq!(read_events(&file[..], observed_len, None).unwrap().len(), 1);
+        // File grew after stat. A byte limit cutting immediately after the
+        // newline still leaves a valid first record but hides the second.
+        file.push(b'\n');
+        file.extend_from_within(..);
+        let error = read_events(&file[..], observed_len, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 }

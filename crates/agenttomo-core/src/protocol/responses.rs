@@ -4,8 +4,8 @@ use serde_json::Value;
 use std::{collections::HashSet, io};
 
 use super::{
-    MessageKind, ModelDecoder, ModelEvent, ModelProtocol, ModelStatus, StreamEvent, ToolExecution,
-    ToolVisibility, Usage,
+    MessageKind, ModelDecoder, ModelEvent, ModelProtocol, ModelStatus, StreamEnd, StreamEvent,
+    ToolExecution, ToolVisibility, Usage,
 };
 use crate::limits::{ERROR_SNIPPET_MAX_CHARS, PREVIEW_MAX_CHARS};
 
@@ -84,6 +84,11 @@ impl ModelDecoder for Response {
         let mut complete = self.complete(&value, outcome);
         for event in &mut complete {
             event.set_status_code(status.as_u16());
+            if let ModelEvent::Complete { error, .. } = event
+                && let Some(ModelEvent::CaptureError { error: detail, .. }) = events.first()
+            {
+                *error = Some(detail.clone());
+            }
         }
         events.extend(complete);
         Ok(events)
@@ -96,6 +101,20 @@ impl ModelDecoder for Response {
         let value = serde_json::from_str(event.data)
             .map_err(|error| io::Error::other(format!("invalid model SSE JSON: {error}")))?;
         Ok(Response::event(self, value))
+    }
+
+    fn finish(&mut self, _end: StreamEnd) -> io::Result<Vec<ModelEvent>> {
+        if std::mem::replace(&mut self.ended, true) {
+            return Ok(Vec::new());
+        }
+        Ok(vec![ModelEvent::Complete {
+            response_id: self.id.clone(),
+            status: ModelStatus::Incomplete,
+            usage: None,
+            error: Some("Responses stream ended without a terminal response event".into()),
+            status_code: None,
+            detail: None,
+        }])
     }
 
     fn websocket_request(&mut self, bytes: &[u8]) -> io::Result<Vec<ModelEvent>> {
@@ -146,6 +165,7 @@ pub fn request(value: &Value) -> Vec<ModelEvent> {
 #[derive(Default)]
 pub struct Response {
     done: HashSet<String>,
+    ended: bool,
     id: Option<String>,
 }
 
@@ -155,6 +175,7 @@ impl Response {
         match value["type"].as_str().unwrap_or("") {
             "response.created" => {
                 self.done.clear();
+                self.ended = false;
                 self.id = value["response"]["id"].as_str().map(str::to_owned);
                 events.push(ModelEvent::Started {
                     response_id: self.id.clone(),
@@ -203,6 +224,7 @@ impl Response {
     }
 
     fn complete(&mut self, response: &Value, status: ModelStatus) -> Vec<ModelEvent> {
+        self.ended = true;
         let mut events = Vec::new();
         if let Some(items) = response["output"].as_array() {
             for item in items {
@@ -412,6 +434,35 @@ fn tool_inline_result(item: &Value, output: Value) -> ModelEvent {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn protocol_terminal_requires_a_response_end_after_item_done() {
+        let mut response = Response::default();
+        response.event(json!({"type":"response.created","response":{"id":"r"}}));
+        response.event(json!({"type":"response.output_item.done","item":{
+            "id":"msg", "type":"message", "phase":"commentary",
+            "content":[{"type":"output_text","text":"checking"}]
+        }}));
+        let tail = response.finish(StreamEnd::Complete).unwrap();
+        assert!(matches!(&tail[..], [ModelEvent::Complete {
+            status: ModelStatus::Incomplete, error: Some(_), response_id: Some(id), ..
+        }] if id == "r"));
+        assert!(response.finish(StreamEnd::Complete).unwrap().is_empty());
+        response.event(json!({"type":"response.created","response":{"id":"r2"}}));
+        response.event(json!({"type":"response.completed","response":{"id":"r2","output":[]}}));
+        assert!(response.finish(StreamEnd::Complete).unwrap().is_empty());
+    }
+
+    #[test]
+    fn protocol_terminal_keeps_http_failure_details_consistent() {
+        let events = Response::default()
+            .http_response(StatusCode::FORBIDDEN, br#"{"detail":"not allowed"}"#)
+            .unwrap();
+        assert!(matches!(&events[..], [
+            ModelEvent::CaptureError { error: first, status_code: Some(403), .. },
+            ModelEvent::Complete { error: Some(last), status_code: Some(403), .. },
+        ] if first == last && last.contains("not allowed")));
+    }
 
     #[test]
     fn plain_json_preserves_tool_arguments_and_background_status() {

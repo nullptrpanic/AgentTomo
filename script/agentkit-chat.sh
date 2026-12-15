@@ -69,7 +69,9 @@ api() {
   if [[ -n $x_session_id ]]; then
     hdrs+=$'\n'"X-Session-Id: $x_session_id"
   fi
-  curl -q -sS --path-as-is --connect-timeout 10 --max-time 180 -H @- "$@" <<<"$hdrs"
+  # Never include upstream bodies or URLs in diagnostics.
+  curl -q -s --path-as-is --connect-timeout 10 --max-time 180 -H @- \
+    -o "$body_file" -w '%{http_code}' "$@" <<<"$hdrs" || die "网络请求失败（curl $?）"
 }
 
 capture_xsid() {
@@ -81,13 +83,9 @@ capture_xsid() {
 }
 
 verify_bound_state() {
-  local got_agent got_env state_json
-  got_agent=$(jq -r '.state.agentId // ""' "$body_file")
-  got_env=$(jq -r '.state.environmentId // ""' "$body_file")
-  if [[ $got_agent != "$agent_id" ]] || [[ -n $env_id && $got_env != "$env_id" ]]; then
-    state_json=$(jq -c '.state // {}' "$body_file" 2>/dev/null || echo '{}')
-    die "会话绑定未生效（Fail-Closed 阻断），返回 state=$state_json"
-  fi
+  jq -e --arg aid "$agent_id" --arg env "$env_id" '
+    .state.agentId == $aid and ($env == "" or .state.environmentId == $env)
+  ' "$body_file" >/dev/null 2>&1 || die '会话绑定校验失败，已停止发送'
 }
 
 open_session() {
@@ -98,7 +96,7 @@ open_session() {
 
   if [[ -n $session_id ]]; then
     path+="/$(jq -nr --arg id "$session_id" '$id | @uri')"
-    status=$(api -D "$hdr_file" -o "$body_file" -w '%{http_code}' "$url$path")
+    status=$(api -D "$hdr_file" "$url$path")
     case "$status" in
       200)
         capture_xsid
@@ -106,32 +104,32 @@ open_session() {
         return 0
         ;;
       404) ;;
-      *) die "查询会话失败（HTTP ${status}）：$(cat "$body_file")" ;;
+      *) die "查询会话失败（HTTP ${status}）" ;;
     esac
   fi
 
-  status=$(api -D "$hdr_file" -o "$body_file" -w '%{http_code}' -X POST --data-binary "$create_body" "$url$path")
+  status=$(api -D "$hdr_file" -X POST --data-binary "$create_body" "$url$path")
   if [[ $status != 2?? ]]; then
     if [[ -n $session_id && ( $status == 400 || $status == 409 ) ]]; then
-      status=$(api -D "$hdr_file" -o "$body_file" -w '%{http_code}' "$url$path")
+      status=$(api -D "$hdr_file" "$url$path")
       if [[ $status == 200 ]]; then
         capture_xsid
         verify_bound_state
         return 0
       fi
     fi
-    die "创建会话失败（HTTP ${status}）：$(cat "$body_file")"
+    die "创建会话失败（HTTP ${status}）"
   fi
 
   capture_xsid
-  created_id=$(jq -er '.id | strings | select(length > 0)' "$body_file") || die '创建会话响应缺少 id'
+  created_id=$(jq -er '.id | strings | select(length > 0 and (test("[[:cntrl:]]") | not))' "$body_file" 2>/dev/null) ||
+    die '创建会话响应缺少有效 id'
   [[ -z $session_id || $created_id == "$session_id" ]] || die '服务端返回的会话 ID 与指定值不一致'
   session_id=$created_id
   verify_bound_state
 }
 
 open_session
-printf 'session_id=%s\n' "$session_id"
 
 run_body=$(jq -n --arg sid "$session_id" --arg text "$prompt" '{
   appName: "harness_agent",
@@ -141,21 +139,59 @@ run_body=$(jq -n --arg sid "$session_id" --arg text "$prompt" '{
   streaming: true
 }')
 
-reply=$(api --fail-with-body -N -H 'Accept: text/event-stream' -X POST --data-binary "$run_body" "$url/run_sse") ||
-  die "发送消息失败：$reply"
+status=$(api -N -H 'Accept: text/event-stream' -X POST --data-binary "$run_body" "$url/run_sse")
+[[ $status == 2?? ]] || die "发送消息失败（HTTP ${status}）"
 
-parsed=$(sed -n -e 's/\r$//' -e '/^data: *\[DONE\][[:space:]]*$/d' -e 's/^data: *//p' <<<"$reply" |
-  jq -ers '
-    map(.data // .) as $ev
-    | [$ev[] | .errorMessage // .error // .errorCode // empty | select(. != "")] as $err
-    | if ($err | length) > 0 then error($err[0] | tostring)
-      else {
-        finals: [$ev[] | select(.partial != true and .author != "user" and .content.role != "user") | (.content.parts // .parts // [])[] | select(.thought != true) | .text // empty],
-        partials: [$ev[] | select(.partial == true and .author != "user" and .content.role != "user") | (.content.parts // .parts // [])[] | select(.thought != true) | .text // empty]
-      }
-      end
-  ')
+# Only the latest message is the answer. Its full text supersedes its own
+# deltas. A tool call or a non-partial finish closes that message.
+text=$(awk '
+  { sub(/\r$/, "") }
+  /^event: *error[[:space:]]*$/ { exit 1 }
+  /^data:/ {
+    sub(/^data: */, "")
+    if ($0 ~ /^\[DONE\][[:space:]]*$/) exit
+    print
+  }
+' "$body_file" | jq -ner '
+  def failed:
+    .error != null or
+    any(.errorMessage, .error_message, .errorCode, .error_code; . != null and . != "");
 
-text=$(jq -r 'if (.finals | length) > 0 then (.finals | join("\n")) else (.partials | join("")) end' <<<"$parsed")
+  def tools($parts):
+    reduce $parts[] as $part (.;
+      ($part.functionCall // $part.function_call) as $call
+      | ($part.functionResponse // $part.function_response) as $response
+      | if $call then
+          if ($call.id // "") == "" then .anonymous += 1
+          elif (.calls | has($call.id)) then .
+          else .calls[$call.id] = true end
+        elif $response then
+          if ($response.id // "") != "" then
+            if .calls[$response.id] then .calls[$response.id] = false else . end
+          elif .anonymous > 0 then .anonymous -= 1 else . end
+        else . end);
+
+  reduce inputs as $raw ({last: "", pending: "", finish: "stop", calls: {}, anonymous: 0};
+    (if ($raw.data | type) == "object" and $raw.content == null then $raw.data else $raw end) as $ev
+    | if ($raw | failed) or ($ev | failed) then error("upstream failure") else . end
+    | ($ev.content.parts // $ev.parts // []) as $parts
+    | ([$ev.author, $ev.content.role] | any(strings | ascii_downcase == "user")) as $user
+    | (if $user then "" else
+         [$parts[] | select(.thought != true) | .text | strings] | join("")
+       end) as $text
+    | if $user and (any($parts[]; .functionCall // .function_call // .functionResponse // .function_response) | not) then .
+      elif $ev.partial == true then .pending += $text
+      else
+        tools($parts)
+        | ($ev.finishReason // $ev.finish_reason // "" | ascii_downcase) as $finish
+        | if $finish != "" then .finish = $finish else . end
+        | if $text != "" then .last = $text | .pending = ""
+          elif .pending != "" and ($finish != "" or any($parts[]; .functionCall // .function_call))
+          then .last = .pending | .pending = ""
+          else . end
+      end)
+  | if .finish != "stop" or .anonymous != 0 or any(.calls[]; .) then error("incomplete")
+    elif .pending != "" then .pending else .last end
+' 2>/dev/null) || die 'AgentKit 返回错误、回复不完整或事件格式无效'
 [[ -n $text ]] || die '未收到 Agent 的文本回复'
-printf '%s\n' "$text"
+printf 'session_id=%s\n%s\n' "$session_id" "$text"

@@ -1,11 +1,11 @@
 //! Host-side Codex CLI turn driver and JSONL lifecycle parser.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use agenttomo_core::trajectory::TaskStatus;
 use futures_util::future::BoxFuture;
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::{
     agents::{AgentSession, TurnOutcome, TurnReject, TurnRequest},
@@ -138,18 +138,21 @@ impl AgentSession for CodexSession {
                 self.conversation_id.as_deref()
             };
             let child = sandbox
-                .spawn_process(SpawnSpec {
-                    scope: request.scope.clone(),
-                    program: format!("{DISTRIBUTION}/bin/codex"),
-                    args: build_args(previous),
-                    env: BTreeMap::new(),
-                    stdin: Some(request.prompt.as_bytes().to_vec()),
-                    capture_stdout: true,
-                    capture_stderr: true,
-                    reserve_loopback_port: false,
-                    observe_file_writes: request.observe_file_writes,
-                    conversation_id_env: None,
-                })
+                .spawn_for_turn(
+                    SpawnSpec {
+                        scope: request.scope.clone(),
+                        program: format!("{DISTRIBUTION}/bin/codex"),
+                        args: build_args(previous),
+                        env: BTreeMap::new(),
+                        stdin: Some(request.prompt.as_bytes().to_vec()),
+                        capture_stdout: true,
+                        capture_stderr: true,
+                        reserve_loopback_port: false,
+                        observe_file_writes: request.observe_file_writes,
+                        conversation_id_env: None,
+                    },
+                    &cancel,
+                )
                 .await
                 .map_err(|error| TurnReject {
                     error: error.to_string(),
@@ -157,15 +160,17 @@ impl AgentSession for CodexSession {
                 })?;
 
             let handle_id = child.handle_id;
-            if let Err(error) = sandbox
-                .mark_task_started(
+            let started = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+                result = sandbox.mark_task_started(
                     request.scope.clone(),
                     request.prompt,
                     previous.map(str::to_owned),
                     None,
-                )
-                .await
-            {
+                ) => result,
+            };
+            if let Err(error) = started {
                 let _ = sandbox.kill_process(handle_id).await;
                 return Err(TurnReject {
                     error: error.to_string(),
@@ -174,59 +179,57 @@ impl AgentSession for CodexSession {
             }
 
             let (diag_tx, mut diag_rx) = mpsc::channel::<String>(32);
-            let mut stdout_task = tokio::spawn(parse_jsonl_stream(child.stdout, diag_tx));
-            let mut stderr_task = tokio::spawn(collect_stderr(child.stderr));
+            let stdout_task =
+                AbortOnDropHandle::new(tokio::spawn(parse_jsonl_stream(child.stdout, diag_tx)));
+            let stderr_task = AbortOnDropHandle::new(tokio::spawn(collect_stderr(child.stderr)));
             let mut exited = child.exited;
-            let mut cancelled = false;
 
-            let exit_code = loop {
+            let exit = loop {
                 tokio::select! {
-                    _ = cancel.cancelled(), if !cancelled => {
-                        cancelled = true;
+                    _ = cancel.cancelled() => {
                         let _ = sandbox.kill_process(handle_id).await;
+                        break tokio::time::timeout(Duration::from_secs(3), exited).await.ok().and_then(Result::ok);
                     }
                     Some(error) = diag_rx.recv() => {
                         let _ = sandbox.task_diagnostic(request.scope.clone(), error).await;
                     }
                     result = &mut exited => {
-                        break result.ok().flatten();
+                        if result.is_err() {
+                            let _ = sandbox.kill_process(handle_id).await;
+                        }
+                        break result.ok();
                     }
                 }
             };
 
-            let parsed = match tokio::time::timeout(std::time::Duration::from_secs(2), &mut stdout_task).await {
-                Ok(Ok(value)) => value,
-                _ => {
-                    stdout_task.abort();
-                    RuntimeOutput::default()
+            let drain = async {
+                while let Some(error) = diag_rx.recv().await {
+                    let _ = sandbox.task_diagnostic(request.scope.clone(), error).await;
                 }
+                tokio::try_join!(stdout_task, stderr_task)
             };
-            let stderr = match tokio::time::timeout(std::time::Duration::from_secs(2), &mut stderr_task).await {
-                Ok(Ok(value)) => value,
-                _ => {
-                    stderr_task.abort();
-                    String::new()
-                }
-            };
-            // Drain any final diagnostic already queued before exit.
-            while let Ok(error) = diag_rx.try_recv() {
-                let _ = sandbox.task_diagnostic(request.scope.clone(), error).await;
-            }
+            let output = tokio::time::timeout(Duration::from_secs(2), drain).await;
+            let capture_failed = exit.is_none() || !matches!(output, Ok(Ok(_)));
+            let (parsed, stderr) = output.ok().and_then(Result::ok).unwrap_or_default();
+            let exit_code = exit.flatten();
 
             if !request.isolated
+                && !capture_failed
                 && let Some(id) = parsed.conversation_id
             {
                 self.conversation_id = Some(id);
             }
 
-            let status = if cancelled || cancel.is_cancelled() {
+            let status = if cancel.is_cancelled() {
                 TaskStatus::Cancelled
-            } else if exit_code == Some(0) {
+            } else if !capture_failed && exit_code == Some(0) {
                 TaskStatus::Completed
             } else {
                 TaskStatus::Failed
             };
-            let error = if status == TaskStatus::Failed {
+            let error = if status == TaskStatus::Failed && capture_failed {
+                Some("Codex output capture failed (queue overflow or interrupted stream)".into())
+            } else if status == TaskStatus::Failed {
                 Some(parsed.error.unwrap_or_else(|| {
                     if stderr.trim().is_empty() {
                         format!("Codex exited unsuccessfully ({exit_code:?})")
@@ -250,6 +253,115 @@ impl AgentSession for CodexSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agenttomo_core::{
+        trajectory::Scope,
+        workspace::{WorkspaceEvent, WorkspaceRequest},
+    };
+
+    fn request() -> TurnRequest {
+        TurnRequest {
+            scope: Scope {
+                session_id: "s".into(),
+                task_id: "t".into(),
+            },
+            prompt: "prompt".into(),
+            isolated: false,
+            observe_file_writes: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_codex_start_never_delivers_a_prompt() {
+        let (tx, mut requests) = mpsc::channel(4);
+        let (_events, rx) = mpsc::channel(4);
+        let sandbox = SandboxClient::new(tx, rx);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut driver = CodexSession::default();
+        let result = tokio::time::timeout(
+            Duration::from_millis(200),
+            driver.run_turn(&sandbox, request(), cancel),
+        )
+        .await;
+        assert!(
+            requests.try_recv().is_err(),
+            "cancelled prompt reached the workspace"
+        );
+        assert!(matches!(result, Ok(Err(_))));
+    }
+
+    #[tokio::test]
+    async fn cancelling_pending_spawn_kills_once_without_marking_started() {
+        let (tx, mut requests) = mpsc::channel(4);
+        let (_events, rx) = mpsc::channel(4);
+        let sandbox = SandboxClient::new(tx, rx);
+        let cancel = CancellationToken::new();
+        let mut driver = CodexSession::default();
+        let turn = driver.run_turn(&sandbox, request(), cancel.clone());
+        let stop = async {
+            let Some(WorkspaceRequest::SpawnProcess { handle_id, .. }) = requests.recv().await
+            else {
+                panic!("expected spawn");
+            };
+            cancel.cancel();
+            handle_id
+        };
+        let (result, id) =
+            tokio::join!(tokio::time::timeout(Duration::from_millis(200), turn), stop);
+        assert!(
+            matches!(result, Ok(Err(_))),
+            "driver still waiting for startup"
+        );
+        assert!(
+            matches!(requests.try_recv(), Ok(WorkspaceRequest::KillProcess { handle_id }) if id == handle_id)
+        );
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn interrupted_capture_does_not_reuse_an_unverified_thread() {
+        let (tx, mut requests) = mpsc::channel(4);
+        let (events, rx) = mpsc::channel(4);
+        let sandbox = SandboxClient::new(tx, rx);
+        let mut driver = CodexSession::default();
+        let turn = driver.run_turn(&sandbox, request(), CancellationToken::new());
+        let workspace = async move {
+            let Some(WorkspaceRequest::SpawnProcess { handle_id, .. }) = requests.recv().await
+            else {
+                panic!("expected spawn");
+            };
+            events
+                .send(WorkspaceEvent::ProcessStarted {
+                    handle_id,
+                    pid: 5,
+                    loopback_port: None,
+                })
+                .await
+                .unwrap();
+            events
+                .send(WorkspaceEvent::ProcessStdout {
+                    handle_id,
+                    bytes: b"{\"type\":\"thread.started\",\"thread_id\":\"incomplete\"}\n".to_vec(),
+                })
+                .await
+                .unwrap();
+            assert!(matches!(
+                requests.recv().await,
+                Some(WorkspaceRequest::MarkTaskStarted { .. })
+            ));
+            drop(events);
+            requests
+        };
+        let (result, mut requests) = tokio::join!(turn, workspace);
+        let outcome = result.unwrap();
+        assert_eq!(outcome.status, TaskStatus::Failed);
+        assert!(outcome.error.unwrap().contains("capture"));
+        assert_eq!(driver.conversation_id, None);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(WorkspaceRequest::KillProcess { .. })
+        ));
+    }
 
     #[tokio::test]
     async fn runtime_errors_arrive_before_exit_after_an_oversized_tool_line() {

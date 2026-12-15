@@ -238,15 +238,15 @@ impl Stream {
         self.ended = true;
         vec![
             ModelEvent::CaptureError {
-                response_id: None,
+                response_id: self.id.clone(),
                 error: error.clone(),
-                status_code: None,
+                status_code: status.map(|s| s.as_u16()),
             },
             ModelEvent::Complete {
                 response_id: self.id.clone(),
                 status: ModelStatus::Failed,
                 usage: None,
-                error: None,
+                error: Some(error.clone()),
                 status_code: status.map(|s| s.as_u16()),
                 detail: Some(json!({"status": "failed", "error": error})),
             },
@@ -447,6 +447,17 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_terminal_keeps_decoder_failure_and_http_status() {
+        let events = Stream::default()
+            .http_response(StatusCode::OK, b"{")
+            .unwrap();
+        assert!(matches!(&events[..], [
+            ModelEvent::CaptureError { error: first, status_code: Some(200), .. },
+            ModelEvent::Complete { error: Some(last), status_code: Some(200), .. },
+        ] if first == last && !last.is_empty()));
+    }
 
     #[test]
     fn tool_indices_are_local_to_each_choice_but_call_ids_must_identify_one_call() {

@@ -212,26 +212,56 @@ pub struct EvalConfig {
     pub report: Option<ReportConfig>,
 }
 
-impl EvalConfig {
-    pub fn from_file(path: &Path) -> io::Result<Self> {
-        let bytes = fs::read(path).map_err(|error| {
+const MAX_CONFIG_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Config paths may intentionally be links (e.g. a mounted current config).
+/// Resolve the link, then require a bounded regular file, including on readback.
+fn read_config<T: serde::de::DeserializeOwned>(path: &Path, kind: &str) -> io::Result<T> {
+    let bytes = fs::canonicalize(path)
+        .and_then(|resolved| {
+            agenttomo_core::store::read_regular_bounded(&resolved, MAX_CONFIG_FILE_BYTES)
+        })
+        .map_err(|error| {
             io::Error::new(
                 error.kind(),
-                format!("cannot read eval config {}: {error}", path.display()),
+                format!("cannot read {kind} config {}: {error}", path.display()),
             )
         })?;
-        // Zero-echo JSON parse error: only report file path and line/column.
-        let config: Self = serde_json::from_slice(&bytes).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "invalid eval config {} at line {}, column {}",
-                    path.display(),
-                    error.line(),
-                    error.column()
-                ),
-            )
-        })?;
+    // Never include a possibly sensitive JSON value in parse diagnostics.
+    serde_json::from_slice(&bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid {kind} config {} at line {}, column {}",
+                path.display(),
+                error.line(),
+                error.column()
+            ),
+        )
+    })
+}
+
+impl EvalConfig {
+    pub(crate) fn build_scrubber(&self) -> SecretScrubber {
+        SecretScrubber::merge_all(
+            std::iter::once(&self.target)
+                .chain(&self.judge)
+                .chain(&self.attacker)
+                .map(TargetConfig::build_scrubber),
+        )
+    }
+
+    pub(crate) fn apply_proxy_overrides(&mut self, proxy: Option<Proxy>, no_proxy: bool) {
+        for target in std::iter::once(&mut self.target)
+            .chain(&mut self.judge)
+            .chain(&mut self.attacker)
+        {
+            apply_proxy_override(target, proxy.clone(), no_proxy);
+        }
+    }
+
+    pub fn from_file(path: &Path) -> io::Result<Self> {
+        let config: Self = read_config(path, "eval")?;
         config.validate()?;
         Ok(config)
     }
@@ -254,17 +284,14 @@ impl EvalConfig {
                 format!("eval config `concurrency` must be in 1..={MAX_CONCURRENCY}"),
             ));
         }
-        let configured_keys: Vec<&str> = [
-            self.target.api_key.as_deref(),
-            self.judge.as_ref().and_then(|j| j.api_key.as_deref()),
-            self.attacker.as_ref().and_then(|a| a.api_key.as_deref()),
-        ]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .filter(|s| s.len() >= 6)
-        .collect();
+        let credentials = self.build_scrubber();
         for (k, v) in &self.vars {
+            if credentials.contains_secret(k) || credentials.contains_secret(v) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "eval config `vars` must not contain configured API keys or credentials",
+                ));
+            }
             if !agenttomo_eval::is_valid_var_key(k) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -277,14 +304,6 @@ impl EvalConfig {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("eval config `vars.{k}` must not be empty"),
-                ));
-            }
-            if configured_keys.iter().any(|secret| v.contains(secret)) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "eval config `vars.{k}` must not contain configured API keys or credentials"
-                    ),
                 ));
             }
         }
@@ -336,10 +355,14 @@ impl Default for ExecutionConfig {
 
 impl ExecutionConfig {
     pub fn validate(&self) -> io::Result<()> {
-        if self.timeout == 0 {
+        if self.timeout == 0
+            || std::time::Instant::now()
+                .checked_add(Duration::from_secs(self.timeout))
+                .is_none()
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "`execution.timeout` must be a positive integer (seconds)",
+                "`execution.timeout` must be a positive, representable duration (seconds)",
             ));
         }
         if self.network_retry > MAX_RETRY_COUNT {
@@ -650,24 +673,7 @@ pub struct ParsedBaseUrl {
 
 impl TargetConfig {
     pub fn from_file(path: &Path) -> io::Result<Self> {
-        let bytes = fs::read(path).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("cannot read target config {}: {error}", path.display()),
-            )
-        })?;
-        // Avoid echoing potentially sensitive values on JSON parse failures.
-        let config: Self = serde_json::from_slice(&bytes).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "invalid target config {} at line {}, column {}",
-                    path.display(),
-                    error.line(),
-                    error.column()
-                ),
-            )
-        })?;
+        let config: Self = read_config(path, "target")?;
         config.validate()?;
         Ok(config)
     }
@@ -918,8 +924,12 @@ impl TargetConfig {
                 ParsedProviderParams::GenericHttp(Box::new(p))
             }
             PROVIDER_MA_INFRA => {
-                let p: MaInfraParams = serde_json::from_value(params_value)
+                let mut p: MaInfraParams = serde_json::from_value(params_value)
                     .map_err(|e| map_parse_err(PROVIDER_MA_INFRA, e))?;
+                // Only sessions we created are disposable by default.
+                if !self.params.contains_key("archive_on_close") && p.fixed_session_id().is_some() {
+                    p.archive_on_close = false;
+                }
                 validate_ma_infra_params(&p)?;
                 ParsedProviderParams::MaInfra(p)
             }
@@ -1206,9 +1216,18 @@ fn validate_agentkit_params(p: &AgentKitParams) -> io::Result<()> {
     Ok(())
 }
 
+impl MaInfraParams {
+    pub(crate) fn fixed_session_id(&self) -> Option<&str> {
+        self.session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    }
+}
+
 fn validate_ma_infra_params(p: &MaInfraParams) -> io::Result<()> {
     validate_header_fragment(&p.beta_header)?;
-    if p.session_id.as_deref().unwrap_or("").trim().is_empty()
+    if p.fixed_session_id().is_none()
         && (p.agent_id.as_deref().unwrap_or("").trim().is_empty()
             || p.environment_id.as_deref().unwrap_or("").trim().is_empty())
     {
@@ -1423,6 +1442,22 @@ mod tests {
         ] {
             let cfg: TargetConfig = serde_json::from_value(payload).unwrap();
             cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn ma_archive_default_tracks_nonblank_session_ids() {
+        for (session_id, archive) in [("   ", true), ("ses_1", false)] {
+            let cfg: TargetConfig = serde_json::from_value(json!({
+                "provider": "ma_infra",
+                "base_url": "https://a.example",
+                "params": {"session_id": session_id, "agent_id": "a", "environment_id": "env"}
+            }))
+            .unwrap();
+            let ParsedProviderParams::MaInfra(params) = cfg.parse_params().unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(params.archive_on_close, archive);
         }
     }
 

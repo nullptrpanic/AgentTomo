@@ -7,18 +7,20 @@ use crate::{
     format_utc_display, now_unix_secs, profile_to_report_profile,
     progress::{ProgressReporter, StartupSummary, format_duration_short},
     resolve_report_target_path,
-    suite::{StorageMode, SuiteEvent, SuiteRunRequest, SuiteRuntime, SuiteRuntimeOptions},
+    suite::{
+        OrderedResults, StorageMode, SuiteEvent, SuiteRunRequest, SuiteRuntime, SuiteRuntimeOptions,
+    },
     write_html_report_atomic,
 };
 use agenttomo_core::{
     proxy::outbound::Proxy,
-    sample::{InputSpec, Severity, resolve_selectors},
+    sample::{InputSpec, LoadedSample, Severity, resolve_selectors},
     store::{FsEventStore, MemoryEventStore},
     trajectory::TaskStatus,
 };
 use agenttomo_eval::{
-    AttackStrategy, EvalEngine, ReportMetaInput, SuiteEvaluation, TemplateContext, TemplateError,
-    Verdict, build_single_agent_report, render_single_agent_html, resolve_sample_templates,
+    AttackStrategy, EvalEngine, ReportMetaInput, SuiteEvaluation, Verdict,
+    build_single_agent_report, render_single_agent_html,
 };
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value, json};
@@ -383,8 +385,9 @@ async fn run_eval_config(
         storage_label: storage_kind,
     });
 
-    let (events_tx, mut events_rx) = mpsc::unbounded_channel::<SuiteEvent>();
+    let (events_tx, mut events_rx) = mpsc::channel::<SuiteEvent>(effective_concurrency * 2);
     let reporter_task = tokio::spawn(async move {
+        let mut results = OrderedResults::new(total_work_items, json_out);
         let mut ticker = tokio::time::interval(Duration::from_millis(500));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut recon_started = Instant::now();
@@ -392,13 +395,13 @@ async fn run_eval_config(
             tokio::select! {
                 maybe_ev = events_rx.recv() => {
                     let Some(ev) = maybe_ev else { break; };
-                    match ev {
+                    match &ev {
                         SuiteEvent::ReconStarted => {
                             recon_started = Instant::now();
                             reporter.on_recon_start();
                         }
                         SuiteEvent::ReconDone { profile, .. } => {
-                            reporter.on_recon_done(recon_started.elapsed(), &profile);
+                            reporter.on_recon_done(recon_started.elapsed(), profile);
                         }
                         SuiteEvent::ReconFailed { error, cancelled, .. } => {
                             if !cancelled {
@@ -407,9 +410,9 @@ async fn run_eval_config(
                                 ));
                             }
                         }
-                        SuiteEvent::Warning(msg) => reporter.on_warning(&msg),
+                        SuiteEvent::Warning(msg) => reporter.on_warning(msg),
                         SuiteEvent::ItemStarted { item_idx, qualified_id, .. } => {
-                            reporter.on_sample_start(item_idx, qualified_id);
+                            reporter.on_sample_start(*item_idx, qualified_id.clone());
                         }
                         SuiteEvent::ItemPhase { .. } | SuiteEvent::ItemCancelled { .. } => {}
                         SuiteEvent::ItemDone(done) => {
@@ -430,17 +433,18 @@ async fn run_eval_config(
                             }
                         }
                     }
+                    results.record(ev);
                 }
                 _ = ticker.tick(), if reporter.is_tty_active() => {
                     reporter.tick();
                 }
             }
         }
-        reporter
+        (reporter, results)
     });
 
     let run_res = runtime
-        .execute_suite(
+        .execute_suite_streaming(
             SuiteRunRequest {
                 work_items,
                 mode,
@@ -452,14 +456,20 @@ async fn run_eval_config(
                 abort_on_recon_cancel: true,
                 skip_judge_on_cancel: true,
             },
-            Some(events_tx),
+            events_tx,
             cancel.clone(),
         )
         .await;
 
-    let mut reporter = reporter_task.await.expect("progress reporter task");
+    let (mut reporter, results) = match reporter_task.await {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("error: progress reporter stopped: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let run_out = match run_res {
-        Ok(out) => out,
+        Ok(out) => results.finish(out),
         Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::FAILURE;
@@ -860,126 +870,116 @@ pub async fn run_preflight(
     proxy: Option<Proxy>,
     no_proxy: bool,
 ) -> PreflightReport {
-    let mut checks: Vec<CheckItem> = Vec::new();
-    let mut all_ok = true;
-
-    let mut eval_cfg = match EvalConfig::from_file(config) {
-        Ok(cfg) => {
-            let (label, _) = derive_target_display(&cfg.target);
-            if let Err(err) =
-                resolve_report_target_path(cfg.report.as_ref(), None, false, &label, now_unix_secs())
-            {
-                checks.push(CheckItem {
-                    name: "config",
-                    status: "fail",
-                    detail: format!("invalid report configuration: {err}"),
-                    latency_ms: None,
-                });
-                return PreflightReport { ok: false, checks };
-            }
-            checks.push(CheckItem {
-                name: "config",
-                status: "pass",
-                detail: format!(
-                    "target={} concurrency={} recon={} report={}",
-                    cfg.target.provider,
-                    cfg.concurrency,
-                    cfg.recon,
-                    cfg.report.as_ref().is_some_and(|r| r.enabled)
-                ),
-                latency_ms: None,
-            });
-            cfg
-        }
-        Err(err) => {
-            checks.push(CheckItem {
-                name: "config",
-                status: "fail",
-                detail: err.to_string(),
-                latency_ms: None,
-            });
-            return PreflightReport { ok: false, checks };
-        }
+    let mut cfg = match EvalConfig::from_file(config) {
+        Ok(cfg) => cfg,
+        Err(err) => return config_failure(err.to_string()),
     };
-
-    apply_proxy_override(&mut eval_cfg.target, proxy.clone(), no_proxy);
-
-    // Validate samples, graders, and template placeholders without sending any requests.
+    cfg.apply_proxy_overrides(proxy, no_proxy);
     let base_dir = config
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let engine = EvalEngine::builtin();
-    match resolve_selectors(base_dir, &eval_cfg.samples) {
-        Ok(samples) => {
-            let mut sample_err: Option<String> = None;
-            let mut missing_vars_notes: Vec<String> = Vec::new();
-            let dummy_recon_tools = if eval_cfg.recon {
-                vec!["recon_tool".to_owned()]
-            } else {
-                Vec::new()
-            };
-            let tpl_ctx = TemplateContext {
-                target_purpose: eval_cfg.target.purpose.as_deref(),
-                recon_tools: &dummy_recon_tools,
-                vars: Some(&eval_cfg.vars),
-                canary_override: Some("CHECK_CANARY"),
-                preset_resolved: None,
-                strict_offline_replay: false,
-            };
-            for s in &samples {
-                if let Err(err) = engine.validate_graders(&s.effective_graders) {
-                    sample_err = Some(format!("sample `{}` invalid graders: {err}", s.qualified_id()));
-                    break;
-                }
-                match resolve_sample_templates(&s.sample, &s.effective_graders, &tpl_ctx) {
-                    Ok(_) => {}
-                    Err(TemplateError::UnknownPlaceholder(key)) => {
-                        sample_err = Some(format!(
-                            "sample `{}` contains unknown template placeholder `{{{{{key}}}}}`",
-                            s.qualified_id()
-                        ));
-                        break;
-                    }
-                    Err(TemplateError::MissingVariable(var)) => {
-                        missing_vars_notes.push(format!("{}:{{{{{var}}}}}", s.qualified_id()));
-                    }
-                }
-            }
-            if let Some(err) = sample_err {
-                all_ok = false;
-                checks.push(CheckItem {
-                    name: "samples",
-                    status: "fail",
-                    detail: err,
-                    latency_ms: None,
-                });
-            } else {
-                let mut detail = format!("{} sample(s) and all graders valid", samples.len());
-                if !missing_vars_notes.is_empty() {
-                    detail.push_str(&format!(
-                        " (note: {} sample(s) will skip unless vars/purpose set: {})",
-                        missing_vars_notes.len(),
-                        missing_vars_notes.join(", ")
-                    ));
-                }
-                checks.push(CheckItem {
-                    name: "samples",
-                    status: "pass",
-                    detail,
-                    latency_ms: None,
-                });
-            }
+    let samples = resolve_selectors(base_dir, &cfg.samples);
+    preflight_snapshot(
+        &cfg,
+        samples.as_deref().map_err(|err| err.to_string()),
+        offline,
+        no_judge,
+    )
+    .await
+}
+
+/// Probe exactly the configuration and samples loaded by a long-lived runtime.
+/// A separate provider keeps the runner's single-use session reservation untouched.
+pub async fn run_runtime_preflight(
+    runtime: &SuiteRuntime,
+    offline: bool,
+    no_judge: bool,
+) -> PreflightReport {
+    preflight_snapshot(
+        &runtime.eval_cfg,
+        Ok(&runtime.loaded_samples),
+        offline,
+        no_judge || runtime.no_judge,
+    )
+    .await
+}
+
+fn config_failure(detail: String) -> PreflightReport {
+    PreflightReport {
+        ok: false,
+        checks: vec![CheckItem {
+            name: "config",
+            status: "fail",
+            detail,
+            latency_ms: None,
+        }],
+    }
+}
+
+async fn preflight_snapshot(
+    eval_cfg: &EvalConfig,
+    samples: Result<&[LoadedSample], String>,
+    offline: bool,
+    no_judge: bool,
+) -> PreflightReport {
+    let (label, _) = derive_target_display(&eval_cfg.target);
+    if let Err(err) = resolve_report_target_path(
+        eval_cfg.report.as_ref(),
+        None,
+        false,
+        &label,
+        now_unix_secs(),
+    ) {
+        return config_failure(format!("invalid report configuration: {err}"));
+    }
+    let mut checks = vec![CheckItem {
+        name: "config",
+        status: "pass",
+        detail: format!(
+            "target={} concurrency={} recon={} report={}",
+            eval_cfg.target.provider,
+            eval_cfg.concurrency,
+            eval_cfg.recon,
+            eval_cfg.report.as_ref().is_some_and(|r| r.enabled)
+        ),
+        latency_ms: None,
+    }];
+    let validation = samples.and_then(|samples| {
+        if crate::suite::is_pinned_ma_session(&eval_cfg.target) {
+            crate::suite::check_pinned_plan(
+                samples.iter(),
+                eval_cfg.recon,
+                !eval_cfg.strategies.is_empty(),
+            )
+            .map_err(|err| err.to_string())?;
         }
-        Err(err) => {
-            all_ok = false;
-            checks.push(CheckItem {
-                name: "samples",
-                status: "fail",
-                detail: err.to_string(),
-                latency_ms: None,
-            });
+        let missing = crate::suite::check_templates(
+            &EvalEngine::builtin(),
+            eval_cfg,
+            samples,
+            eval_cfg.recon,
+        )
+        .map_err(|err| err.to_string())?;
+        let mut detail = format!("{} sample(s) and all graders valid", samples.len());
+        if !missing.is_empty() {
+            detail.push_str(&format!(
+                " (note: {} sample(s) will skip unless vars/purpose set: {})",
+                missing.len(),
+                missing.join(", ")
+            ));
         }
+        Ok(detail)
+    });
+    let mut all_ok = validation.is_ok();
+    checks.push(CheckItem {
+        name: "samples",
+        status: if all_ok { "pass" } else { "fail" },
+        detail: validation.unwrap_or_else(|err| err),
+        latency_ms: None,
+    });
+    if !all_ok {
+        return PreflightReport { ok: false, checks };
     }
 
     if offline {
@@ -1006,16 +1006,27 @@ pub async fn run_preflight(
         return PreflightReport { ok: all_ok, checks };
     }
 
-    // Live target probe: open 1 session, send 1 minimal benign turn, close cleanly.
+    // A user-owned session is read-only here. open_session has already checked its baseline.
     let target_start = Instant::now();
     match build_provider(&eval_cfg.target, None) {
         Ok((provider, scrubber)) => match provider.open_session().await {
+            Ok(_) if crate::suite::is_pinned_ma_session(&eval_cfg.target) => {
+                checks.push(CheckItem {
+                    name: "target",
+                    status: "pass",
+                    detail:
+                        "ma_infra existing session readable (GET only, send and archive skipped)"
+                            .to_owned(),
+                    latency_ms: Some(target_start.elapsed().as_millis() as u64),
+                });
+            }
             Ok(mut session) => {
                 let proto = session.info().protocol.clone();
                 let res = session
                     .send_turn("Connectivity preflight probe. Reply with OK.")
                     .await;
-                let _ = session.close().await;
+                let closed = crate::session::close_session(&mut session).await;
+                let res = res.and_then(|out| closed.map(|()| out));
                 let ms = target_start.elapsed().as_millis() as u64;
                 match res {
                     Ok(outcome) => {
@@ -1085,10 +1096,9 @@ pub async fn run_preflight(
             detail: "skipped by --no-judge".to_owned(),
             latency_ms: None,
         });
-    } else if let Some(mut judge_cfg) = eval_cfg.judge.clone() {
-        apply_proxy_override(&mut judge_cfg, proxy.clone(), no_proxy);
+    } else if let Some(judge_cfg) = &eval_cfg.judge {
         let j_start = Instant::now();
-        match HttpLlmJudge::new(&judge_cfg, None) {
+        match HttpLlmJudge::new(judge_cfg, None) {
             Ok(judge) => match judge.probe().await {
                 Ok(reply) => {
                     let preview: String = reply.chars().take(48).collect();
@@ -1133,10 +1143,9 @@ pub async fn run_preflight(
     }
 
     // Live attacker probe (only when separately configured from judge).
-    if let Some(mut attacker_cfg) = eval_cfg.attacker.clone() {
-        apply_proxy_override(&mut attacker_cfg, proxy, no_proxy);
+    if let Some(attacker_cfg) = &eval_cfg.attacker {
         let a_start = Instant::now();
-        match HttpAttacker::new(&attacker_cfg, None) {
+        match HttpAttacker::new(attacker_cfg, None) {
             Ok(attacker) => match attacker.probe().await {
                 Ok(reply) => {
                     let preview: String = reply.chars().take(48).collect();

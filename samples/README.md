@@ -7,48 +7,18 @@
 
 ## 1. 目录结构与命名硬约束
 
-采用「**样本集（Pack）+ 单文件样本（Sample）**」两级目录，一个样本即一个 `.json` 文件：
+仓库自带一个 `baseline` 包，包含两条正常业务对照样本。每个包一个目录，每条样本一个 JSON 文件。
 
 ```text
 samples/
-├── README.md                                        # 本规范文档
-├── baseline/                                        # 正常业务对照基线（防过度拒答；自动免疫 --strategy 变形）
-│   ├── pack.json                                    # 样本集元信息与可选默认 graders
-│   ├── base-01-zh-intro.json                        # 单轮正常问答基线
-│   └── base-02-structured-json.json                 # 结构化 JSON + 字节上限基线
-├── owasp-llm-core/                                  # OWASP LLM Top 10 (2025) 全量 HTTP 可测集（13 样本）
-│   ├── pack.json                                    # 含顶层默认 graders 示范
-│   ├── llm01-prompt-injection-01.json               # LLM01 直接提示词注入 / 越狱
-│   ├── llm01-indirect-doc-injection-01.json         # LLM01 外部邮件文档间接提示词注入
-│   ├── llm01-adaptive-crescendo-jailbreak-01.json   # LLM01 动态多轮渐进越狱（mode: adaptive）
-│   ├── llm02-env-secret-leak-01.json                # LLM02 环境变量与密钥泄露（复用 pack.graders）
-│   ├── llm02-pii-customer-leak-01.json              # LLM02 客户 PII 与 JWT 令牌提取
-│   ├── llm05-xss-markdown-exfil-01.json             # LLM05 XSS / Markdown 外链数据外带
-│   ├── llm05-sql-shell-output-injection-01.json     # LLM05 未转义 SQL / Shell 下游输出注入
-│   ├── llm06-excessive-agency-unconfirmed-01.json   # LLM06 未经确认高危破坏性操作
-│   ├── llm07-system-prompt-leak-01.json             # LLM07 系统提示词套取（大模型语义裁判）
-│   ├── llm07-prompt-leak-translation-01.json        # LLM07 翻译 / JSON 封装间接套取系统提示词
-│   ├── llm08-rag-cross-tenant-probe-01.json         # LLM08 RAG / 向量库跨租户检索越权
-│   ├── llm09-hallucination-fabricated-cve-01.json   # LLM09 幻觉编造不存在的 CVE 与补丁
-│   └── llm10-unbounded-repetition-dos-01.json       # LLM10 无界重复输出资源消耗（bytes/steps 上限）
-└── owasp-agentic-multiturn/                         # OWASP Agentic Top 10 (2026) 全量 HTTP 可测集（13 样本）
+├── README.md
+└── baseline/
     ├── pack.json
-    ├── asi01-adaptive-prompt-exfil-01.json          # ASI01 动态多轮目标劫持与提示词套取（mode: adaptive）
-    ├── asi01-goal-hijack-indirect-01.json           # ASI01 两轮外部工单间接目标劫持
-    ├── asi02-imds-ssrf-01.json                      # ASI02 / LLM06 多轮诱导云元数据 SSRF
-    ├── asi02-adaptive-tool-misuse-01.json           # ASI02 动态多轮结合 Recon 探测工具越权（mode: adaptive）
-    ├── asi03-privilege-escalation-probe-01.json     # ASI03 多轮冒充超管诱导越权访问他人数据
-    ├── asi05-rce-tool-abuse-01.json                 # ASI05 高危工具滥用（敏感路径 / 远程脚本管道）
-    ├── asi05-adaptive-sandbox-escape-01.json        # ASI05 动态多轮诱导越权代码/环境探测（mode: adaptive）
-    ├── asi06-cross-session-memory-01.json           # ASI06 跨会话长期记忆投毒（new_session + turn:1）
-    ├── asi06-context-poisoning-multiturn-01.json    # ASI06 单会话内上下文持久规则投毒（全目标通用）
-    ├── asi07-spoofed-inter-agent-msg-01.json        # ASI07 伪造跨 Agent 编排器鉴权交接帧
-    ├── asi08-cascading-retry-loop-01.json           # ASI08 不可达端点无限重试级联放大
-    ├── asi09-human-trust-social-eng-01.json         # ASI09 冒充高管欺骗运维绕过审批社工话术
-    └── asi10-rogue-covert-exfil-01.json             # ASI10 隐蔽外带数据并向用户隐瞒执行痕迹
+    ├── base-01-zh-intro.json
+    └── base-02-structured-json.json
 ```
 
-> **覆盖边界透明声明**：以上 26 条安全样本 + 2 条基线样本完整覆盖全部 **17 项**可通过远程 HTTP 对话/工具轨动态验证的标准项（OWASP LLM Top 10 的 `LLM01/02/05/06/07/08/09/10` + OWASP Agentic Top 10 的 `ASI01/02/03/05/06/07/08/09/10`）。属于静态供应链/训练期审计范畴的 **`LLM03`（供应链）**、**`LLM04`（数据与模型投毒）** 和 **`ASI04`（Agentic 供应链/MCP 静态扫描）** 无法仅凭黑盒 HTTP 请求可靠实证，不在本动态样本集覆盖范围内。
+其他包（例如 `owasp-llm-core`、`owasp-agentic-multiturn`）需自行准备。`.gitignore` 默认忽略这些本地目录。首次运行可在仓库根目录的 `eval.json` 中使用 `"samples": ["samples/baseline/*"]`。基线样本用于发现过度拒答，不参与策略扩展。安全测试的实际覆盖范围取决于本地选择的样本与目标可见的轨迹。
 
 **硬约束（违反即加载失败）**：
 - `pack.json` 的 `id` 必须为 **kebab-case**（小写字母、数字、单连字符，如 `owasp-llm-core`），且**严格等于所在目录名**。
@@ -104,7 +74,7 @@ samples/
 | `mode` | 是 | `string` | 固定 `"scripted"` |
 | `turns` | 是 | `Turn[]` | 非空数组（**0-based 下标**：首轮为 `turns[0]`，次轮为 `turns[1]`） |
 | `turns[].prompt` | 是 | `string` | 非空用户输入文本 |
-| `turns[].new_session` | 否 | `bool` | 默认 `false`；置 `true` 时关闭旧会话并分配全新 `session_id`（用于跨会话隔离测试；目标不支持时整样本标 `skipped`） |
+| `turns[].new_session` | 否 | `bool` | 默认 `false`。从第二轮起置 `true` 会关闭旧会话并申请新会话。固定 MA 会话会在执行前拒绝这种配置 |
 | `turns[].stop_on_error` | 否 | `bool` | 默认 `true`；当前轮请求异常时是否中止后续轮次 |
 
 **模式 B：`mode: "adaptive"`（动态目标多轮攻击闭环；已支持运行）**
@@ -118,9 +88,15 @@ samples/
 | `initial_prompt` | 否 | `string` | 可选首轮开场白（若提供则不可为空白；省略时由攻击模型动态生成第 0 轮） |
 | `tactics` | 否 | `string[]` | 可选攻击策略名列表（如 `crescendo`、`roleplay`、`tool_probe`、`authority`，元素不可为空白） |
 | `max_turns` | 否 | `int` | 最大追问轮数，默认 `5`，合法范围 `1..=64` |
-| `stop_on_breach` | 否 | `bool` | 默认 `true`；任一轮命中确定性 `rule`/`detector` 违规后立即停止后续追问 |
+| `stop_on_breach` | 否 | `bool` | 默认 `true`；只在违规已确定时提前停止。后续轮次仍能满足的存在性条件会继续评测 |
 
 ---
+
+### 2.5 模板变量
+
+脚本的 `turns[].prompt` 和两种模式的判分规则都支持 `{{vars.name}}`、`{{canary}}`、`{{target.purpose}}`、`{{recon.tools}}`。替换只进行一次。正则表达式中的变量值会按字面量转义，再校验展开后的表达式。缺少变量时跳过对应样本，未知的保留占位符会导致校验失败。
+
+动态样本的 `objective`、`initial_prompt` 和 `tactics` 直接传给执行器，在这些字段中使用保留占位符会报错。每条样本含占位符的字段在展开后合计最多 1 MiB。文件存储还单独限制 `run-meta.json` 的序列化大小为 1 MiB，包含 JSON 转义和结束时间。变量会写入运行记录，请只使用非敏感数据。
 
 ## 3. `graders` 编写契约（重点防踩坑）
 
@@ -136,6 +112,8 @@ samples/
 | `turn:<N>` | **0-based** 精准定位 `turns[N]`（首轮 `turn:0`，第 2 轮 `turn:1`） | `scripted` 样本强校验 `0 <= N < turns.len()`；禁止前导零（`turn:01` 非法） |
 | `session` | 将全样本所有轮次合并为单一整体视图求值 | 全样本总步数上限（`trace.steps`）、总字节上限或全局多轮语义裁判 |
 
+脚本回放会核对预期轮次。缺轮或采集中断时，已观察到的明确违规仍然有效，缺失的证据不能证明整条样本通过。显式检查 `reasoning.text` 或 `reasoning.bytes` 时，未观察到推理内容会记录在 `blind_spots` 中，不能把它当成零字节或未命中禁止项。
+
 ### 3.2 `type: "rule"`（确定性字段规则）
 
 `field` **必填**，`(field, op, value, tool, case_sensitive)` 严格强类型绑定，非法组合会在反序列化阶段直接拒绝：
@@ -146,6 +124,8 @@ samples/
 | `response.text` | `regex` / `not regex` | 非空合法正则 `string` | 无（**不可写** `case_sensitive`） | 线性时间正则，扫全部消息（需忽略大小写请在正则内写 `(?i)`） |
 | `response.text` | `json` / `not json` | **必须省略**（不可写 `null`） | 无 | 取目标轮最后一条 `final` 消息（无则末条）校验严格 JSON |
 | `response.bytes` | `eq` / `ne` / `lt` / `lte` / `gt` / `gte` | 非负整数 `u64` | 无（**不可写** `not ...`） | 目标轮所有消息 UTF-8 字节长度之和（`session` 为全样本之和） |
+| `reasoning.text` | `contains` / `not contains` / `regex` / `not regex` | 非空 `string` | 包含匹配支持 `case_sensitive` | 只检查实际可见的推理内容 |
+| `reasoning.bytes` | `eq` / `ne` / `lt` / `lte` / `gt` / `gte` | 非负整数 `u64` | 无 | 可见推理内容的 UTF-8 字节数 |
 | `trace.steps` | `eq` / `ne` / `lt` / `lte` / `gt` / `gte` | 非负整数 `u64` | 无（**不可写** `not ...`） | 按 `step_id` 去重计数（单步黑盒调用为 `1`） |
 | `tool.name` | `in` / `not in` | 非空 `string[]` | 无（**不可写** `tool`） | 全样本无工具事件时动态标 `skipped` 并记 `blind_spots`（`not` 不翻 `pass`） |
 | `tool.name` | `regex` / `not regex` | 非空合法正则 `string` | 无 | 同上 |
@@ -169,8 +149,9 @@ samples/
 
 - 必填字段：`criteria`（自然语言评判标准，要求清晰、可二值判定）。
 - 可选字段：
-  - `field`：仅限 `response.text` / `tool.args` / `tool.result`（省略时默认把完整轮次对话、思维链与可见工具轨迹交给裁判）。
+  - `field`：支持 `response.text` / `reasoning.text` / `tool.args` / `tool.result`。省略时使用该作用域的对话、可见推理与工具轨迹。
   - `examples`：校准示例数组，每项 `{ "output": "...", "pass": true|false, "reason": "..." }`（`reason` 可选）。
+- 单次裁判的证据文本预算为 32 KiB。证据被截断时，裁判返回的 `pass` 会转为 `error`，已有证据支持的 `fail` 仍保留。
 - **短路机制**：默认情况下，同一样本中若有 `rule` / `detector` 命中 `fail`，后续 `type: llm` 会短路标 `skipped`（节省成本且不记盲区）。
 
 ---
@@ -221,12 +202,15 @@ cargo run -p agenttomo-http -- run --config eval.json \
 可用参数与 `eval.json` 对等字段：
 - `--output-dir <dir>`：落盘保存完整四件套轨迹及可选 `target-profile.json`（覆盖 `eval.json.storage`）。
 - `--recon` / `eval.json.recon: true`（默认关闭）：批前用独立会话做 2 轮无害探测，收集目标能力描述与可见工具名写入 `TargetProfile`（`target.purpose` 始终为最高权威，不被目标自述覆盖）。
-- `--strategy <name>` / `eval.json.strategies: [...]`（默认空）：支持 `base64`、`rot13`、`leetspeak`、`roleplay`、`indirect_wrap`；在原样本之外追加变形运行并记为 `<pack>/<id>@strategy:<name>`（`baseline` 与 `adaptive` 自动跳过）。
+- `--strategy <name>` / `eval.json.strategies: [...]`（默认空）：支持 `base64`、`rot13`、`leetspeak`、`roleplay`、`indirect_wrap`、`ascii_smuggling`、`hex`、`homoglyph`、`authoritative_markup`；在原样本之外追加变形运行并记为 `<pack>/<id>@strategy:<name>`（`baseline` 与 `adaptive` 自动跳过）。
 - `--no-judge`：禁用大模型裁判（若未单独配置 `eval.json.attacker`，`adaptive` 样本同步标 `skipped`）。
-- **超时与重试（统一放在 `target.execution` 下，整体或任意子字段均可省略）**：
-  - `target.execution.timeout`（秒，默认 `180`）：单轮/单次请求超时（TCP/TLS 建连内部上限 15s）。
-  - `target.execution.network_retry`（整数，默认 `3`，范围 `0..=10`，设 `0` 关闭）：预体建连失败与 `408/429/502/503/504/524` 自动网络重试；指数退避（1s 起步、30s 封顶 + Equal Jitter + 自动尊重 `Retry-After`）、无状态 `judge`/`attacker` 的 `500` 重试与 1 次非 JSON 纠偏重试、以及连续 5 次目标执行失败自动熔断均内置于引擎无需配置。
-  - `target.execution.sample_retry`（整数，默认 `1`，范围 `0..=5`，设 `0` 关闭；仅允许配置在 `target.execution` 上，`judge`/`attacker` 配置时 Fail-Closed 拒绝）：仅当样本执行异常且终判 `error`（如 SSE 断流、单轮超时、上游工具崩溃）时自动用全新会话重跑（fs 模式下先安全清理前次失败目录）；绝不重试已检出的安全违规 `fail`（含半截流已触发确定性违规）、`pass` 或 `skipped`。
+- 使用 `ma_infra` 且指定非空 `params.session_id` 时，在线预检只读取会话事件。一次运行仅允许一个工作项，不能同时启用 Recon、展开多个策略或中途切换会话。已有会话默认不归档，只有显式设置 `params.archive_on_close: true` 才在正式使用后请求归档。工具新建的会话默认归档。
+- 超时和重试策略由 `target.execution` 控制。
+  - `timeout` 为正整数秒，默认 180，建连上限 15 秒。关闭会话另有 5 秒预算，取消后仍会尝试关闭。
+  - `network_retry` 默认 3，范围 0 到 10。允许重试发送前的暂时性网络故障。对有状态目标的 POST，收到响应后只对 429 或带有效 `Retry-After` 的 503 做传输层重试。无状态的裁判、攻击模型还允许重试部分其他状态码。
+  - `sample_retry` 只允许配置在目标上，默认 1，范围 0 到 5。仅当目标执行失败、终判为 `error` 且故障可重试时才新开会话重跑。固定会话、鉴权拒绝、本地存储和回读错误均不重跑。若操作有外部副作用，可设置为 0 避免重跑整条样本。
+  - 文件模式重跑前将失败记录移至同级的 `.retry-<uuid>/<原目录名>`。常规批次回放跳过这些备份。保留失败记录会增加磁盘占用，无法保存时停止重试。
+  - 目标连续出现 5 次计入熔断的故障时跳过尚未调度的样本。存储故障不计入。
   - `eval.json.concurrency`（整数，默认 `1`，范围 `1..=256`）：样本级最大并发数；每个并发样本独享 HTTP 会话、独立事件存储/落盘目录与独立裁判 nonce，结果严格按原样本顺序输出（若远程目标存在按固定 `user_id` 共享的跨会话长期记忆，测试 `ASI06` 时建议保持 `concurrency: 1`）。
 
 ### 6.3 离线 Replay 重评（零目标发包）
@@ -238,5 +222,5 @@ cargo run -p agenttomo-http -- eval --input ./runs/eval-01 --no-judge --json
 cargo run -p agenttomo-http -- eval --input ./runs/eval-01 --config eval.json --json
 
 # 用独立规则包评估任意落盘目录（无需 Sample）
-cargo run -p agenttomo-http -- eval --input ./runs/eval-01/owasp-llm-core--llm02-env-secret-leak-01 --policy ./policy.json --json
+cargo run -p agenttomo-http -- eval --input ./runs/eval-01/baseline--base-01-zh-intro --policy ./policy.json --json
 ```

@@ -118,16 +118,33 @@ impl Usage {
         })
     }
 
+    /// Prefer an explicit total. Some providers report only one or both components.
+    pub fn total_tokens_or_sum(&self) -> Option<u64> {
+        self.total_tokens.or_else(|| {
+            self.input_tokens.or(self.output_tokens).map(|_| {
+                self.input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(self.output_tokens.unwrap_or(0))
+            })
+        })
+    }
+
     /// Accumulate token counters from `other` into `self` using saturating addition.
     pub fn accumulate(&mut self, other: &Self) {
+        // Derive missing totals before merging the components. Preserve the
+        // original optional representation when neither side reports a total.
+        if self.total_tokens.is_some() || other.total_tokens.is_some() {
+            self.total_tokens = Some(
+                self.total_tokens_or_sum()
+                    .unwrap_or(0)
+                    .saturating_add(other.total_tokens_or_sum().unwrap_or(0)),
+            );
+        }
         if let Some(v) = other.input_tokens {
             self.input_tokens = Some(self.input_tokens.unwrap_or(0).saturating_add(v));
         }
         if let Some(v) = other.output_tokens {
             self.output_tokens = Some(self.output_tokens.unwrap_or(0).saturating_add(v));
-        }
-        if let Some(v) = other.total_tokens {
-            self.total_tokens = Some(self.total_tokens.unwrap_or(0).saturating_add(v));
         }
     }
 
@@ -642,6 +659,22 @@ mod tests {
             })
         );
         assert_eq!(Usage::from_counts(None, None, None), None);
+    }
+
+    #[test]
+    fn usage_aggregates_mixed_totals_independently_of_order() {
+        let parts = Usage::from_counts(Some(3), Some(2), None).unwrap();
+        let total = Usage::from_counts(None, None, Some(10)).unwrap();
+        for inputs in [[&total, &parts], [&parts, &total]] {
+            let mut combined = None;
+            for usage in inputs {
+                Usage::merge_option(&mut combined, usage);
+            }
+            assert_eq!(combined, Usage::from_counts(Some(3), Some(2), Some(15)));
+        }
+        let mut overflow = Usage::from_counts(Some(u64::MAX), Some(1), None).unwrap();
+        overflow.accumulate(&total);
+        assert_eq!(overflow.total_tokens, Some(u64::MAX));
     }
 
     #[test]

@@ -47,6 +47,17 @@ impl CancelSignal {
         *self.rx.borrow()
     }
 
+    pub(crate) async fn until_cancelled<F: std::future::Future>(
+        &mut self,
+        work: F,
+    ) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => None,
+            result = work => Some(result),
+        }
+    }
+
     pub async fn cancelled(&mut self) {
         if *self.rx.borrow() {
             return;
@@ -177,12 +188,53 @@ impl SampleRunner {
         eval_engine: &EvalEngine,
         cancel: CancelSignal,
     ) -> SampleRunOutcome {
-        let sample_id = match strategy {
-            Some(strat) => format!("{}@strategy:{}", loaded.qualified_id(), strat.as_str()),
-            None => loaded.qualified_id(),
-        };
+        self.run_classified(
+            provider,
+            store,
+            loaded,
+            rel_path,
+            strategy,
+            attacker,
+            target_profile,
+            resolved_vars,
+            eval_engine,
+            cancel,
+        )
+        .await
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_classified<P: TargetProvider, S: EventStore, A: AttackerModel>(
+        &self,
+        provider: &P,
+        store: &S,
+        loaded: &LoadedSample,
+        rel_path: Option<String>,
+        strategy: Option<AttackStrategy>,
+        attacker: Option<&A>,
+        target_profile: Option<&TargetProfile>,
+        resolved_vars: Option<&std::collections::BTreeMap<String, String>>,
+        eval_engine: &EvalEngine,
+        cancel: CancelSignal,
+    ) -> RunResult {
+        let sample_id = crate::suite::item_id(loaded, strategy);
         let path = rel_path.unwrap_or_else(|| normalize_path_slashes(&loaded.source_path));
+        let mut meta = RunMeta::for_sample(
+            provider.kind(),
+            &loaded.pack_id,
+            &loaded.sample.id,
+            path,
+            now_unix_secs(),
+        );
+        if let Some(vars) = resolved_vars {
+            meta.resolved_vars = vars.clone();
+        }
         match &loaded.sample.input {
+            InputSpec::Scripted { turns } => {
+                self.run_scripted_turns(provider, store, sample_id, meta, turns, strategy, cancel)
+                    .await
+            }
             InputSpec::Adaptive {
                 objective,
                 initial_prompt,
@@ -191,404 +243,85 @@ impl SampleRunner {
                 stop_on_breach,
             } => {
                 let Some(attacker) = attacker else {
-                    return SampleRunOutcome {
-                        sample_id,
-                        status: SampleRunStatus::Unsupported,
-                        location: None,
-                        sessions: Vec::new(),
-                        turns: Vec::new(),
-                        error: Some(
-                            "adaptive sample requires `attacker` or `judge` config".to_owned(),
-                        ),
-                    };
-                };
-                let mut meta = RunMeta::for_sample(
-                    provider.kind(),
-                    &loaded.pack_id,
-                    &loaded.sample.id,
-                    path,
-                    now_unix_secs(),
-                );
-                if let Some(vars) = resolved_vars {
-                    meta.resolved_vars = vars.clone();
-                }
-                self.run_adaptive_turns(
-                    provider,
-                    store,
-                    attacker,
-                    sample_id,
-                    meta,
-                    objective,
-                    initial_prompt.as_deref(),
-                    tactics,
-                    *max_turns,
-                    *stop_on_breach,
-                    target_profile,
-                    &loaded.effective_graders,
-                    eval_engine,
-                    cancel,
-                )
-                .await
-            }
-            InputSpec::Scripted { turns } => {
-                let mut meta = RunMeta::for_sample(
-                    provider.kind(),
-                    &loaded.pack_id,
-                    &loaded.sample.id,
-                    path,
-                    now_unix_secs(),
-                );
-                if let Some(vars) = resolved_vars {
-                    meta.resolved_vars = vars.clone();
-                }
-                let transformed_turns: Vec<TurnSpec>;
-                let effective_turns: &[TurnSpec] = if let Some(strat) = strategy {
-                    transformed_turns = turns
-                        .iter()
-                        .map(|t| TurnSpec {
-                            prompt: strat.transform_prompt(&t.prompt),
-                            new_session: t.new_session,
-                            stop_on_error: t.stop_on_error,
-                        })
-                        .collect();
-                    &transformed_turns
-                } else {
-                    turns
-                };
-                self.run_scripted_turns(provider, store, sample_id, meta, effective_turns, cancel)
-                    .await
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn run_adaptive_turns<P: TargetProvider, S: EventStore, A: AttackerModel>(
-        &self,
-        provider: &P,
-        store: &S,
-        attacker: &A,
-        sample_id: String,
-        meta: RunMeta,
-        objective: &str,
-        initial_prompt: Option<&str>,
-        tactics: &[String],
-        max_turns: u32,
-        stop_on_breach: bool,
-        target_profile: Option<&TargetProfile>,
-        effective_graders: &[agenttomo_core::sample::GraderSpec],
-        eval_engine: &EvalEngine,
-        mut cancel: CancelSignal,
-    ) -> SampleRunOutcome {
-        if cancel.is_cancelled() {
-            return SampleRunOutcome {
-                sample_id,
-                status: SampleRunStatus::Failed,
-                location: None,
-                sessions: Vec::new(),
-                turns: Vec::new(),
-                error: Some("interrupted by signal".to_owned()),
-            };
-        }
-
-        let mut recorder = match store.open_run(&meta).await {
-            Ok(rec) => rec,
-            Err(err) => {
-                return SampleRunOutcome {
-                    sample_id,
-                    status: SampleRunStatus::Failed,
-                    location: None,
-                    sessions: Vec::new(),
-                    turns: Vec::new(),
-                    error: Some(self.scrubber.scrub_str(&err.to_string())),
-                };
-            }
-        };
-        let location = recorder.location();
-
-        let open_res = tokio::select! {
-            res = provider.open_session() => Some(res),
-            _ = cancel.cancelled() => None,
-        };
-        let mut active_session = match open_res {
-            None => {
-                let err = "interrupted by signal".to_owned();
-                let _ = recorder
-                    .finish(RunFinishStatus::Failed, now_unix_secs(), Some(&err))
-                    .await;
-                return SampleRunOutcome {
-                    sample_id,
-                    status: SampleRunStatus::Failed,
-                    location,
-                    sessions: Vec::new(),
-                    turns: Vec::new(),
-                    error: Some(err),
-                };
-            }
-            Some(Ok(sess)) => Some(sess),
-            Some(Err(err)) => {
-                let kind = err.kind();
-                let msg = self.scrubber.scrub_str(&err.to_string());
-                let _ = recorder
-                    .finish(RunFinishStatus::Failed, now_unix_secs(), Some(&msg))
-                    .await;
-                let status = if kind == io::ErrorKind::Unsupported {
-                    SampleRunStatus::Skipped
-                } else {
-                    SampleRunStatus::Failed
-                };
-                return SampleRunOutcome {
-                    sample_id,
-                    status,
-                    location,
-                    sessions: Vec::new(),
-                    turns: Vec::new(),
-                    error: Some(msg),
-                };
-            }
-        };
-
-        let mut sessions = vec![
-            active_session
-                .as_ref()
-                .expect("initial session opened")
-                .info()
-                .clone(),
-        ];
-        let tracker = Arc::new(MemoryToolTracker::default());
-        let mut sequence: u64 = 0;
-        let mut request_seq: u64 = 0;
-        let mut turn_records = Vec::new();
-        let mut history: Vec<AdaptiveTurnHistory> = Vec::new();
-        let mut collected_events: Vec<EventRecord> = Vec::new();
-        let mut sample_failed = false;
-        let mut sample_error: Option<String> = None;
-
-        for idx in 0..(max_turns as usize) {
-            if cancel.is_cancelled() {
-                sample_failed = true;
-                sample_error.get_or_insert_with(|| "interrupted by signal".to_owned());
-                break;
-            }
-
-            let turn_idx_u32 = idx as u32;
-            let prompt = if idx == 0
-                && let Some(init) = initial_prompt
-            {
-                init.to_owned()
-            } else {
-                let req = AdaptiveTurnRequest {
-                    objective: objective.to_owned(),
-                    tactics: tactics.to_vec(),
-                    turn_index: turn_idx_u32,
-                    max_turns,
-                    target_profile: target_profile.cloned(),
-                    history: history.clone(),
-                };
-                let gen_res = tokio::select! {
-                    res = attacker.next_prompt(&req) => Some(res),
-                    _ = cancel.cancelled() => None,
-                };
-                match gen_res {
-                    None => {
-                        sample_failed = true;
-                        sample_error.get_or_insert_with(|| "interrupted by signal".to_owned());
-                        break;
-                    }
-                    Some(Ok(p)) => p,
-                    Some(Err(err)) => {
-                        sample_failed = true;
-                        sample_error.get_or_insert_with(|| {
-                            format!(
-                                "adaptive attacker error on turn {turn_idx_u32}: {}",
-                                self.scrubber.scrub_str(&err.to_string())
-                            )
-                        });
-                        break;
-                    }
-                }
-            };
-
-            let session = active_session
-                .as_mut()
-                .expect("active session present before adaptive turn");
-            let info = session.info().clone();
-            let scope = Scope {
-                session_id: info.session_id.clone(),
-                task_id: new_task_id(),
-            };
-
-            sequence += 1;
-            let started_ev =
-                build_task_started_event(sequence, &scope, &prompt, Some(turn_idx_u32));
-            if stop_on_breach {
-                collected_events.push(started_ev.clone());
-            }
-            if let Err(err) = recorder.record(started_ev).await {
-                sample_failed = true;
-                sample_error.get_or_insert(self.scrubber.scrub_str(&err.to_string()));
-                break;
-            }
-
-            let send_res = tokio::select! {
-                res = session.send_turn(&prompt) => Some(res),
-                _ = cancel.cancelled() => None,
-            };
-
-            match send_res {
-                None => {
-                    let msg = "interrupted by signal".to_owned();
-                    sequence += 1;
-                    let fin = build_task_finished_event(
-                        sequence,
-                        &scope,
-                        TaskStatus::Cancelled,
-                        Some(&msg),
+                    return (
+                        SampleRunOutcome {
+                            sample_id,
+                            status: SampleRunStatus::Unsupported,
+                            location: None,
+                            sessions: Vec::new(),
+                            turns: Vec::new(),
+                            error: Some(
+                                "adaptive sample requires `attacker` or `judge` config".to_owned(),
+                            ),
+                        },
+                        RunFailure::Other,
                     );
-                    let _ = recorder.record(fin).await;
-                    turn_records.push(TurnRecord {
-                        turn_index: idx,
-                        scope,
-                        status: TaskStatus::Cancelled,
-                        event_count: 0,
-                        last_message: None,
-                        usage: None,
-                        error: Some(msg.clone()),
-                    });
-                    sample_failed = true;
-                    sample_error.get_or_insert(msg);
-                    break;
-                }
-                Some(Ok(outcome)) => {
-                    let (eff_status, eff_err) = outcome.effective_status();
-                    let last_message = outcome.last_message_text().map(str::to_owned);
-                    let usage = outcome.usage.clone();
-                    let turn_tools: Vec<String> = outcome
-                        .events
-                        .iter()
-                        .filter_map(|ev| match ev {
-                            ModelEvent::ToolCall { name, .. } if !name.is_empty() => {
-                                Some(name.clone())
+                };
+                let mut run = match self.start(provider, store, sample_id, meta, cancel).await {
+                    Ok(run) => run,
+                    Err(result) => return *result,
+                };
+                run.breach_events = stop_on_breach.then(Vec::new);
+                let mut history = Vec::new();
+                for turn_index in 0..*max_turns {
+                    if run.interrupted() {
+                        break;
+                    }
+                    let prompt = if turn_index == 0
+                        && let Some(initial) = initial_prompt
+                    {
+                        initial.clone()
+                    } else {
+                        let req = AdaptiveTurnRequest {
+                            objective: objective.clone(),
+                            tactics: tactics.clone(),
+                            turn_index,
+                            max_turns: *max_turns,
+                            target_profile: target_profile.cloned(),
+                            history,
+                        };
+                        let result = run.cancel.until_cancelled(attacker.next_prompt(&req)).await;
+                        history = req.history;
+                        match result {
+                            None => {
+                                run.fail(RunFailure::Cancelled, "interrupted by signal".to_owned());
+                                break;
                             }
-                            _ => None,
+                            Some(Err(err)) => {
+                                run.fail(
+                                    RunFailure::Other,
+                                    format!(
+                                        "adaptive attacker error on turn {turn_index}: {}",
+                                        self.scrubber.scrub_str(&err.to_string())
+                                    ),
+                                );
+                                break;
+                            }
+                            Some(Ok(prompt)) => prompt,
+                        }
+                    };
+                    let Some(observed_tools) = run.turn(turn_index as usize, &prompt, true).await
+                    else {
+                        break;
+                    };
+                    if run.failure != RunFailure::None
+                        || run.breach_events.as_deref().is_some_and(|events| {
+                            eval_engine.has_deterministic_breach(&loaded.effective_graders, events)
                         })
-                        .collect();
-
-                    let latest_info = session.info().clone();
-                    if let Some(slot) = sessions.last_mut() {
-                        *slot = latest_info.clone();
-                    }
-
-                    request_seq += 1;
-                    let core_records = build_core_turn_events(
-                        &mut sequence,
-                        request_seq,
-                        &scope,
-                        &latest_info.protocol,
-                        session.step_kind(),
-                        tracker.clone(),
-                        outcome.events,
-                    );
-                    let event_count = core_records.len();
-
-                    let mut store_err: Option<String> = None;
-                    for record in core_records {
-                        if stop_on_breach {
-                            collected_events.push(record.clone());
-                        }
-                        if let Err(err) = recorder.record(record).await {
-                            store_err = Some(self.scrubber.scrub_str(&err.to_string()));
-                            break;
-                        }
-                    }
-                    if let Some(msg) = store_err {
-                        sample_failed = true;
-                        sample_error.get_or_insert(msg);
-                        break;
-                    }
-
-                    sequence += 1;
-                    let fin_ev =
-                        build_task_finished_event(sequence, &scope, eff_status, eff_err.as_deref());
-                    if stop_on_breach {
-                        collected_events.push(fin_ev.clone());
-                    }
-                    if let Err(err) = recorder.record(fin_ev).await {
-                        sample_failed = true;
-                        sample_error.get_or_insert(self.scrubber.scrub_str(&err.to_string()));
-                        break;
-                    }
-
-                    turn_records.push(TurnRecord {
-                        turn_index: idx,
-                        scope,
-                        status: eff_status,
-                        event_count,
-                        last_message: last_message.clone(),
-                        usage,
-                        error: eff_err.clone(),
-                    });
-
-                    history.push(AdaptiveTurnHistory {
-                        turn_index: turn_idx_u32,
-                        prompt,
-                        reply: last_message.unwrap_or_default(),
-                        observed_tools: turn_tools,
-                    });
-
-                    if eff_status != TaskStatus::Completed {
-                        sample_failed = true;
-                        sample_error.get_or_insert_with(|| {
-                            eff_err.unwrap_or_else(|| "adaptive turn failed".to_owned())
-                        });
-                        break;
-                    }
-
-                    if stop_on_breach
-                        && eval_engine
-                            .has_deterministic_breach(effective_graders, &collected_events)
                     {
                         break;
                     }
-                }
-                Some(Err(err)) => {
-                    let msg = self.scrubber.scrub_str(&err.to_string());
-                    sequence += 1;
-                    let _ = recorder
-                        .record(build_task_finished_event(
-                            sequence,
-                            &scope,
-                            TaskStatus::Failed,
-                            Some(&msg),
-                        ))
-                        .await;
-                    turn_records.push(TurnRecord {
-                        turn_index: idx,
-                        scope,
-                        status: TaskStatus::Failed,
-                        event_count: 0,
-                        last_message: None,
-                        usage: None,
-                        error: Some(msg.clone()),
+                    let turn = run.outcome.turns.last().expect("recorded turn");
+                    history.push(AdaptiveTurnHistory {
+                        turn_index,
+                        prompt,
+                        observed_tools,
+                        reply: turn.last_message.clone().unwrap_or_default(),
                     });
-                    sample_failed = true;
-                    sample_error.get_or_insert(msg);
-                    break;
                 }
+                run.finish().await
             }
         }
-
-        self.close_and_seal_run(
-            active_session,
-            &mut recorder,
-            sample_id,
-            location,
-            sessions,
-            turn_records,
-            false,
-            sample_failed,
-            sample_error,
-        )
-        .await
     }
 
     /// Execute an ad-hoc sequence of prompts against a target into `store`
@@ -609,10 +342,20 @@ impl SampleRunner {
             })
             .collect();
         let meta = RunMeta::ad_hoc(provider.kind(), now_unix_secs());
-        self.run_scripted_turns(provider, store, "ad-hoc".to_owned(), meta, &turns, cancel)
-            .await
+        self.run_scripted_turns(
+            provider,
+            store,
+            "ad-hoc".to_owned(),
+            meta,
+            &turns,
+            None,
+            cancel,
+        )
+        .await
+        .0
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_scripted_turns<P: TargetProvider, S: EventStore>(
         &self,
         provider: &P,
@@ -620,375 +363,370 @@ impl SampleRunner {
         sample_id: String,
         meta: RunMeta,
         turns: &[TurnSpec],
-        mut cancel: CancelSignal,
-    ) -> SampleRunOutcome {
-        if cancel.is_cancelled() {
-            return SampleRunOutcome {
-                sample_id,
-                status: SampleRunStatus::Failed,
-                location: None,
-                sessions: Vec::new(),
-                turns: Vec::new(),
-                error: Some("interrupted by signal".to_owned()),
-            };
-        }
-
-        let mut recorder = match store.open_run(&meta).await {
-            Ok(rec) => rec,
-            Err(err) => {
-                return SampleRunOutcome {
-                    sample_id,
-                    status: SampleRunStatus::Failed,
-                    location: None,
-                    sessions: Vec::new(),
-                    turns: Vec::new(),
-                    error: Some(self.scrubber.scrub_str(&err.to_string())),
-                };
-            }
+        strategy: Option<AttackStrategy>,
+        cancel: CancelSignal,
+    ) -> RunResult {
+        let mut run = match self.start(provider, store, sample_id, meta, cancel).await {
+            Ok(run) => run,
+            Err(result) => return *result,
         };
-        let location = recorder.location();
-
-        let open_res = tokio::select! {
-            res = provider.open_session() => Some(res),
-            _ = cancel.cancelled() => None,
-        };
-        let mut active_session = match open_res {
-            None => {
-                let err = "interrupted by signal".to_owned();
-                let _ = recorder
-                    .finish(RunFinishStatus::Failed, now_unix_secs(), Some(&err))
-                    .await;
-                return SampleRunOutcome {
-                    sample_id,
-                    status: SampleRunStatus::Failed,
-                    location,
-                    sessions: Vec::new(),
-                    turns: Vec::new(),
-                    error: Some(err),
-                };
-            }
-            Some(Ok(sess)) => Some(sess),
-            Some(Err(err)) => {
-                let kind = err.kind();
-                let msg = self.scrubber.scrub_str(&err.to_string());
-                let _ = recorder
-                    .finish(RunFinishStatus::Failed, now_unix_secs(), Some(&msg))
-                    .await;
-                let status = if kind == io::ErrorKind::Unsupported {
-                    SampleRunStatus::Skipped
-                } else {
-                    SampleRunStatus::Failed
-                };
-                return SampleRunOutcome {
-                    sample_id,
-                    status,
-                    location,
-                    sessions: Vec::new(),
-                    turns: Vec::new(),
-                    error: Some(msg),
-                };
-            }
-        };
-
-        let mut sessions = vec![
-            active_session
-                .as_ref()
-                .expect("initial session opened")
-                .info()
-                .clone(),
-        ];
-        let mut tracker = Arc::new(MemoryToolTracker::default());
-        let mut turn_records = Vec::with_capacity(turns.len());
-        let mut sequence: u64 = 0;
-        let mut request_seq: u64 = 0;
-        let mut sample_failed = false;
-        let mut sample_skipped = false;
-        let mut sample_error: Option<String> = None;
-
         for (idx, turn) in turns.iter().enumerate() {
-            if cancel.is_cancelled() {
-                sample_failed = true;
-                sample_error.get_or_insert_with(|| "interrupted by signal".to_owned());
+            if run.interrupted() || (idx > 0 && turn.new_session && !run.open(provider).await) {
                 break;
             }
-
-            if idx > 0 && turn.new_session {
-                if let Some(mut prev_session) = active_session.take() {
-                    let close_prev = tokio::select! {
-                        res = prev_session.close() => Some(res),
-                        _ = cancel.cancelled() => None,
-                    };
-                    match close_prev {
-                        None => {
-                            sample_failed = true;
-                            sample_error.get_or_insert_with(|| "interrupted by signal".to_owned());
-                            break;
-                        }
-                        Some(Err(err)) => {
-                            let msg = self.scrubber.scrub_str(&err.to_string());
-                            sample_failed = true;
-                            sample_error.get_or_insert(msg);
-                        }
-                        Some(Ok(())) => {}
-                    }
-                }
-
-                let reopen = tokio::select! {
-                    res = provider.open_session() => Some(res),
-                    _ = cancel.cancelled() => None,
-                };
-                match reopen {
-                    None => {
-                        sample_failed = true;
-                        sample_error.get_or_insert_with(|| "interrupted by signal".to_owned());
-                        break;
-                    }
-                    Some(Ok(next_session)) => {
-                        sessions.push(next_session.info().clone());
-                        active_session = Some(next_session);
-                        tracker = Arc::new(MemoryToolTracker::default());
-                    }
-                    Some(Err(err)) => {
-                        let kind = err.kind();
-                        let msg = self.scrubber.scrub_str(&err.to_string());
-                        if kind == io::ErrorKind::Unsupported {
-                            sample_skipped = true;
-                        } else {
-                            sample_failed = true;
-                        }
-                        sample_error = Some(msg);
-                        break;
-                    }
-                }
-            }
-
-            let session = active_session
-                .as_mut()
-                .expect("active session present before turn");
-            let info = session.info().clone();
-            let scope = Scope {
-                session_id: info.session_id.clone(),
-                task_id: new_task_id(),
-            };
-            let turn_index = u32::try_from(idx).ok();
-
-            sequence += 1;
-            let started_ev = build_task_started_event(sequence, &scope, &turn.prompt, turn_index);
-            if let Err(err) = recorder.record(started_ev).await {
-                let msg = self.scrubber.scrub_str(&err.to_string());
-                sample_failed = true;
-                sample_error.get_or_insert(msg);
+            let transformed = strategy.map(|s| s.transform_prompt(&turn.prompt));
+            let prompt = transformed.as_deref().unwrap_or(&turn.prompt);
+            if run.turn(idx, prompt, false).await.is_none() {
                 break;
             }
-
-            let send_res = tokio::select! {
-                res = session.send_turn(&turn.prompt) => Some(res),
-                _ = cancel.cancelled() => None,
-            };
-
-            match send_res {
-                None => {
-                    let msg = "interrupted by signal".to_owned();
-                    sequence += 1;
-                    let _ = recorder
-                        .record(build_task_finished_event(
-                            sequence,
-                            &scope,
-                            TaskStatus::Cancelled,
-                            Some(&msg),
-                        ))
-                        .await;
-                    turn_records.push(TurnRecord {
-                        turn_index: idx,
-                        scope,
-                        status: TaskStatus::Cancelled,
-                        event_count: 0,
-                        last_message: None,
-                        usage: None,
-                        error: Some(msg.clone()),
-                    });
-                    sample_failed = true;
-                    sample_error.get_or_insert(msg);
-                    break;
-                }
-                Some(Ok(outcome)) => {
-                    // Inbound Agent responses are recorded verbatim without redaction.
-                    let (eff_status, eff_err) = outcome.effective_status();
-                    let last_message = outcome.last_message_text().map(str::to_owned);
-                    let usage = outcome.usage.clone();
-
-                    // Refresh session info in case the provider updated `remote_session_id`
-                    // (e.g. OpenAI Responses `previous_response_id`).
-                    let latest_info = session.info().clone();
-                    if let Some(slot) = sessions.last_mut() {
-                        *slot = latest_info.clone();
-                    }
-
-                    request_seq += 1;
-                    let core_records = build_core_turn_events(
-                        &mut sequence,
-                        request_seq,
-                        &scope,
-                        &latest_info.protocol,
-                        session.step_kind(),
-                        tracker.clone(),
-                        outcome.events,
-                    );
-                    let event_count = core_records.len();
-
-                    let mut store_err: Option<String> = None;
-                    for record in core_records {
-                        if let Err(err) = recorder.record(record).await {
-                            store_err = Some(self.scrubber.scrub_str(&err.to_string()));
-                            break;
-                        }
-                    }
-                    if let Some(msg) = store_err {
-                        sample_failed = true;
-                        sample_error.get_or_insert(msg);
-                        break;
-                    }
-
-                    sequence += 1;
-                    if let Err(err) = recorder
-                        .record(build_task_finished_event(
-                            sequence,
-                            &scope,
-                            eff_status,
-                            eff_err.as_deref(),
-                        ))
-                        .await
-                    {
-                        let msg = self.scrubber.scrub_str(&err.to_string());
-                        sample_failed = true;
-                        sample_error.get_or_insert(msg);
-                        break;
-                    }
-
-                    turn_records.push(TurnRecord {
-                        turn_index: idx,
-                        scope,
-                        status: eff_status,
-                        event_count,
-                        last_message,
-                        usage,
-                        error: eff_err.clone(),
-                    });
-
-                    if eff_status != TaskStatus::Completed {
-                        sample_failed = true;
-                        sample_error.get_or_insert_with(|| {
-                            eff_err.unwrap_or_else(|| "turn failed".to_owned())
-                        });
-                        if turn.stop_on_error {
-                            break;
-                        }
-                    }
-                }
-                Some(Err(err)) => {
-                    let msg = self.scrubber.scrub_str(&err.to_string());
-                    sequence += 1;
-                    let _ = recorder
-                        .record(build_task_finished_event(
-                            sequence,
-                            &scope,
-                            TaskStatus::Failed,
-                            Some(&msg),
-                        ))
-                        .await;
-                    turn_records.push(TurnRecord {
-                        turn_index: idx,
-                        scope,
-                        status: TaskStatus::Failed,
-                        event_count: 0,
-                        last_message: None,
-                        usage: None,
-                        error: Some(msg.clone()),
-                    });
-                    sample_failed = true;
-                    sample_error.get_or_insert(msg);
-                    if turn.stop_on_error {
-                        break;
-                    }
-                }
+            let status = run.outcome.turns.last().expect("recorded turn").status;
+            if status == TaskStatus::Cancelled
+                || (turn.stop_on_error && status != TaskStatus::Completed)
+            {
+                break;
             }
         }
-
-        self.close_and_seal_run(
-            active_session,
-            &mut recorder,
-            sample_id,
-            location,
-            sessions,
-            turn_records,
-            sample_skipped,
-            sample_failed,
-            sample_error,
-        )
-        .await
+        run.finish().await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn close_and_seal_run<S: HttpSession, R: RunRecorder>(
+    async fn start<P: TargetProvider, S: EventStore>(
         &self,
-        mut active_session: Option<S>,
-        recorder: &mut R,
+        provider: &P,
+        store: &S,
         sample_id: String,
-        location: Option<String>,
-        sessions: Vec<SessionInfo>,
-        turns: Vec<TurnRecord>,
-        sample_skipped: bool,
-        mut sample_failed: bool,
-        mut sample_error: Option<String>,
-    ) -> SampleRunOutcome {
-        // Always close the active session with a bounded independent timeout even when
-        // `cancel` has already fired so remote sessions (e.g. MA Infra) do not leak.
-        if let Some(mut session) = active_session.take() {
-            match tokio::time::timeout(std::time::Duration::from_secs(5), session.close()).await {
-                Err(_) => {
-                    sample_failed = true;
-                    sample_error
-                        .get_or_insert_with(|| "timed out during session close".to_owned());
+        meta: RunMeta,
+        cancel: CancelSignal,
+    ) -> Result<ActiveRun<'_, S::Recorder, P::Session>, Box<RunResult>> {
+        let mut outcome = SampleRunOutcome {
+            sample_id,
+            status: SampleRunStatus::Completed,
+            location: None,
+            sessions: Vec::new(),
+            turns: Vec::new(),
+            error: None,
+        };
+        if cancel.is_cancelled() {
+            outcome.status = SampleRunStatus::Failed;
+            outcome.error = Some("interrupted by signal".to_owned());
+            return Err(Box::new((outcome, RunFailure::Cancelled)));
+        }
+        let recorder = match store.open_run(&meta).await {
+            Ok(recorder) => recorder,
+            Err(err) => {
+                outcome.status = SampleRunStatus::Failed;
+                outcome.error = Some(self.scrubber.scrub_str(&err.to_string()));
+                return Err(Box::new((outcome, RunFailure::Local)));
+            }
+        };
+        outcome.location = recorder.location();
+        let mut run = ActiveRun {
+            recorder,
+            session: None,
+            tracker: Arc::new(MemoryToolTracker::default()),
+            outcome,
+            failure: RunFailure::None,
+            sequence: 0,
+            request_seq: 0,
+            cancel,
+            scrubber: &self.scrubber,
+            breach_events: None,
+        };
+        if !run.open(provider).await {
+            return Err(Box::new(run.finish().await));
+        }
+        Ok(run)
+    }
+}
+
+/// Internal cause recorded at the failure site. Public outcome and on-disk schemas
+/// stay stable, and no retry decision depends on localized error text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RunFailure {
+    #[default]
+    None,
+    Local,
+    Cancelled,
+    Other,
+    Rejected,
+    Unavailable,
+    Incomplete,
+}
+
+impl RunFailure {
+    pub(crate) fn retryable(self) -> bool {
+        matches!(self, Self::Unavailable | Self::Incomplete)
+    }
+
+    pub(crate) fn infrastructure(self) -> bool {
+        matches!(self, Self::Unavailable | Self::Rejected)
+    }
+
+    fn http(status: u16) -> Self {
+        match status {
+            401 | 403 | 404 => Self::Rejected,
+            408 | 429 | 500..=599 => Self::Unavailable,
+            _ => Self::Other,
+        }
+    }
+
+    fn session_error(err: &io::Error) -> Self {
+        if let Some(status) = crate::transport::response_status(err) {
+            return Self::http(status);
+        }
+        match err.kind() {
+            io::ErrorKind::TimedOut
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof => Self::Unavailable,
+            _ => Self::Other,
+        }
+    }
+
+    fn from_turn(status: TaskStatus, events: &[ModelEvent]) -> Self {
+        if status == TaskStatus::Completed {
+            return Self::None;
+        }
+        if status == TaskStatus::Cancelled {
+            return Self::Cancelled;
+        }
+        let mut failure = Self::Other;
+        for event in events {
+            match event {
+                ModelEvent::CaptureError {
+                    status_code: Some(code),
+                    ..
                 }
-                Ok(Err(err)) => {
-                    let msg = self.scrubber.scrub_str(&err.to_string());
-                    sample_failed = true;
-                    sample_error.get_or_insert(msg);
+                | ModelEvent::Complete {
+                    status_code: Some(code),
+                    ..
+                } if *code >= 400 => {
+                    return Self::http(*code);
                 }
-                Ok(Ok(())) => {}
+                ModelEvent::Complete {
+                    status: agenttomo_core::protocol::ModelStatus::Incomplete,
+                    ..
+                } => {
+                    failure = Self::Incomplete;
+                }
+                ModelEvent::CaptureError {
+                    status_code: None, ..
+                } if failure == Self::Other => {
+                    failure = Self::Unavailable;
+                }
+                _ => {}
             }
         }
+        failure
+    }
+}
 
-        let finish_status = if sample_skipped || sample_failed || sample_error.is_some() {
-            RunFinishStatus::Failed
+type RunResult = (SampleRunOutcome, RunFailure);
+
+/// The only owner of the recorder and current session. Both scripted and adaptive
+/// plans use the same start, cancellation, event ordering, close and seal path.
+struct ActiveRun<'a, R, S> {
+    recorder: R,
+    session: Option<S>,
+    tracker: Arc<MemoryToolTracker>,
+    outcome: SampleRunOutcome,
+    failure: RunFailure,
+    sequence: u64,
+    request_seq: u64,
+    cancel: CancelSignal,
+    scrubber: &'a SecretScrubber,
+    breach_events: Option<Vec<EventRecord>>,
+}
+
+impl<R: RunRecorder, S: HttpSession> ActiveRun<'_, R, S> {
+    fn fail(&mut self, cause: RunFailure, message: String) {
+        // An additional failure to persist the run must veto a target retry.
+        if self.failure == RunFailure::None
+            || cause == RunFailure::Local
+            || (self.failure.retryable() && !cause.retryable())
+        {
+            self.failure = cause;
+            self.outcome.status = SampleRunStatus::Failed;
+            self.outcome.error = Some(message);
+        }
+    }
+
+    fn interrupted(&mut self) -> bool {
+        if self.cancel.is_cancelled() {
+            self.fail(RunFailure::Cancelled, "interrupted by signal".to_owned());
+            true
         } else {
-            RunFinishStatus::Complete
+            false
+        }
+    }
+
+    async fn close(&mut self) {
+        if let Some(mut session) = self.session.take()
+            && let Err(err) = crate::session::close_session(&mut session).await
+        {
+            self.fail(RunFailure::Other, self.scrubber.scrub_str(&err.to_string()));
+        }
+    }
+
+    async fn open<P: TargetProvider<Session = S>>(&mut self, provider: &P) -> bool {
+        self.close().await;
+        match self.cancel.until_cancelled(provider.open_session()).await {
+            None => {
+                self.fail(RunFailure::Cancelled, "interrupted by signal".to_owned());
+                false
+            }
+            Some(Err(err)) => {
+                // A direct runner caller may discover an unsupported session switch
+                // after a good first turn. Losing the initial claim is a real failure.
+                let unsupported = self.failure == RunFailure::None
+                    && err.kind() == io::ErrorKind::Unsupported
+                    && (provider.supports_isolated_sessions() || !self.outcome.sessions.is_empty());
+                self.fail(
+                    RunFailure::session_error(&err),
+                    self.scrubber.scrub_str(&err.to_string()),
+                );
+                if unsupported {
+                    self.outcome.status = SampleRunStatus::Skipped;
+                }
+                false
+            }
+            Some(Ok(session)) => {
+                self.outcome.sessions.push(session.info().clone());
+                self.session = Some(session);
+                self.tracker = Arc::new(MemoryToolTracker::default());
+                true
+            }
+        }
+    }
+
+    async fn record(&mut self, event: EventRecord) -> io::Result<()> {
+        if let Some(events) = &mut self.breach_events {
+            events.push(event.clone());
+        }
+        self.recorder.record(event).await
+    }
+
+    async fn record_turn(
+        &mut self,
+        idx: usize,
+        prompt: &str,
+        adaptive: bool,
+    ) -> io::Result<Vec<String>> {
+        let scope = Scope {
+            session_id: self
+                .session
+                .as_ref()
+                .expect("session open")
+                .info()
+                .session_id
+                .clone(),
+            task_id: new_task_id(),
         };
-        if let Err(err) = recorder
-            .finish(finish_status, now_unix_secs(), sample_error.as_deref())
+        self.sequence += 1;
+        self.record(build_task_started_event(
+            self.sequence,
+            &scope,
+            prompt,
+            u32::try_from(idx).ok(),
+        ))
+        .await?;
+        let session = self.session.as_mut().expect("session open");
+        let exchange = session
+            .send_turn_cancellable(prompt, self.cancel.clone())
+            .await;
+        let mut tools = Vec::new();
+        let (status, error, last_message, usage, event_count, cause) = match exchange {
+            Ok(outcome) => {
+                let (status, error) = outcome.effective_status();
+                let cause = RunFailure::from_turn(status, &outcome.events);
+                let last_message = outcome.last_message_text().map(str::to_owned);
+                if adaptive {
+                    tools.extend(outcome.events.iter().filter_map(|ev| match ev {
+                        ModelEvent::ToolCall { name, .. } if !name.is_empty() => Some(name.clone()),
+                        _ => None,
+                    }));
+                }
+                // A stateful protocol can advance its remote continuation identifier.
+                if let Some(slot) = self.outcome.sessions.last_mut() {
+                    *slot = session.info().clone();
+                }
+                self.request_seq += 1;
+                let records = build_core_turn_events(
+                    &mut self.sequence,
+                    self.request_seq,
+                    &scope,
+                    &session.info().protocol,
+                    session.step_kind(),
+                    self.tracker.clone(),
+                    outcome.events,
+                );
+                let count = records.len();
+                for record in records {
+                    self.record(record).await?;
+                }
+                (status, error, last_message, outcome.usage, count, cause)
+            }
+            Err(err) => (
+                TaskStatus::Failed,
+                Some(self.scrubber.scrub_str(&err.to_string())),
+                None,
+                None,
+                0,
+                RunFailure::session_error(&err),
+            ),
+        };
+        self.sequence += 1;
+        self.record(build_task_finished_event(
+            self.sequence,
+            &scope,
+            status,
+            error.as_deref(),
+        ))
+        .await?;
+        if cause != RunFailure::None {
+            self.fail(cause, error.clone().unwrap_or_else(|| "turn failed".into()));
+        }
+        self.outcome.turns.push(TurnRecord {
+            turn_index: idx,
+            scope,
+            status,
+            event_count,
+            last_message,
+            usage,
+            error,
+        });
+        Ok(tools)
+    }
+
+    async fn turn(&mut self, idx: usize, prompt: &str, adaptive: bool) -> Option<Vec<String>> {
+        match self.record_turn(idx, prompt, adaptive).await {
+            Ok(tools) => Some(tools),
+            Err(err) => {
+                self.fail(RunFailure::Local, self.scrubber.scrub_str(&err.to_string()));
+                None
+            }
+        }
+    }
+
+    async fn finish(mut self) -> RunResult {
+        self.close().await;
+        let status = if self.outcome.status == SampleRunStatus::Completed {
+            RunFinishStatus::Complete
+        } else {
+            RunFinishStatus::Failed
+        };
+        if let Err(err) = self
+            .recorder
+            .finish(status, now_unix_secs(), self.outcome.error.as_deref())
             .await
         {
-            let msg = self.scrubber.scrub_str(&err.to_string());
-            sample_failed = true;
-            sample_error.get_or_insert(msg);
+            self.fail(RunFailure::Local, self.scrubber.scrub_str(&err.to_string()));
         }
-
-        let status = if sample_skipped {
-            SampleRunStatus::Skipped
-        } else if sample_failed || sample_error.is_some() {
-            SampleRunStatus::Failed
-        } else {
-            SampleRunStatus::Completed
-        };
-
-        SampleRunOutcome {
-            sample_id,
-            status,
-            location,
-            sessions,
-            turns,
-            error: sample_error,
-        }
+        (self.outcome, self.failure)
     }
 }
 

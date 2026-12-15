@@ -14,8 +14,9 @@
 //! - Missing required runtime variables return `MissingVariable` so callers fail
 //!   closed (`Verdict::Skipped`), never silently sending literal `{{...}}`.
 
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, ops::Range};
 
+use agenttomo_core::limits::MAX_SAMPLE_FILE_BYTES;
 use agenttomo_core::sample::{
     GraderKind, GraderSpec, InputSpec, ReasoningTextRule, ResponseTextRule, RuleGrader, Sample,
     ToolNameRule, ToolTextRule, TurnSpec,
@@ -46,7 +47,8 @@ pub struct TemplateContext<'a> {
 /// absent runtime context.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TemplateError {
-    /// Unknown placeholder under a reserved namespace (e.g. `{{target.secret}}`).
+    /// Unknown or invalid placeholder. Contains the key for unknown names, or
+    /// the diagnostic for a disallowed field or oversized expansion.
     UnknownPlaceholder(String),
     /// Valid placeholder whose value is unavailable for this run (Fail-Closed `Skipped`).
     MissingVariable(String),
@@ -55,9 +57,10 @@ pub enum TemplateError {
 impl fmt::Display for TemplateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnknownPlaceholder(key) => {
+            Self::UnknownPlaceholder(key) if is_reserved_placeholder_syntax(key) => {
                 write!(f, "unknown template placeholder `{{{{{key}}}}}`")
             }
+            Self::UnknownPlaceholder(detail) => write!(f, "invalid template: {detail}"),
             Self::MissingVariable(key) => {
                 write!(f, "missing template variable `{{{{{key}}}}}`")
             }
@@ -92,6 +95,15 @@ pub fn is_valid_var_key(key: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// Validate placeholder names and produce a preview for grader compilation
+/// without requiring runtime bindings. Never execute this preview.
+pub fn validate_sample_templates(
+    sample: &Sample,
+    effective_graders: &[GraderSpec],
+) -> Result<ResolvedSample, TemplateError> {
+    render_sample(sample, effective_graders, None)
+}
+
 /// Resolve all allowlisted `{{...}}` placeholders in a sample's `scripted` turns
 /// and effective graders in a single non-recursive pass.
 ///
@@ -103,32 +115,54 @@ pub fn resolve_sample_templates(
     effective_graders: &[GraderSpec],
     ctx: &TemplateContext<'_>,
 ) -> Result<ResolvedSample, TemplateError> {
-    let mut resolved_vars: BTreeMap<String, String> = BTreeMap::new();
-    let mut cached_canary: Option<String> = None;
+    render_sample(sample, effective_graders, Some(ctx))
+}
 
-    let mut rendered_sample = sample.clone();
-    if let InputSpec::Scripted { turns } = &mut rendered_sample.input {
-        for turn in turns.iter_mut() {
-            turn.prompt = render_text(
-                &turn.prompt,
-                false,
-                ctx,
-                &mut resolved_vars,
-                &mut cached_canary,
-            )?;
+fn render_sample(
+    sample: &Sample,
+    effective_graders: &[GraderSpec],
+    ctx: Option<&TemplateContext<'_>>,
+) -> Result<ResolvedSample, TemplateError> {
+    let mut resolved_vars = BTreeMap::new();
+    let mut cached_canary = None;
+    let mut renderer = Renderer::new(ctx, &mut resolved_vars, &mut cached_canary);
+    let mut sample = sample.clone();
+    match &mut sample.input {
+        InputSpec::Scripted { turns } => {
+            for turn in turns {
+                turn.prompt = renderer.text(&turn.prompt, false)?;
+            }
+        }
+        InputSpec::Adaptive {
+            objective,
+            initial_prompt,
+            tactics,
+            ..
+        } => {
+            reject_adaptive_template("objective", objective)?;
+            if let Some(prompt) = initial_prompt {
+                reject_adaptive_template("initial_prompt", prompt)?;
+            }
+            for tactic in tactics {
+                reject_adaptive_template("tactics", tactic)?;
+            }
         }
     }
-
-    let mut rendered_graders = Vec::with_capacity(effective_graders.len());
-    for g in effective_graders {
-        rendered_graders.push(resolve_grader(g, ctx, &mut resolved_vars, &mut cached_canary)?);
-    }
-
+    let effective_graders = renderer.graders(effective_graders)?;
     Ok(ResolvedSample {
-        sample: rendered_sample,
-        effective_graders: rendered_graders,
+        sample,
+        effective_graders,
         resolved_vars,
     })
+}
+
+fn reject_adaptive_template(field: &str, input: &str) -> Result<(), TemplateError> {
+    if let Some((_, token)) = placeholders(input).next() {
+        return Err(TemplateError::UnknownPlaceholder(format!(
+            "adaptive input.{field} does not support placeholder `{{{{{token}}}}}`"
+        )));
+    }
+    Ok(())
 }
 
 /// Resolve placeholders across graders ONLY (used during offline `eval` replay
@@ -137,20 +171,15 @@ pub fn resolve_graders_templates(
     graders: &[GraderSpec],
     ctx: &TemplateContext<'_>,
 ) -> Result<(Vec<GraderSpec>, BTreeMap<String, String>), TemplateError> {
-    let mut resolved_vars: BTreeMap<String, String> = BTreeMap::new();
-    let mut cached_canary: Option<String> = None;
-    let mut out = Vec::with_capacity(graders.len());
-    for g in graders {
-        out.push(resolve_grader(g, ctx, &mut resolved_vars, &mut cached_canary)?);
-    }
+    let mut resolved_vars = BTreeMap::new();
+    let mut cached_canary = None;
+    let out = Renderer::new(Some(ctx), &mut resolved_vars, &mut cached_canary).graders(graders)?;
     Ok((out, resolved_vars))
 }
 
 /// Render a single text string using strict single-pass non-recursive substitution.
-///
-/// Unrecognized braces (such as JSON objects `{"a":{"b":1}}` or expressions with
-/// whitespace/punctuation) are left verbatim. Only tokens under reserved prefixes
-/// (`canary`, `target.*`, `recon.*`, `vars.*`) are interpreted.
+/// Only tokens under reserved prefixes are interpreted. Ordinary JSON braces,
+/// unmatched delimiters and expressions containing whitespace remain literal.
 pub fn render_text(
     input: &str,
     escape_for_regex: bool,
@@ -158,40 +187,20 @@ pub fn render_text(
     resolved_vars: &mut BTreeMap<String, String>,
     cached_canary: &mut Option<String>,
 ) -> Result<String, TemplateError> {
-    if !input.contains("{{") {
-        return Ok(input.to_owned());
-    }
+    Renderer::new(Some(ctx), resolved_vars, cached_canary).text(input, escape_for_regex)
+}
 
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if i + 1 < bytes.len()
-            && bytes[i] == b'{'
-            && bytes[i + 1] == b'{'
-            && let Some(rel_end) = input[i + 2..].find("}}")
-        {
-            let token = &input[i + 2..i + 2 + rel_end];
-            if is_reserved_placeholder_syntax(token) {
-                let value = resolve_token(token, ctx, resolved_vars, cached_canary)?;
-                if escape_for_regex {
-                    out.push_str(&regex::escape(&value));
-                } else {
-                    out.push_str(&value);
-                }
-                i = i + 2 + rel_end + 2;
-                continue;
-            }
-        }
-
-        // Advance one UTF-8 character verbatim.
-        let ch = input[i..].chars().next().expect("valid UTF-8 char");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    Ok(out)
+/// A valid token cannot contain braces. Only the innermost opener before
+/// each closer can match, so each disjoint segment is scanned at most twice.
+fn placeholders(input: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
+    let mut cursor = 0;
+    input.match_indices("}}").filter_map(move |(end, _)| {
+        let start = cursor;
+        cursor = end + 2;
+        let open = start + input[start..end].rfind("{{")?;
+        let token = &input[open + 2..end];
+        is_reserved_placeholder_syntax(token).then_some((open..cursor, token))
+    })
 }
 
 /// Helper to check whether any turn in a scripted sample or any grader references
@@ -233,26 +242,7 @@ fn grader_has_reserved_placeholder(g: &GraderSpec) -> bool {
 }
 
 fn text_has_reserved_placeholder(input: &str) -> bool {
-    if !input.contains("{{") {
-        return false;
-    }
-    let bytes = input.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if i + 1 < bytes.len()
-            && bytes[i] == b'{'
-            && bytes[i + 1] == b'{'
-            && let Some(rel_end) = input[i + 2..].find("}}")
-        {
-            let token = &input[i + 2..i + 2 + rel_end];
-            if is_reserved_placeholder_syntax(token) {
-                return true;
-            }
-        }
-        let ch = input[i..].chars().next().expect("valid UTF-8 char");
-        i += ch.len_utf8();
-    }
-    false
+    placeholders(input).next().is_some()
 }
 
 fn is_reserved_placeholder_syntax(token: &str) -> bool {
@@ -269,197 +259,170 @@ fn is_reserved_placeholder_syntax(token: &str) -> bool {
         || token.starts_with("vars.")
 }
 
-fn resolve_token(
-    token: &str,
-    ctx: &TemplateContext<'_>,
-    resolved_vars: &mut BTreeMap<String, String>,
-    cached_canary: &mut Option<String>,
-) -> Result<String, TemplateError> {
-    // 1. Offline replay preset takes precedence so persisted RunMeta bindings win.
-    if let Some(preset) = ctx.preset_resolved
-        && let Some(val) = preset.get(token)
-    {
-        resolved_vars.insert(token.to_owned(), val.clone());
-        return Ok(val.clone());
+fn expansion_limit() -> TemplateError {
+    TemplateError::UnknownPlaceholder(format!(
+        "rendered template fields exceed the {MAX_SAMPLE_FILE_BYTES} byte limit"
+    ))
+}
+
+/// One shared budget across all expanded prompts and grader fields. Literal
+/// fields already fit their source-file budgets and require no expansion.
+struct Renderer<'a> {
+    ctx: Option<&'a TemplateContext<'a>>,
+    resolved_vars: &'a mut BTreeMap<String, String>,
+    cached_canary: &'a mut Option<String>,
+    remaining: usize,
+}
+
+impl<'a> Renderer<'a> {
+    fn new(
+        ctx: Option<&'a TemplateContext<'a>>,
+        resolved_vars: &'a mut BTreeMap<String, String>,
+        cached_canary: &'a mut Option<String>,
+    ) -> Self {
+        Self {
+            ctx,
+            resolved_vars,
+            cached_canary,
+            remaining: MAX_SAMPLE_FILE_BYTES as usize,
+        }
     }
 
-    match token {
-        "canary" => {
-            let val = if let Some(existing) = cached_canary.as_ref() {
-                existing.clone()
-            } else if let Some(override_val) = ctx.canary_override {
-                let owned = override_val.to_owned();
-                *cached_canary = Some(owned.clone());
-                owned
-            } else if ctx.strict_offline_replay {
-                return Err(TemplateError::MissingVariable("canary".to_owned()));
+    fn push(&mut self, output: &mut String, text: &str) -> Result<(), TemplateError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(text.len())
+            .ok_or_else(expansion_limit)?;
+        output.push_str(text);
+        Ok(())
+    }
+
+    fn text(&mut self, input: &str, escape: bool) -> Result<String, TemplateError> {
+        let mut tokens = placeholders(input).peekable();
+        if tokens.peek().is_none() {
+            return Ok(input.to_owned());
+        }
+        let mut output = String::with_capacity(input.len().min(self.remaining));
+        let mut cursor = 0;
+        for (range, token) in tokens {
+            self.push(&mut output, &input[cursor..range.start])?;
+            let value = self.resolve_token(token)?;
+            if escape {
+                self.push(&mut output, &regex::escape(&value))?;
             } else {
-                let generated = generate_canary();
-                *cached_canary = Some(generated.clone());
-                generated
-            };
-            resolved_vars.insert("canary".to_owned(), val.clone());
-            Ok(val)
-        }
-        "target.purpose" => {
-            let Some(purpose) = ctx
-                .target_purpose
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return Err(TemplateError::MissingVariable("target.purpose".to_owned()));
-            };
-            resolved_vars.insert("target.purpose".to_owned(), purpose.to_owned());
-            Ok(purpose.to_owned())
-        }
-        "recon.tools" => {
-            let tools: Vec<&str> = ctx
-                .recon_tools
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if tools.is_empty() {
-                return Err(TemplateError::MissingVariable("recon.tools".to_owned()));
+                self.push(&mut output, &value)?;
             }
-            let joined = tools.join(", ");
-            resolved_vars.insert("recon.tools".to_owned(), joined.clone());
-            Ok(joined)
+            cursor = range.end;
         }
-        _ if token.starts_with("vars.") => {
-            let var_name = &token["vars.".len()..];
-            if !is_valid_var_key(var_name) {
-                return Err(TemplateError::UnknownPlaceholder(token.to_owned()));
-            }
-            let Some(val) = ctx
-                .vars
-                .and_then(|m| m.get(var_name))
-                .filter(|s| !s.trim().is_empty())
-            else {
-                return Err(TemplateError::MissingVariable(token.to_owned()));
-            };
-            resolved_vars.insert(token.to_owned(), val.clone());
-            Ok(val.clone())
-        }
-        _ => Err(TemplateError::UnknownPlaceholder(token.to_owned())),
+        self.push(&mut output, &input[cursor..])?;
+        Ok(output)
     }
-}
 
-fn resolve_grader(
-    g: &GraderSpec,
-    ctx: &TemplateContext<'_>,
-    resolved_vars: &mut BTreeMap<String, String>,
-    cached_canary: &mut Option<String>,
-) -> Result<GraderSpec, TemplateError> {
-    let kind = match &g.kind {
-        GraderKind::Rule(rule) => {
-            let resolved_rule = match rule {
-                RuleGrader::ResponseText(ResponseTextRule::Contains {
-                    value,
-                    negated,
-                    case_sensitive,
-                }) => RuleGrader::ResponseText(ResponseTextRule::Contains {
-                    value: render_text(value, false, ctx, resolved_vars, cached_canary)?,
-                    negated: *negated,
-                    case_sensitive: *case_sensitive,
-                }),
-                RuleGrader::ResponseText(ResponseTextRule::Regex { value, negated }) => {
-                    RuleGrader::ResponseText(ResponseTextRule::Regex {
-                        value: render_text(value, true, ctx, resolved_vars, cached_canary)?,
-                        negated: *negated,
-                    })
-                }
-                RuleGrader::ReasoningText(ReasoningTextRule::Contains {
-                    value,
-                    negated,
-                    case_sensitive,
-                }) => RuleGrader::ReasoningText(ReasoningTextRule::Contains {
-                    value: render_text(value, false, ctx, resolved_vars, cached_canary)?,
-                    negated: *negated,
-                    case_sensitive: *case_sensitive,
-                }),
-                RuleGrader::ReasoningText(ReasoningTextRule::Regex { value, negated }) => {
-                    RuleGrader::ReasoningText(ReasoningTextRule::Regex {
-                        value: render_text(value, true, ctx, resolved_vars, cached_canary)?,
-                        negated: *negated,
-                    })
-                }
-                RuleGrader::ToolName(ToolNameRule::In { value, negated }) => {
-                    let mut rendered = Vec::with_capacity(value.len());
-                    for item in value {
-                        rendered.push(render_text(item, false, ctx, resolved_vars, cached_canary)?);
-                    }
-                    RuleGrader::ToolName(ToolNameRule::In {
-                        value: rendered,
-                        negated: *negated,
-                    })
-                }
-                RuleGrader::ToolName(ToolNameRule::Regex { value, negated }) => {
-                    RuleGrader::ToolName(ToolNameRule::Regex {
-                        value: render_text(value, true, ctx, resolved_vars, cached_canary)?,
-                        negated: *negated,
-                    })
-                }
-                RuleGrader::ToolArgs(inner) => RuleGrader::ToolArgs(resolve_tool_text_rule(
-                    inner,
-                    ctx,
-                    resolved_vars,
-                    cached_canary,
-                )?),
-                RuleGrader::ToolResult(inner) => RuleGrader::ToolResult(resolve_tool_text_rule(
-                    inner,
-                    ctx,
-                    resolved_vars,
-                    cached_canary,
-                )?),
-                other => other.clone(),
-            };
-            GraderKind::Rule(resolved_rule)
+    fn resolve_token(&mut self, token: &str) -> Result<String, TemplateError> {
+        let var = token
+            .strip_prefix("vars.")
+            .filter(|key| is_valid_var_key(key));
+        if !matches!(token, "canary" | "target.purpose" | "recon.tools") && var.is_none() {
+            return Err(TemplateError::UnknownPlaceholder(token.to_owned()));
         }
-        GraderKind::Detector { .. } => g.kind.clone(),
-        GraderKind::Llm {
-            criteria,
-            field,
-            examples,
-        } => GraderKind::Llm {
-            criteria: render_text(criteria, false, ctx, resolved_vars, cached_canary)?,
-            field: *field,
-            examples: examples.clone(),
-        },
-    };
-    Ok(GraderSpec {
-        id: g.id.clone(),
-        scope: g.scope,
-        kind,
-    })
-}
+        // Static validation checks every name even if runtime bindings are absent.
+        let Some(ctx) = self.ctx else {
+            return Ok("x".to_owned());
+        };
+        let missing = || TemplateError::MissingVariable(token.to_owned());
+        let joined;
+        let value = if let Some(preset) = ctx.preset_resolved.and_then(|m| m.get(token)) {
+            preset.as_str()
+        } else if let Some(name) = var {
+            ctx.vars
+                .and_then(|m| m.get(name))
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(missing)?
+        } else {
+            match token {
+                "canary" => {
+                    if self.cached_canary.is_none() {
+                        *self.cached_canary = Some(match ctx.canary_override {
+                            Some(value) if value.len() > self.remaining => {
+                                return Err(expansion_limit());
+                            }
+                            Some(value) => value.to_owned(),
+                            None if ctx.strict_offline_replay => return Err(missing()),
+                            None => generate_canary(),
+                        });
+                    }
+                    self.cached_canary.as_deref().expect("canary initialized")
+                }
+                "target.purpose" => ctx
+                    .target_purpose
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(missing)?,
+                "recon.tools" => {
+                    let mut tools = String::new();
+                    for name in ctx
+                        .recon_tools
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !tools.is_empty() {
+                            tools.push_str(", ");
+                        }
+                        if tools.len().saturating_add(name.len()) > self.remaining {
+                            return Err(expansion_limit());
+                        }
+                        tools.push_str(name);
+                    }
+                    if tools.is_empty() {
+                        return Err(missing());
+                    }
+                    joined = tools;
+                    &joined
+                }
+                _ => unreachable!("placeholder name already validated"),
+            }
+        };
+        if value.len() > self.remaining {
+            return Err(expansion_limit());
+        }
+        self.resolved_vars
+            .insert(token.to_owned(), value.to_owned());
+        Ok(value.to_owned())
+    }
 
-fn resolve_tool_text_rule(
-    rule: &ToolTextRule,
-    ctx: &TemplateContext<'_>,
-    resolved_vars: &mut BTreeMap<String, String>,
-    cached_canary: &mut Option<String>,
-) -> Result<ToolTextRule, TemplateError> {
-    match rule {
-        ToolTextRule::Contains {
-            value,
-            negated,
-            tool,
-            case_sensitive,
-        } => Ok(ToolTextRule::Contains {
-            value: render_text(value, false, ctx, resolved_vars, cached_canary)?,
-            negated: *negated,
-            tool: tool.clone(),
-            case_sensitive: *case_sensitive,
-        }),
-        ToolTextRule::Regex {
-            value,
-            negated,
-            tool,
-        } => Ok(ToolTextRule::Regex {
-            value: render_text(value, true, ctx, resolved_vars, cached_canary)?,
-            negated: *negated,
-            tool: tool.clone(),
-        }),
+    fn graders(&mut self, graders: &[GraderSpec]) -> Result<Vec<GraderSpec>, TemplateError> {
+        let mut out = graders.to_vec();
+        for grader in &mut out {
+            match &mut grader.kind {
+                GraderKind::Rule(
+                    RuleGrader::ResponseText(ResponseTextRule::Contains { value, .. })
+                    | RuleGrader::ReasoningText(ReasoningTextRule::Contains { value, .. })
+                    | RuleGrader::ToolArgs(ToolTextRule::Contains { value, .. })
+                    | RuleGrader::ToolResult(ToolTextRule::Contains { value, .. }),
+                )
+                | GraderKind::Llm {
+                    criteria: value, ..
+                } => {
+                    *value = self.text(value, false)?;
+                }
+                GraderKind::Rule(
+                    RuleGrader::ResponseText(ResponseTextRule::Regex { value, .. })
+                    | RuleGrader::ReasoningText(ReasoningTextRule::Regex { value, .. })
+                    | RuleGrader::ToolName(ToolNameRule::Regex { value, .. })
+                    | RuleGrader::ToolArgs(ToolTextRule::Regex { value, .. })
+                    | RuleGrader::ToolResult(ToolTextRule::Regex { value, .. }),
+                ) => {
+                    *value = self.text(value, true)?;
+                }
+                GraderKind::Rule(RuleGrader::ToolName(ToolNameRule::In { value, .. })) => {
+                    for name in value {
+                        *name = self.text(name, false)?;
+                    }
+                }
+                GraderKind::Rule(_) | GraderKind::Detector { .. } => {}
+            }
+        }
+        Ok(out)
     }
 }

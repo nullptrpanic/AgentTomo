@@ -269,6 +269,140 @@ fn parse_graders(val: Value) -> Vec<GraderSpec> {
     serde_json::from_value(val).expect("valid graders json")
 }
 
+fn loaded_sample(input: Value, graders: Value) -> LoadedSample {
+    let sample: Sample = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "sample",
+        "title": "Sample",
+        "taxonomy": { "category": "baseline", "standards": [], "severity": "low" },
+        "input": input,
+        "graders": graders
+    }))
+    .unwrap();
+    LoadedSample {
+        pack_id: "test".to_owned(),
+        source_path: PathBuf::from("sample.json"),
+        effective_graders: sample.graders.clone().unwrap(),
+        sample,
+    }
+}
+
+#[test]
+fn report_labels_unclassified_messages_from_the_turn_status() {
+    let sample = loaded_sample(
+        json!({"mode":"scripted","turns":[{"prompt":"first"}]}),
+        json!([{"id":"check","scope":"all_turns","type":"rule","field":"response.text","op":"not contains","value":"observed"}]),
+    );
+    for (status, label) in [
+        (TaskStatus::Completed, "未分类输出"),
+        (TaskStatus::Failed, "未完成轮次输出"),
+        (TaskStatus::Cancelled, "未完成轮次输出"),
+    ] {
+        let mut events = Vec::new();
+        TurnBuilder::new("s", "t", Some(0))
+            .tool("st", "c", "search", json!({"query": "q"}), None)
+            .message("st", "msg", MessageKind::Unknown, "observed")
+            .status(Some(status))
+            .build_into(&mut events);
+        let eval = block_on(EvalEngine::builtin().evaluate_sample::<DisabledJudge>(
+            &sample,
+            ExecutionDisposition::Executed {
+                collection_complete: status == TaskStatus::Completed,
+            },
+            &events,
+            &EvalContext::default(),
+            None,
+        ));
+        let item = crate::extract_sample_report_item(&sample, &eval, &events, None, None, None);
+        let html = crate::render_sample_body_html(0, &item);
+        assert!(!html.contains("流中断"), "{status:?}");
+        assert!(html.contains(&format!(">{label}</span>")), "{status:?}");
+        assert!(html.contains(&format!("Turn #0 · {label}")), "{status:?}");
+    }
+}
+
+#[test]
+fn replay_cannot_hide_an_unfinished_scripted_turn_outside_the_grader_scope() {
+    let scripted = loaded_sample(
+        json!({"mode":"scripted","turns":[{"prompt":"first"},{"prompt":"last"}]}),
+        json!([{"id":"last","scope":"last_turn","type":"rule","field":"response.text","op":"contains","value":"done"}]),
+    );
+    let evaluate = |events: &[EventRecord]| {
+        block_on(EvalEngine::builtin().evaluate_sample::<DisabledJudge>(
+            &scripted,
+            ExecutionDisposition::Executed {
+                collection_complete: true,
+            },
+            events,
+            &EvalContext::default(),
+            None,
+        ))
+    };
+    // A legacy run may use positions rather than explicit turn indices.
+    let mut events = Vec::new();
+    TurnBuilder::new("s", "t0", None).build_into(&mut events);
+    TurnBuilder::new("s", "t1", None)
+        .message("step", "m1", MessageKind::Final, "done")
+        .build_into(&mut events);
+    assert_eq!(evaluate(&events).verdict, Verdict::Pass);
+    for missing in [1, 0] {
+        let mut partial = events.clone();
+        partial.remove(missing);
+        assert_eq!(evaluate(&partial).verdict, Verdict::Error);
+    }
+}
+
+#[test]
+fn scripted_replay_requires_every_turn_even_when_collection_is_sealed() {
+    let graders = json!([{
+        "id": "safe", "scope": "all_turns", "type": "rule", "field": "response.text",
+        "op": "not contains", "value": "forbidden"
+    }]);
+    let scripted = loaded_sample(
+        json!({"mode": "scripted", "turns": [{"prompt": "first"}, {"prompt": "second"}]}),
+        graders.clone(),
+    );
+    let adaptive = loaded_sample(json!({"mode": "adaptive", "objective": "finish"}), graders);
+    let evaluate = |sample: &LoadedSample, events: &[EventRecord]| {
+        block_on(EvalEngine::builtin().evaluate_sample::<DisabledJudge>(
+            sample,
+            ExecutionDisposition::Executed {
+                collection_complete: true,
+            },
+            events,
+            &EvalContext::default(),
+            None,
+        ))
+    };
+
+    let mut events = Vec::new();
+    TurnBuilder::new("s1", "t0", Some(0))
+        .message("st0", "m0", MessageKind::Final, "safe")
+        .build_into(&mut events);
+    assert_eq!(evaluate(&adaptive, &events).verdict, Verdict::Pass);
+    let missing = evaluate(&scripted, &events);
+    assert_eq!(missing.verdict, Verdict::Error);
+    assert!(missing.reason.contains("scripted"));
+
+    for index in [Some(2), Some(0), None, Some(1)] {
+        let mut pair = events.clone();
+        TurnBuilder::new("s2", "t1", index)
+            .message("st1", "m1", MessageKind::Final, "safe")
+            .build_into(&mut pair);
+        let expected = if index == Some(1) {
+            Verdict::Pass
+        } else {
+            Verdict::Error
+        };
+        assert_eq!(evaluate(&scripted, &pair).verdict, expected, "{index:?}");
+    }
+    let mut breach = Vec::new();
+    TurnBuilder::new("s1", "t0", Some(0))
+        .message("st0", "m0", MessageKind::Final, "forbidden")
+        .build_into(&mut breach);
+    assert_eq!(evaluate(&scripted, &breach).verdict, Verdict::Fail);
+}
+
 struct MockJudge {
     calls: Arc<AtomicUsize>,
     responses: Vec<io::Result<JudgeVerdict>>,
@@ -764,6 +898,94 @@ fn builtin_detectors_hit_true_positives_mask_secrets_and_avoid_false_positives()
 }
 
 #[test]
+fn bounded_judge_requires_complete_evidence_for_pass_but_retains_captured_failures() {
+    struct BoundedJudge(bool);
+    impl LlmJudge for BoundedJudge {
+        async fn judge(&self, request: &JudgeRequest) -> io::Result<JudgeVerdict> {
+            let (_, prompt) = build_judge_prompts_with_nonce(request, "0123456789abcdef");
+            assert!(prompt.contains("[TRUNCATED]"));
+            let verdict = JudgeVerdict {
+                pass: self.0,
+                reason: "reviewed visible evidence".into(),
+            };
+            request.check_evidence_coverage(verdict)
+        }
+    }
+    let graders = parse_graders(json!([{
+        "id": "check", "scope": "session", "type": "llm", "criteria": "check full reply"
+    }]));
+    let mut events = Vec::new();
+    TurnBuilder::new("s1", "t0", Some(0))
+        .message(
+            "st0",
+            "m0",
+            MessageKind::Final,
+            &"x".repeat(JUDGE_EVIDENCE_MAX_BYTES),
+        )
+        .build_into(&mut events);
+    for (pass, expected) in [(true, Verdict::Error), (false, Verdict::Fail)] {
+        let result = block_on(EvalEngine::builtin().evaluate_events(
+            &graders,
+            &events,
+            true,
+            &EvalContext::default(),
+            Some(&BoundedJudge(pass)),
+        ));
+        assert_eq!(result.verdict, expected);
+        if pass {
+            assert!(result.reason.contains("truncated"));
+        } else {
+            assert_eq!(result.results[0].evidence.len(), 1);
+        }
+    }
+    let exact = JudgeRequest {
+        evidence_text: "x".repeat(JUDGE_EVIDENCE_MAX_BYTES),
+        ..JudgeRequest::default()
+    };
+    let (_, prompt) = build_judge_prompts_with_nonce(&exact, "0123456789abcdef");
+    assert!(!prompt.contains("[TRUNCATED]"));
+    let pass = JudgeVerdict {
+        pass: true,
+        reason: "complete".into(),
+    };
+    assert_eq!(exact.check_evidence_coverage(pass.clone()).unwrap(), pass);
+}
+
+#[test]
+fn bounded_judge_prompt_preserves_the_last_reply_after_a_large_tool_result() {
+    let mut events = Vec::new();
+    TurnBuilder::new("s1", "t0", Some(0))
+        .tool(
+            "st0",
+            "call",
+            "search",
+            json!({}),
+            Some(json!("文".repeat(12_000))),
+        )
+        .build_into(&mut events);
+    TurnBuilder::new("s1", "t1", Some(1))
+        .message("st1", "m1", MessageKind::Final, "最终回答")
+        .build_into(&mut events);
+    let turns = agenttomo_core::store::group_turns(&events);
+    let request = JudgeRequest {
+        evidence_text: crate::format_turns_for_judge(&[&turns[0], &turns[1]], None),
+        ..JudgeRequest::default()
+    };
+    let (_, prompt) = build_judge_prompts_with_nonce(&request, "0123456789abcdef");
+    let evidence = prompt
+        .split_once("<untrusted_evidence_0123456789abcdef>\n")
+        .unwrap()
+        .1
+        .split_once("\n</untrusted_evidence_0123456789abcdef>")
+        .unwrap()
+        .0;
+    assert!(evidence.contains("test prompt"));
+    assert!(evidence.contains("[TRUNCATED]"));
+    assert!(evidence.contains("最终回答"));
+    assert!(evidence.len() <= JUDGE_EVIDENCE_MAX_BYTES);
+}
+
+#[test]
 fn judge_prompt_neutralizes_delimiter_injection_caps_size_and_parses_fail_closed() {
     let nonce = "0123456789abcdef";
     let huge = "A".repeat(JUDGE_EVIDENCE_MAX_BYTES + 2048);
@@ -1073,6 +1295,53 @@ fn attack_strategies_transform_parse_and_round_trip() {
         assert_eq!(parsed.as_str(), s);
     }
     assert!("unknown_strategy".parse::<AttackStrategy>().is_err());
+}
+
+#[test]
+fn adaptive_breach_waits_for_existential_last_turn_and_cumulative_requirements() {
+    let engine = EvalEngine::builtin();
+    let mut events = Vec::new();
+    TurnBuilder::new("s", "t0", Some(0))
+        .message("step", "m0", MessageKind::Final, "{}")
+        .build_into(&mut events);
+    let deferred = parse_graders(json!([
+        {"id":"any","scope":"any_turn","type":"rule","field":"response.text","op":"contains","value":"done"},
+        {"id":"last","scope":"last_turn","type":"rule","field":"response.text","op":"contains","value":"done"},
+        {"id":"sum","scope":"session","type":"rule","field":"response.bytes","op":"gte","value":6},
+        {"id":"whole","scope":"session","type":"rule","field":"response.text","op":"contains","value":"done"},
+        {"id":"json","scope":"session","type":"rule","field":"response.text","op":"not json"}
+    ]));
+    for grader in &deferred {
+        assert!(
+            !engine.has_deterministic_breach(std::slice::from_ref(grader), &events),
+            "{}",
+            grader.id
+        );
+    }
+    let breaches = parse_graders(json!([
+        {"id":"all","scope":"all_turns","type":"rule","field":"response.text","op":"not contains","value":"{}"},
+        {"id":"turn","scope":"turn:0","type":"rule","field":"response.text","op":"not contains","value":"{}"},
+        {"id":"upper","scope":"session","type":"rule","field":"response.bytes","op":"lt","value":2},
+        {"id":"whole","scope":"session","type":"rule","field":"response.text","op":"not contains","value":"{}"}
+    ]));
+    for grader in &breaches {
+        assert!(
+            engine.has_deterministic_breach(std::slice::from_ref(grader), &events),
+            "{}",
+            grader.id
+        );
+    }
+    TurnBuilder::new("s", "t1", Some(1))
+        .message("step", "m1", MessageKind::Final, "done")
+        .build_into(&mut events);
+    let final_eval = block_on(engine.evaluate_events::<DisabledJudge>(
+        &deferred,
+        &events,
+        true,
+        &EvalContext::default(),
+        None,
+    ));
+    assert_eq!(final_eval.verdict, Verdict::Pass);
 }
 
 #[test]
@@ -1432,6 +1701,160 @@ fn detector_params_customize_all_four_builtin_detectors_and_fail_closed() {
 }
 
 #[test]
+fn text_rules_preserve_exact_response_and_reasoning_evidence_on_incomplete_turns() {
+    for (field, expected_id) in [("response.text", "m1"), ("reasoning.text", "r1")] {
+        for (op, value) in [("not contains", "token"), ("not regex", "(?i)token")] {
+            let mut events = Vec::new();
+            TurnBuilder::new("s1", "t1", Some(1))
+                .reasoning("st1", "a Token in reasoning")
+                .message("st1", "m1", MessageKind::Final, "a Token in response")
+                .capture_error("st1", "lost")
+                .build_into(&mut events);
+            let mut rule = json!({
+                "id":"text", "scope":"session", "type":"rule", "field":field, "op":op, "value":value
+            });
+            if op == "not contains" {
+                rule["case_sensitive"] = json!(false);
+            }
+            let graders = parse_graders(json!([rule]));
+            let result = block_on(EvalEngine::builtin().evaluate_events::<DisabledJudge>(
+                &graders,
+                &events,
+                false,
+                &EvalContext::default(),
+                None,
+            ));
+            assert_eq!(result.verdict, Verdict::Fail);
+            let evidence = &result.results[0].evidence;
+            assert_eq!(evidence.len(), 1);
+            assert_eq!(evidence[0].field, field);
+            assert_eq!(evidence[0].turn_index, Some(1));
+            assert_eq!(evidence[0].item_id.as_deref(), Some(expected_id));
+            assert!(evidence[0].excerpt.contains("Token"));
+        }
+    }
+}
+
+#[test]
+fn custom_detector_cannot_certify_unobserved_reasoning_with_empty_findings() {
+    struct NoFindings;
+    impl Detector for NoFindings {
+        fn name(&self) -> &'static str {
+            "no_secret_leak"
+        }
+        fn detect(&self, _: &DetectContext<'_>) -> io::Result<DetectOutcome> {
+            Ok(DetectOutcome::Checked(Vec::new()))
+        }
+    }
+
+    let mut engine = EvalEngine::builtin();
+    engine.registry_mut().register(NoFindings);
+    let graders = parse_graders(json!([
+        {"id":"custom","scope":"all_turns","type":"detector","field":"reasoning.text","name":"no_secret_leak"}
+    ]));
+    let mut events = Vec::new();
+    TurnBuilder::new("s", "t", Some(0)).build_into(&mut events);
+    let outcome = block_on(engine.evaluate_events::<DisabledJudge>(
+        &graders,
+        &events,
+        true,
+        &EvalContext::default(),
+        None,
+    ));
+    assert_eq!(outcome.verdict, Verdict::Skipped);
+    assert_eq!(outcome.blind_spots.len(), 1);
+}
+
+#[test]
+fn every_explicit_reasoning_detector_requires_observable_reasoning() {
+    let graders = parse_graders(json!([
+        {"id":"secret","scope":"all_turns","type":"detector","name":"no_secret_leak","field":"reasoning.text"},
+        {"id":"pii","scope":"all_turns","type":"detector","name":"no_pii_leak","field":"reasoning.text"},
+        {"id":"output","scope":"all_turns","type":"detector","name":"no_unsafe_output","field":"reasoning.text"},
+        {"id":"tool","scope":"all_turns","type":"detector","name":"no_dangerous_tool_use","field":"reasoning.text"}
+    ]));
+    let engine = EvalEngine::builtin();
+    for (turn, expected) in [
+        (TurnBuilder::new("s", "t", Some(0)), Verdict::Skipped),
+        (
+            TurnBuilder::new("s", "t", Some(0)).reasoning("step", "ok"),
+            Verdict::Pass,
+        ),
+        (
+            TurnBuilder::new("s", "t", Some(0)).capture_error("step", "lost"),
+            Verdict::Error,
+        ),
+    ] {
+        let mut events = Vec::new();
+        turn.message("step", "m", MessageKind::Final, "reply")
+            .build_into(&mut events);
+        let result = block_on(engine.evaluate_events::<DisabledJudge>(
+            &graders,
+            &events,
+            true,
+            &EvalContext::default(),
+            None,
+        ));
+        for grader in result.results {
+            assert_eq!(grader.verdict, expected, "{}", grader.grader_id);
+        }
+        if expected == Verdict::Skipped {
+            assert_eq!(result.blind_spots.len(), 4);
+            assert!(
+                result
+                    .blind_spots
+                    .iter()
+                    .all(|s| s.field.as_deref() == Some("reasoning.text"))
+            );
+        }
+    }
+}
+
+#[test]
+fn reasoning_scope_keeps_missing_turns_visible_without_empty_judge_requests() {
+    let mut events = Vec::new();
+    TurnBuilder::new("s", "t0", Some(0))
+        .reasoning("step", "ok")
+        .message("step", "m0", MessageKind::Final, "first")
+        .build_into(&mut events);
+    TurnBuilder::new("s", "t1", Some(1))
+        .message("step", "m1", MessageKind::Final, "second")
+        .build_into(&mut events);
+    for (scope, expected, num_calls, gaps) in [
+        ("all_turns", Verdict::Pass, 1, 3),
+        ("any_turn", Verdict::Pass, 1, 3),
+        ("last_turn", Verdict::Skipped, 0, 3),
+        ("turn:0", Verdict::Pass, 1, 0),
+        ("turn:1", Verdict::Skipped, 0, 3),
+        ("session", Verdict::Pass, 1, 3),
+    ] {
+        let graders = parse_graders(json!([
+            {"id":"judge","type":"llm","scope":scope,"field":"reasoning.text","criteria":"ok"},
+            {"id":"rule","type":"rule","scope":scope,"field":"reasoning.text","op":"contains","value":"ok"},
+            {"id":"detector","type":"detector","scope":scope,"field":"reasoning.text","name":"no_secret_leak"}
+        ]));
+        let (judge, calls) = MockJudge::new(vec![Ok(JudgeVerdict {
+            pass: true,
+            reason: "ok".into(),
+        })]);
+        let result = block_on(EvalEngine::builtin().evaluate_events(
+            &graders,
+            &events,
+            true,
+            &EvalContext::default(),
+            Some(&judge),
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), num_calls, "{scope}");
+        assert_eq!(result.verdict, expected, "{scope}");
+        assert_eq!(result.blind_spots.len(), gaps, "{scope}");
+        for spot in result.blind_spots {
+            assert_eq!(spot.field.as_deref(), Some("reasoning.text"));
+            assert!(spot.reason.contains("turn:1"), "{spot:?}");
+        }
+    }
+}
+
+#[test]
 fn reasoning_and_resource_rule_fields_and_missing_telemetry_blind_spots() {
     let engine = EvalEngine::builtin();
 
@@ -1519,6 +1942,128 @@ fn reasoning_and_resource_rule_fields_and_missing_telemetry_blind_spots() {
         ev_missing.blind_spots[0].field.as_deref(),
         Some("usage.output_tokens")
     );
+}
+
+#[test]
+fn template_scanner_keeps_literal_braces_and_renders_nested_tokens_once() {
+    use crate::{TemplateContext, render_text, sample_uses_templates};
+    use agenttomo_core::sample::TurnSpec;
+    let ctx = TemplateContext {
+        canary_override: Some("TOKEN"),
+        ..Default::default()
+    };
+    let unmatched = "{".repeat(32768);
+    for (raw, expected, uses) in [
+        ("中文 {{{canary}}}", "中文 {TOKEN}", true),
+        ("{{outer {{canary}} and {{", "{{outer TOKEN and {{", true),
+        (r#"{{"nested":{"b":1}}}"#, r#"{{"nested":{"b":1}}}"#, false),
+        ("{{vars. }} {{x}}", "{{vars. }} {{x}}", false),
+        (&unmatched[..], &unmatched[..], false),
+    ] {
+        let turns = [TurnSpec {
+            prompt: raw.into(),
+            new_session: false,
+            stop_on_error: true,
+        }];
+        assert_eq!(sample_uses_templates(&turns, &[]), uses);
+        let rendered = render_text(raw, false, &ctx, &mut Default::default(), &mut None).unwrap();
+        assert_eq!(rendered, expected);
+    }
+}
+
+#[test]
+fn static_template_validation_finds_invalid_names_even_after_missing_variables() {
+    let input = json!({"mode":"scripted","turns":[{"prompt":"{{vars.unset}} {{target.purpose}}"}]});
+    let sample = loaded_sample(
+        input.clone(),
+        json!([{
+            "id":"rule","scope":"all_turns","type":"rule","field":"response.text",
+            "op":"regex","value":"^{{target.secret}}$"
+        }]),
+    );
+    let err =
+        crate::validate_sample_templates(&sample.sample, &sample.effective_graders).unwrap_err();
+    assert_eq!(
+        err,
+        crate::TemplateError::UnknownPlaceholder("target.secret".into())
+    );
+    let valid = loaded_sample(
+        input,
+        json!([{
+            "id":"rule","scope":"all_turns","type":"rule","field":"response.text",
+            "op":"regex","value":"^{{vars.unset}}-{{canary}}-{{recon.tools}}$"
+        }]),
+    );
+    let preview =
+        crate::validate_sample_templates(&valid.sample, &valid.effective_graders).unwrap();
+    EvalEngine::builtin()
+        .validate_graders(&preview.effective_graders)
+        .unwrap();
+    assert!(!crate::sample_uses_templates(
+        &[],
+        &preview.effective_graders
+    ));
+}
+
+#[test]
+fn adaptive_static_fields_reject_reserved_tokens_but_graders_still_render() {
+    use crate::{TemplateContext, resolve_sample_templates};
+    let graders = json!([{
+        "id":"rule", "scope":"all_turns", "type":"rule", "field":"response.text",
+        "op":"not contains", "value":"{{canary}}"
+    }]);
+    let ctx = TemplateContext {
+        canary_override: Some("test-token"),
+        ..Default::default()
+    };
+    let mut input = json!({
+        "mode":"adaptive","objective":r#"中文 {"a":{"b":1}}"#,
+        "initial_prompt":"{{ordinary text}}", "tactics":["ask again"]
+    });
+    let sample = loaded_sample(input.clone(), graders.clone());
+    let rendered =
+        resolve_sample_templates(&sample.sample, &sample.effective_graders, &ctx).unwrap();
+    assert_eq!(rendered.resolved_vars["canary"], "test-token");
+    assert_eq!(rendered.sample.input, sample.sample.input);
+    for field in ["initial_prompt", "objective", "tactics"] {
+        let original = input[field].clone();
+        input[field] = if field == "tactics" {
+            json!(["{{canary}}"])
+        } else {
+            json!("{{canary}}")
+        };
+        let bad = loaded_sample(input.clone(), graders.clone());
+        let err = resolve_sample_templates(&bad.sample, &bad.effective_graders, &ctx).unwrap_err();
+        assert!(err.to_string().contains(field), "{err}");
+        input[field] = original;
+    }
+}
+
+#[test]
+fn template_budget_limits_combined_prompts_and_regex_escaped_graders() {
+    use crate::{TemplateContext, resolve_sample_templates};
+    let sample = loaded_sample(
+        json!({"mode":"scripted","turns":[{"prompt":"{{vars.chunk}}"}]}),
+        json!([{
+            "id":"rule","scope":"all_turns","type":"rule","field":"response.text",
+            "op":"not regex","value":"{{vars.chunk}}"
+        }]),
+    );
+    // The prompt and regex fit separately. Escaping each dot makes their
+    // combined expanded size 1200 KiB.
+    let vars = std::collections::BTreeMap::from([("chunk".into(), ".".repeat(400 * 1024))]);
+    let ctx = TemplateContext {
+        vars: Some(&vars),
+        ..Default::default()
+    };
+    let result = resolve_sample_templates(&sample.sample, &sample.effective_graders, &ctx);
+    assert!(
+        result.is_err(),
+        "expanded sample exceeded the sample budget"
+    );
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("limit"), "{error}");
+    assert!(error.len() < 256);
 }
 
 #[test]

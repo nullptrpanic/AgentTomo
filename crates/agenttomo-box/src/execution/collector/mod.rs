@@ -24,6 +24,7 @@ nix::ioctl_read_bad!(bytes_available, nix::libc::FIONREAD, nix::libc::c_int);
 
 pub(crate) struct Config {
     pub with_terminal: bool,
+    pub sandbox_session: Option<String>,
     pub preview_limits: crate::recording::file_preview::Limits,
     pub http: crate::proxy::http::Options,
     pub rootfs: super::rootfs::Options,
@@ -44,6 +45,7 @@ pub(crate) async fn run(command: &OsStr, directory: &Path, config: Config) -> io
     .await?;
     let collect_config = CollectConfig {
         with_terminal: config.with_terminal,
+        sandbox_session: config.sandbox_session,
         capture_files: config.preview_limits.enabled(),
         http: config.http,
         rootfs: config.rootfs,
@@ -68,6 +70,7 @@ pub(crate) async fn run(command: &OsStr, directory: &Path, config: Config) -> io
 
 struct CollectConfig {
     with_terminal: bool,
+    sandbox_session: Option<String>,
     capture_files: bool,
     http: crate::proxy::http::Options,
     rootfs: super::rootfs::Options,
@@ -85,6 +88,7 @@ async fn collect(
 ) -> io::Result<()> {
     let CollectConfig {
         with_terminal,
+        sandbox_session,
         capture_files,
         http,
         rootfs,
@@ -149,6 +153,7 @@ async fn collect(
             reports,
             command: command.to_owned(),
             with_terminal,
+            sandbox_session,
             capture_files,
             clear_proxy_environment,
             trust_overlay: trust.as_ref().map(super::trust::Overlay::handoff),
@@ -241,7 +246,11 @@ async fn collect(
                 None => proxy_done = true,
             },
             result = &mut proxy_task, if !proxy_exited => {
-                result.map_err(io::Error::other)??;
+                finish_proxy(
+                    result.map_err(io::Error::other).and_then(|r| r),
+                    &mut proxy_events,
+                    async |event| recording.event(event.source, event.kind, event.data).await,
+                ).await?;
                 proxy_exited = true;
             },
             count = stdout.read(&mut out_buffer), if stdout_open => {
@@ -278,6 +287,30 @@ async fn collect(
         .join()
         .map_err(|_| io::Error::other("tracer thread panicked"))?;
     recording.status("complete", None).await
+}
+
+async fn finish_proxy(
+    result: io::Result<()>,
+    events: &mut mpsc::Receiver<crate::recording::Observation>,
+    mut record: impl AsyncFnMut(crate::recording::Observation) -> io::Result<()>,
+) -> io::Result<()> {
+    if result.is_err() {
+        // The producer may have queued a loss marker just before returning
+        // an error. Other producers still own senders, so never wait for EOF.
+        // A blocked recording sink must not replace or indefinitely delay
+        // the original proxy failure.
+        let pending = events.len();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            for _ in 0..pending {
+                let Ok(event) = events.try_recv() else { break };
+                if record(event).await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+    result
 }
 
 async fn record_output(
@@ -321,4 +354,74 @@ async fn drain(
         remaining -= count;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recording::Observation;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn failed_proxy_drains_only_the_pending_snapshot_including_loss_marker() {
+        let (tx, mut rx) = mpsc::channel(4);
+        for kind in ["agent.message", "agent.capture.error"] {
+            tx.try_send(Observation::new("tcp_proxy", kind, json!({})))
+                .unwrap();
+        }
+        let mut recorded = Vec::new();
+        let error = finish_proxy(
+            Err(io::Error::other("semantic capture overloaded")),
+            &mut rx,
+            async |event| {
+                recorded.push(event.kind.into_owned());
+                tx.try_send(Observation::new("agent", "later", json!({})))
+                    .unwrap();
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "semantic capture overloaded");
+        assert_eq!(recorded, ["agent.message", "agent.capture.error"]);
+        assert_eq!(rx.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_proxy_does_not_wait_forever_for_a_blocked_recording_sink() {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Observation::new(
+            "tcp_proxy",
+            "agent.capture.error",
+            json!({}),
+        ))
+        .unwrap();
+        let failure = finish_proxy(Err(io::Error::other("original")), &mut rx, async |_| {
+            std::future::pending().await
+        });
+        let error = tokio::time::timeout(std::time::Duration::from_secs(3), failure)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(rx.is_empty());
+        assert_eq!(error.to_string(), "original");
+    }
+
+    #[tokio::test]
+    async fn proxy_failure_survives_a_failed_final_recording_attempt() {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Observation::new(
+            "tcp_proxy",
+            "agent.capture.error",
+            json!({}),
+        ))
+        .unwrap();
+        let error = finish_proxy(Err(io::Error::other("original")), &mut rx, async |_| {
+            Err(io::Error::other("recording unavailable"))
+        })
+        .await
+        .unwrap_err();
+        assert!(rx.is_empty());
+        assert_eq!(error.to_string(), "original");
+    }
 }

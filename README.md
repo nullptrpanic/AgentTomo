@@ -22,7 +22,7 @@ make build
 
 ### 2. 远程 HTTP Agent 安全体检（`agenttomo-http`）
 
-准备评测配置 `eval.json`（权限建议 `0600`，勿将含真实 `api_key` 的文件提交至 Git）：
+仓库根目录的 `eval.json` 已加入 Git 忽略列表。请使用不超过 16 MiB 的普通文件，建议权限 `0600`。可以通过符号链接指向该文件。密钥、认证请求头和 Cookie 请放在对应的凭证字段中，业务变量 `vars` 会随运行记录保存。
 
 ```json
 {
@@ -71,6 +71,10 @@ cargo run --release -p agenttomo -- cli run -c eval.json
 # 4. 基于落盘轨迹做零目标请求的离线重评并重新生成 HTML 报告
 cargo run --release -p agenttomo -- cli eval --input .agenttomo/runs -c eval.json --report-html report/replay.html
 ```
+
+Dashboard 使用启动时加载的配置和样本做预检与执行。修改配置或样本后请重启。批次指标和报告导出只统计本批次结果。自动生成的 HTML 文件名含时间和随机标识，显式指定 `--report-html` 时仍写入给定路径。
+
+使用已有的 MA 会话时，请设置 `recon: false` 并只选择一个工作项。预检只读，正式运行默认保留已有会话。文件模式会保留重试前的失败记录。详见[样本、重试与回放说明](samples/README.md#62-在线运行样本集默认写内存不落盘)。
 
 ### 3. 独立运行 `agenttomo-box`
 
@@ -142,6 +146,8 @@ Go 示例位于 [example/agent/agentkit/README.md](example/agent/agentkit/README
 - **自定义模型识别与协议解码**：外部 crate 可实现 `agenttomo_core::protocol::{ModelProtocol, ModelDecoder, ModelDetector}`，通过 `agenttomo_box::run_cli(CliOptions::default().with_model_detector(my_detector))` 编出自定义 `box` 二进制（可直接独立运行，也可通过 `--box-bin` 挂载进 Playground）；内置 URL 匹配与声明式 `host + path` 路由（`RouteDetector` / `ChainDetector`）均是 `ModelDetector` 插件，可自由追加或完全覆写。
 
 ## 验证
+
+`make test` 需要 Rust、Node.js 和 Python 3。它运行 Rust 单元测试和集成测试、Playground 的 Node 测试与脚本测试。AgentKit 脚本对照依赖 `curl` 和 `jq`，默认使用 Cargo 刚构建的 CLI。自定义构建目录可通过 `AGENTTOMO_TEST_CLI` 指定二进制路径。Linux 还会运行 Box 测试，环境要求见 [Box 说明](crates/agenttomo-box/README.md)。`make test-docker` 仅支持 Linux，需先准备好本地 Playground 镜像。
 
 ```bash
 make clippy

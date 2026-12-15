@@ -546,7 +546,6 @@ impl Decoder {
 
         let mut events = Vec::new();
         self.flush_pending_reasoning(&mut events);
-        self.flush_pending_text(MessageKind::Unknown, &mut events);
 
         if let Some(usage) = self.pending_turn_usage.take() {
             Usage::merge_option(&mut self.usage, &usage);
@@ -566,6 +565,13 @@ impl Decoder {
             ModelStatus::Completed
         };
 
+        let message_kind = if status == ModelStatus::Completed && self.last_finish_reason.is_some()
+        {
+            MessageKind::Final
+        } else {
+            MessageKind::Unknown
+        };
+        self.flush_pending_text(message_kind, &mut events);
         events.push(ModelEvent::Complete {
             response_id: self.response_id.clone(),
             status,
@@ -758,6 +764,24 @@ impl ModelDecoder for Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_terminal_marks_text_final_on_stop_without_repeated_parts() {
+        let mut decoder = AgentKitRunSse.decoder();
+        for raw in [
+            r#"{"invocationId":"i","partial":true,"content":{"role":"model","parts":[{"text":"hello"}]}}"#,
+            r#"{"invocationId":"i","partial":false,"finishReason":"STOP"}"#,
+        ] {
+            decoder.event(&StreamEvent::data(raw)).unwrap();
+        }
+        let events = decoder.finish(StreamEnd::Complete).unwrap();
+        assert!(
+            events.iter().any(|e| matches!(e, ModelEvent::Message {
+            text, message_kind: MessageKind::Final, ..
+        } if text == "hello")),
+            "{events:?}"
+        );
+    }
 
     #[test]
     fn multi_turn_sse_with_tool_call_user_role_result_and_usage_aggregation() {

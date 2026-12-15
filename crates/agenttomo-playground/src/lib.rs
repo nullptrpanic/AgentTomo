@@ -1,7 +1,7 @@
 //! Host Web workbench for AgentTomo: owner WebSockets manage Docker sessions,
 //! pluggable host-side agent drivers, security samples, and read-only session journals.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod agent_egress;
 pub mod agents;
 mod assets;
@@ -15,6 +15,8 @@ pub mod sandbox;
 #[cfg(target_os = "linux")]
 mod session;
 mod trace_feed;
+#[cfg(any(target_os = "linux", test))]
+mod turns;
 
 pub use agenttomo_gateway as gateway;
 
@@ -249,10 +251,9 @@ pub async fn run_with_registry(options: PlaygroundArgs, registry: Registry) -> i
         let credential_gateway = (!config.agents.is_empty())
             .then(|| Gateway::new().map(Arc::new))
             .transpose()?;
-        let proxy = agent_egress::configure(
+        let (proxy, relay) = agent_egress::configure(
             config.proxy,
             proxy_peers.clone(),
-            shutdown.clone(),
             credential_gateway.clone(),
         )
         .await?;
@@ -292,16 +293,30 @@ pub async fn run_with_registry(options: PlaygroundArgs, registry: Registry) -> i
         );
         io::stdout().flush()?;
         let shutdown = app.shutdown.clone();
-        let result = axum::serve(listener, router(app.clone()))
-            .with_graceful_shutdown(async move {
-                tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
-                shutdown.cancel();
-            })
-            .await;
-        app.shutdown.cancel();
+        let web = async {
+            let result = axum::serve(listener, router(app.clone()))
+                .with_graceful_shutdown(async move {
+                    tokio::select! {
+                        _ = terminate.recv() => {},
+                        _ = interrupt.recv() => {},
+                        _ = shutdown.cancelled() => {},
+                    }
+                    shutdown.cancel();
+                })
+                .await;
+            app.shutdown.cancel();
+            result
+        };
+        let forwarding = async {
+            let Some(relay) = relay else { return Ok(()) };
+            let result = relay.run(app.shutdown.child_token()).await;
+            app.shutdown.cancel();
+            result
+        };
+        let (result, proxy_result) = tokio::join!(web, forwarding);
         app.sessions.close();
         app.sessions.wait().await;
-        result
+        result.and(proxy_result)
     }
 }
 
@@ -588,6 +603,12 @@ mod tests {
             ),
             ("GET", "/api/agents".into(), "test-token", StatusCode::OK),
             (
+                "GET",
+                format!("/api/sessions/{id}/agent-payload?offset=0&length=33554433"),
+                viewer.as_str(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
                 "POST",
                 format!("/api/sessions/{id}/events"),
                 viewer.as_str(),
@@ -650,6 +671,7 @@ mod tests {
             ("/assets/workspace.mjs", StatusCode::OK),
             ("/assets/monitor.mjs", StatusCode::OK),
             ("/assets/observation.mjs", StatusCode::OK),
+            ("/assets/agent-payload.mjs", StatusCode::OK),
             ("/assets/process-tree.mjs", StatusCode::OK),
             ("/assets/trace-view.mjs", StatusCode::OK),
             ("/assets/activity-model.mjs", StatusCode::OK),

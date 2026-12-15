@@ -332,6 +332,28 @@ async fn docker_terminal_streams_real_traces_and_cleans_up() {
     })
     .await
     .expect("pipelined input was lost");
+
+    // Run the assertion through the traced terminal. A docker exec would see
+    // the collector's mounts and would test the wrong side of the boundary.
+    let probe = format!(
+        "if test ! -e /records/{id}/session.json && ! touch /records/{id}/audit-probe 2>/dev/null && ! touch /records/control/config-probe 2>/dev/null && touch /root/workspace-probe; then printf 'AUDIT_%s\\n' PRIVATE; else printf 'AUDIT_%s\\n' EXPOSED; fi\n"
+    );
+    socket
+        .send(Message::Binary(probe.into_bytes().into()))
+        .await
+        .unwrap();
+    let mut audit = Vec::new();
+    timeout(Duration::from_secs(8), async {
+        while !String::from_utf8_lossy(&audit).contains("AUDIT_PRIVATE\r\n") {
+            if let Message::Binary(bytes) = socket.next().await.unwrap().unwrap() {
+                audit.extend(bytes);
+                assert!(!String::from_utf8_lossy(&audit).contains("AUDIT_EXPOSED\r\n"));
+            }
+        }
+    })
+    .await
+    .expect("terminal did not confirm private audit mounts");
+
     socket
         .send(Message::Text(
             json!({"type":"resize","rows":33,"cols":101})

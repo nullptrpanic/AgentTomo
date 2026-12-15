@@ -260,6 +260,22 @@ pub(super) async fn forward(State(app): State<App>, request: Request) -> Respons
     if !super::valid_session(&id) {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if request.uri().path().ends_with("/agent-payload") {
+        #[derive(serde::Deserialize)]
+        struct Range {
+            offset: u64,
+            length: u64,
+        }
+        let Ok(Query(range)) = Query::<Range>::try_from_uri(request.uri()) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if range.offset.checked_add(range.length).is_none() {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        if range.length > MAX_RESPONSE as u64 {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+    }
     let client = app
         .bridges
         .lock()

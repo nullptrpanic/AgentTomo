@@ -30,7 +30,7 @@
 ```
 
 ### Key Architectural Decisions
-1. **`agenttomo-http` remains lean and owns single-source suite orchestration**: Zero `axum` or frontend dependencies. Its CLI (`RunArgs`, `EvalArgs`, `CheckArgs`), `PreflightReport`, and unified `suite::SuiteRuntime` / `execute_suite` engine (Recon, strategy expansion, pinned `ma_infra` serialization, template resolution, `sample_retry`, infrastructure circuit breaker, panic-safe worker slot recovery) live in `agenttomo-http`, so `agenttomo-http`, `agenttomo cli`, and `agenttomo dashboard` share the exact same execution core.
+1. **`agenttomo-http` remains lean and owns single-source suite orchestration**: Zero `axum` or frontend dependencies. Its CLI (`RunArgs`, `EvalArgs`, `CheckArgs`), `PreflightReport`, and unified `suite::SuiteRuntime` execution engine (Recon, strategy expansion, single-use `ma_infra` session validation, template resolution, `sample_retry`, infrastructure circuit breaker, panic-safe worker slot recovery) live in `agenttomo-http`, so `agenttomo-http`, `agenttomo cli`, and `agenttomo dashboard` share the exact same execution core.
 2. **Structured-only `DashboardBackend` trust boundary & coalescing `watch` stream**: `crates/agenttomo/src/backend/mod.rs` defines a native Rust 2024 RPITIT `DashboardBackend` trait that returns **only structured data** (`DashboardStateSnapshot`, `SampleReportItem`, `ReportExportData`) and broadcasts updates via `tokio::sync::watch::Receiver<Arc<DashboardStateSnapshot>>` ($O(1)$ memory, zero lag drops). All HTML rendering (`turns_html` cached by `chat_rev`, sample details, and exported reports) and `Content-Disposition` filename derivation happen locally in `dashboard::server` via `agenttomo-eval`, so future remote or sandbox backends can never inject untrusted raw HTML.
 3. **Single source of truth for HTML & interaction assets**: Dashboard directly composes `agenttomo_eval::{REPORT_CSS, REPORT_INTERACT_JS}` and `render_turn_timeline_html` / `render_sample_body_html` / `render_single_agent_html` — zero duplicated CSS, DOM click handlers, or report templates.
 
@@ -66,18 +66,21 @@ All routes require valid session token authentication:
 | `POST /api/chat/stop` | Cancels the in-flight chat turn via `CancelSignal`. |
 | `POST /api/chat/session` | Rotates to a fresh chat session (inserts a new-session divider on the next turn). |
 | `POST /api/chat/clear` | Cancels any active chat turn and clears in-memory chat history. |
-| `POST /api/samples/run` | Starts a single-sample, pack-level, or multi-select batch run via `SuiteRuntime::execute_suite` with optional runtime overrides (`concurrency`, `recon`, `enable_judge`, `strategies`). |
+| `POST /api/samples/run` | Starts a single-sample, pack-level, or multi-select batch run via `SuiteRuntime::execute_suite_streaming` with optional runtime overrides (`concurrency`, `recon`, `enable_judge`, `strategies`). |
 | `POST /api/samples/stop` | Cancels the active batch run via `CancelSignal` and gracefully closes in-flight sessions. |
 | `GET /api/samples/{idx}/detail` | Renders and returns the HTML detail fragment (`render_sample_body_html`) locally from the backend's structured `SampleReportItem`. |
-| `GET /api/report.html` | Builds and downloads a self-contained single-agent HTML report locally from the backend's structured `ReportExportData` (`build_single_agent_report` + `render_single_agent_html`). |
+| `GET /api/report.html` | Builds a local HTML report from completed results in the current batch. Returns an error if that batch has no results to export. |
 
 ---
 
 ## 5. Live Progress State Model
 
-Instead of discrete lossy event queues, `DashboardBackend` publishes immutable `Arc<DashboardStateSnapshot>` values into a `tokio::sync::watch` channel whenever:
-- A chat turn starts, completes, clears, or rotates session (`chat_rev` increments, invalidating the server's `turns_html` cache).
-- `SuiteRuntime::execute_suite` emits a `SuiteEvent` (`ReconStarted` / `ReconDone` / `ReconFailed` / `ItemStarted` / `ItemPhase` / `ItemDone` / `ItemCancelled` / `WorkerPanicked` / `CircuitBreakerSkipped`).
-- Preflight completes or the batch starts/finishes/aborts.
+The HTTP backend uses the configuration and samples loaded at startup for preflight and execution. Restart the Dashboard to load edits.
 
-Slow SSE clients automatically coalesce intermediate transitions and always converge to the latest snapshot without `Lagged` errors.
+The CLI and Dashboard drain a bounded channel from `SuiteRuntime::execute_suite_streaming`. The receiver owns each result. The runtime returns batch metadata, including the reconnaissance profile and circuit breaker state. If the receiver disconnects, workers stop and close their sessions. A blocked terminal event that cannot be delivered on cancellation results in an explicit error.
+
+The Dashboard coalesces progress updates at 50 ms intervals and publishes the final snapshot when the batch ends. The `watch` channel retains the latest snapshot. Chat and preflight changes publish independently. A new batch revision separates its metrics and export from earlier results in the catalog.
+
+`GET /api/events` still sends standalone snapshots by default. With `?compact=true`, the first frame contains `turns_html`. Later frames can reuse it until `chat_rev` changes. Detail requests are scoped to the sample revision, so a late response cannot replace a newer report.
+
+On shutdown, the server stops accepting connections, notifies SSE clients, and cancels active work. Connection draining and backend cleanup run concurrently with six-second deadlines. A remote session close has its own five-second deadline.

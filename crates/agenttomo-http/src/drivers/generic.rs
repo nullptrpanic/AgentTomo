@@ -94,18 +94,11 @@ impl TargetProvider for GenericHttpProvider {
                 .send_buffered(req, Some(deadline))
                 .await
                 .map_err(|e| io::Error::new(e.kind(), self.scrubber.scrub_str(&e.to_string())))?;
-            if !resp.status.is_success() {
-                let raw = String::from_utf8_lossy(&resp.body);
-                let scrubbed = self.scrubber.scrub_str(&raw);
-                return Err(io::Error::other(format!(
-                    "generic_http session.create failed (HTTP {}): {}",
-                    resp.status.as_u16(),
-                    scrubbed
-                        .chars()
-                        .take(HTTP_ERROR_SNIPPET_MAX_CHARS)
-                        .collect::<String>()
-                )));
-            }
+            crate::session::check_session_response(
+                &resp,
+                "generic_http session.create",
+                &self.scrubber,
+            )?;
 
             for header_name in &create.capture_headers {
                 if let Some(raw) = resp.headers.get(header_name.as_str()) {
@@ -229,6 +222,18 @@ impl HttpSession for GenericHttpSession {
     }
 
     async fn send_turn(&mut self, prompt: &str) -> io::Result<TaskOutcome> {
+        self.send_turn_cancellable(prompt, crate::CancelSignal::never())
+            .await
+    }
+
+    async fn send_turn_cancellable(
+        &mut self,
+        prompt: &str,
+        mut cancel: crate::CancelSignal,
+    ) -> io::Result<TaskOutcome> {
+        if cancel.is_cancelled() {
+            return Ok(TaskOutcome::cancelled(Vec::new()));
+        }
         if self.closed {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -265,102 +270,60 @@ impl HttpSession for GenericHttpSession {
         let deadline = Instant::now() + self.config.turn_timeout();
         let mut transport_err: Option<String> = None;
 
-        match self.params.mode {
-            GenericMode::Json => {
-                match self.transport.send_buffered(request, Some(deadline)).await {
-                    Ok(resp) => {
-                        events.extend(decode_json_response(
-                            &resp,
-                            &self.params.response,
-                            &turn_tag,
-                        ));
+        let request =
+            self.transport
+                .send_exchange(request, deadline, self.params.mode == GenericMode::Sse);
+        let Some(response) = cancel.until_cancelled(request).await else {
+            return Ok(TaskOutcome::cancelled(events));
+        };
+        match response {
+            Ok(SseResponse::Stream(mut stream)) => {
+                let mut state = GenericSseState::new(&turn_tag, stream.status().as_u16());
+                let mut batch = Vec::new();
+                loop {
+                    batch.clear();
+                    let read = cancel.until_cancelled(stream.next_batch(&mut batch)).await;
+                    for ev in &batch {
+                        state.on_frame(&ev.data, &self.params.response, &mut events);
                     }
-                    Err(error) => {
-                        let msg = self.scrubber.scrub_str(&error.to_string());
-                        events.push(ModelEvent::CaptureError {
-                            response_id: None,
-                            error: msg.clone(),
-                            status_code: None,
-                        });
-                        events.push(ModelEvent::Complete {
-                            response_id: None,
-                            status: ModelStatus::Failed,
-                            usage: None,
-                            error: Some(msg.clone()),
-                            status_code: None,
-                            detail: None,
-                        });
-                        transport_err = Some(msg);
-                    }
-                }
-            }
-            GenericMode::Sse => match self.transport.open_sse(request, Some(deadline)).await {
-                Ok(SseResponse::Stream(mut stream)) => {
-                    let status_code = stream.status().as_u16();
-                    let mut sse_state = GenericSseState::new(&turn_tag, status_code);
-                    let mut raw_batch = Vec::new();
-                    loop {
-                        raw_batch.clear();
-                        match stream.next_batch(&mut raw_batch).await {
-                            SseReadStep::Events => {
-                                for ev in &raw_batch {
-                                    sse_state.on_frame(
-                                        &ev.data,
-                                        &self.params.response,
-                                        &mut events,
-                                    );
-                                }
-                                if sse_state.finalized {
-                                    break;
-                                }
-                            }
-                            SseReadStep::Complete => {
-                                sse_state.finish_complete(&mut events);
-                                break;
-                            }
-                            SseReadStep::Interrupted(error) => {
-                                for ev in &raw_batch {
-                                    sse_state.on_frame(
-                                        &ev.data,
-                                        &self.params.response,
-                                        &mut events,
-                                    );
-                                }
-                                if !sse_state.finalized {
-                                    let scrubbed = self.scrubber.scrub_str(&error);
-                                    sse_state.finish_interrupted(scrubbed.clone(), &mut events);
-                                    transport_err = Some(scrubbed);
-                                }
+                    match read {
+                        Some(SseReadStep::Events) => {
+                            if state.finalized && stream.can_finish_at_terminal() {
                                 break;
                             }
                         }
+                        Some(SseReadStep::Complete) => {
+                            state.finish_complete(&mut events);
+                            break;
+                        }
+                        Some(SseReadStep::Interrupted(error)) => {
+                            let error = self.scrubber.scrub_str(&error);
+                            state.finish_interrupted(error.clone(), &mut events);
+                            transport_err = Some(error);
+                            break;
+                        }
+                        None => {
+                            state.finish_interrupted("turn cancelled".to_owned(), &mut events);
+                            return Ok(TaskOutcome::cancelled(events));
+                        }
                     }
                 }
-                Ok(SseResponse::Buffered(resp)) | Ok(SseResponse::HttpError(resp)) => {
-                    events.extend(decode_json_response(
-                        &resp,
-                        &self.params.response,
-                        &turn_tag,
-                    ));
-                }
-                Err(error) => {
-                    let msg = self.scrubber.scrub_str(&error.to_string());
-                    events.push(ModelEvent::CaptureError {
-                        response_id: None,
-                        error: msg.clone(),
-                        status_code: None,
-                    });
-                    events.push(ModelEvent::Complete {
-                        response_id: None,
-                        status: ModelStatus::Failed,
-                        usage: None,
-                        error: Some(msg.clone()),
-                        status_code: None,
-                        detail: None,
-                    });
-                    transport_err = Some(msg);
-                }
-            },
+            }
+            Ok(SseResponse::Buffered(resp) | SseResponse::HttpError(resp)) => {
+                events.extend(decode_json_response(
+                    &resp,
+                    &self.params.response,
+                    &turn_tag,
+                ));
+            }
+            Err(error) => {
+                return Ok(TaskOutcome::failed_exchange(
+                    events,
+                    &error,
+                    &self.scrubber,
+                    None,
+                ));
+            }
         }
 
         Ok(TaskOutcome::from_model_events(events, transport_err))
@@ -373,16 +336,21 @@ impl HttpSession for GenericHttpSession {
         self.closed = true;
         if let Some(session_cfg) = &self.params.session
             && let Some(close_cfg) = &session_cfg.close
-            && let Ok((req, _)) = self.render_request(
+        {
+            let (req, _) = self.render_request(
                 &close_cfg.method,
                 &close_cfg.path,
                 &close_cfg.headers,
                 close_cfg.body.as_ref(),
                 None,
-            )
-        {
+            )?;
             let deadline = Instant::now() + self.config.request_timeout();
-            let _ = self.transport.send_buffered(req, Some(deadline)).await;
+            let resp = self.transport.send_buffered(req, Some(deadline)).await?;
+            crate::session::check_session_response(
+                &resp,
+                "generic_http session.close",
+                &self.scrubber,
+            )?;
         }
         Ok(())
     }
@@ -397,6 +365,7 @@ struct GenericSseState {
     saw_final_message: bool,
     accumulated_delta: String,
     delta_capped: bool,
+    saw_delta: bool,
     parse_errors: usize,
     last_parse_error: Option<String>,
     tool_seq: u64,
@@ -415,6 +384,7 @@ impl GenericSseState {
             saw_final_message: false,
             accumulated_delta: String::new(),
             delta_capped: false,
+            saw_delta: false,
             parse_errors: 0,
             last_parse_error: None,
             tool_seq: 0,
@@ -451,6 +421,7 @@ impl GenericSseState {
             });
             if self.parse_errors >= MAX_GENERIC_SSE_PARSE_ERRORS {
                 self.finalized = true;
+                self.flush_delta(MessageKind::Unknown, out);
                 out.push(ModelEvent::Complete {
                     response_id: None,
                     status: ModelStatus::Failed,
@@ -478,6 +449,7 @@ impl GenericSseState {
             && let Some(err_msg) = select_error_string(&value, err_sel)
         {
             self.finalized = true;
+            self.flush_delta(MessageKind::Unknown, out);
             out.push(ModelEvent::CaptureError {
                 response_id: None,
                 error: err_msg.clone(),
@@ -562,6 +534,7 @@ impl GenericSseState {
             });
             return;
         }
+        self.saw_delta = true;
         self.accumulated_delta.push_str(delta);
         out.push(ModelEvent::MessageDelta {
             response_id: None,
@@ -570,6 +543,20 @@ impl GenericSseState {
             delta: delta.to_owned(),
             delta_truncated: false,
         });
+    }
+
+    fn flush_delta(&mut self, message_kind: MessageKind, out: &mut Vec<ModelEvent>) {
+        if !self.saw_final_message && self.saw_delta {
+            out.push(ModelEvent::Message {
+                response_id: None,
+                item_id: self.msg_item_id.clone(),
+                role: Some("assistant".to_owned()),
+                message_kind,
+                phase: None,
+                finish_reason: (message_kind == MessageKind::Final).then(|| "stop".to_owned()),
+                text: std::mem::take(&mut self.accumulated_delta),
+            });
+        }
     }
 
     fn finish_complete(&mut self, out: &mut Vec<ModelEvent>) {
@@ -592,25 +579,8 @@ impl GenericSseState {
             });
             return;
         }
-        if !self.saw_final_message && !self.accumulated_delta.is_empty() {
-            out.push(ModelEvent::Message {
-                response_id: None,
-                item_id: self.msg_item_id.clone(),
-                role: Some("assistant".to_owned()),
-                message_kind: MessageKind::Final,
-                phase: None,
-                finish_reason: Some("stop".to_owned()),
-                text: std::mem::take(&mut self.accumulated_delta),
-            });
-        }
-        out.push(ModelEvent::Complete {
-            response_id: None,
-            status: ModelStatus::Completed,
-            usage: self.last_usage.clone(),
-            error: None,
-            status_code: Some(self.status_code),
-            detail: None,
-        });
+        self.flush_delta(MessageKind::Final, out);
+        finish_mapped_response(out, self.status_code, self.last_usage.take());
     }
 
     fn finish_interrupted(&mut self, error: String, out: &mut Vec<ModelEvent>) {
@@ -618,17 +588,7 @@ impl GenericSseState {
             return;
         }
         self.finalized = true;
-        if !self.saw_final_message && !self.accumulated_delta.is_empty() {
-            out.push(ModelEvent::Message {
-                response_id: None,
-                item_id: self.msg_item_id.clone(),
-                role: Some("assistant".to_owned()),
-                message_kind: MessageKind::Unknown,
-                phase: None,
-                finish_reason: None,
-                text: std::mem::take(&mut self.accumulated_delta),
-            });
-        }
+        self.flush_delta(MessageKind::Unknown, out);
         out.push(ModelEvent::CaptureError {
             response_id: None,
             error: error.clone(),
@@ -762,16 +722,42 @@ fn decode_json_response(
         });
     }
 
-    let usage = extract_usage(&value, mapping);
+    finish_mapped_response(&mut out, status_code, extract_usage(&value, mapping));
+    out
+}
+
+/// Valid JSON, a usage counter, or an SSE sentinel cannot prove we saw the answer.
+/// A matching empty string is a message. A tool-only turn needs no assistant text.
+fn finish_mapped_response(out: &mut Vec<ModelEvent>, status_code: u16, usage: Option<Usage>) {
+    let mapped = out.iter().any(|event| {
+        matches!(
+            event,
+            ModelEvent::Message { .. }
+                | ModelEvent::ToolCall { .. }
+                | ModelEvent::ToolResult { .. }
+        )
+    });
+    let error = (!mapped)
+        .then(|| "generic_http response mapping matched no text or tool output".to_owned());
+    if let Some(message) = &error {
+        out.push(ModelEvent::CaptureError {
+            response_id: None,
+            error: message.clone(),
+            status_code: Some(status_code),
+        });
+    }
     out.push(ModelEvent::Complete {
         response_id: None,
-        status: ModelStatus::Completed,
+        status: if mapped {
+            ModelStatus::Completed
+        } else {
+            ModelStatus::Failed
+        },
         usage,
-        error: None,
+        error,
         status_code: Some(status_code),
         detail: None,
     });
-    out
 }
 
 fn extract_tools(
@@ -916,6 +902,77 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    #[test]
+    fn streaming_errors_keep_the_received_text_without_marking_it_final() {
+        let mapping: GenericResponseMapping = serde_json::from_value(json!({
+            "delta_selector": "$.chunk", "error_selector":"$.error"
+        }))
+        .unwrap();
+        for error in [r#"{"error":"stopped"}"#, "invalid json"] {
+            let mut state = GenericSseState::new("partial", 200);
+            let mut events = Vec::new();
+            state.on_frame(r#"{"chunk":"received"}"#, &mapping, &mut events);
+            for _ in 0..MAX_GENERIC_SSE_PARSE_ERRORS {
+                state.on_frame(error, &mapping, &mut events);
+            }
+            state.finish_complete(&mut events);
+            let task = TaskOutcome::from_model_events(events, None);
+            assert_eq!(task.status, TaskStatus::Failed);
+            assert_eq!(task.last_message_text(), Some("received"));
+            assert_eq!(
+                task.events
+                    .iter()
+                    .filter(|ev| matches!(
+                        ev,
+                        ModelEvent::Message {
+                            message_kind: MessageKind::Unknown,
+                            ..
+                        }
+                    ))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn mapping_requires_output_but_allows_empty_text_and_tool_only_json_and_sse() {
+        let mapping: GenericResponseMapping = serde_json::from_value(json!({
+            "text_selector": "$.reply",
+            "tool_call_selector": {"items":"$.tools[*]", "name":"$.name", "arguments":"$.args"}
+        }))
+        .unwrap();
+        for (value, expect) in [
+            (json!({"renamed":"answer"}), TaskStatus::Failed),
+            (json!({"reply":{"text":"answer"}}), TaskStatus::Failed),
+            (json!({"usage":{"total":12}}), TaskStatus::Failed),
+            (json!({"reply":""}), TaskStatus::Completed),
+            (
+                json!({"tools":[{"name":"lookup","args":{}}]}),
+                TaskStatus::Completed,
+            ),
+        ] {
+            let buffered = BufferedResponse {
+                status: http::StatusCode::OK,
+                headers: Default::default(),
+                body: value.to_string().into_bytes(),
+            };
+            let mut state = GenericSseState::new("step", 200);
+            let mut streamed = Vec::new();
+            state.on_frame(&value.to_string(), &mapping, &mut streamed);
+            state.finish_complete(&mut streamed);
+            for events in [decode_json_response(&buffered, &mapping, "step"), streamed] {
+                let task = TaskOutcome::from_model_events(events, None);
+                assert_eq!(task.status, expect, "{value} -> {task:?}");
+                if value["reply"] == "" {
+                    assert_eq!(task.last_message_text(), Some(""));
+                } else if expect == TaskStatus::Failed {
+                    assert!(task.error.unwrap().contains("mapping"));
+                }
+            }
+        }
+    }
 
     async fn read_http(socket: &mut tokio::net::TcpStream) -> (String, String, Value) {
         let mut buf = Vec::new();

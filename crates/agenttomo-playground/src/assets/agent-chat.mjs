@@ -1,6 +1,7 @@
 // Stable conversation nodes. Trajectory projection and execution controls live in AgentView.
 import { externalLinkIcon, copyIcon, userIcon } from "./icons.mjs";
 import { copyWithFeedback } from "./copy-text.mjs";
+import { downloadOnly, payloadDownload } from "./agent-payload.mjs";
 import { markdownContent } from "./agent-markdown.mjs";
 import { capturedTime as time, elapsedTime, isFinalMessage, orderedRounds } from "./agent-model.mjs";
 
@@ -44,8 +45,8 @@ function errorHint(error, agent) {
 }
 
 export class AgentChat {
-  constructor({root, section, onTool, onMessage, onTask, onModel}) {
-    Object.assign(this, {root, section, onTool, onMessage, onTask, onModel});
+  constructor({root, section, load, onTool, onMessage, onTask, onModel}) {
+    Object.assign(this, {root, section, load, onTool, onMessage, onTask, onModel});
     this.agent = {name:"Agent", avatar:">_"};
     this.records = new Map();
     this.pendingTasks = new Set();
@@ -173,7 +174,7 @@ export class AgentChat {
       }
       if (task.state !== "running") {
         const elapsed = elapsedTime(task, task.started);
-        text(record.outcome, task.finished?.data.context_reset ? "Next prompt starts a new conversation" : duration(elapsed));
+        text(record.outcome, task.resetAfter ? "Next prompt starts a new conversation" : duration(elapsed));
         record.outcome.dataset.state = task.state;
       } else {
         record.outcome.dataset.state = "running";
@@ -278,6 +279,17 @@ export class AgentChat {
     return {root,body,notice};
   }
   updateMessage(record, message) {
+    if (record.event !== message.event) {
+      record.event = message.event;
+      record.download?.remove();
+      record.controller?.abort();
+      const ref = message.event.data.payload;
+      if (downloadOnly(ref)) {
+        record.controller = new AbortController();
+        record.download = payloadDownload(ref, this.load, record.controller.signal);
+        record.root.append(record.download);
+      }
+    }
     record.notice.hidden = !message.partial;
     if (message.partial) text(record.notice, message.captureError ? `Partial answer · ${message.captureError}` : "Loading the full answer…");
     if (message.complete) {
@@ -335,7 +347,7 @@ export class AgentChat {
     if (!record) return;
     if (task.state === "running") {
       text(record.progress, taskProgress(task));
-      text(record.outcome, (task.started?.data.context_reset ? "Running in a new conversation · " : "") + duration(elapsedTime(task, task.started)));
+      text(record.outcome, (task.resetBefore ? "Running in a new conversation · " : "") + duration(elapsedTime(task, task.started)));
     }
     for (const node of record.entries.values()) {
       if (!node.tool) continue;

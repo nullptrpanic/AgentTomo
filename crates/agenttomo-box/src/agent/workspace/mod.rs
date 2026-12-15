@@ -8,6 +8,9 @@
 
 mod fs;
 mod loopback;
+mod output;
+
+use output::{Output, drain_pipes, stream_pipe};
 
 use super::Scope;
 use crate::{execution::protocol, recording::Observation};
@@ -26,7 +29,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     process::{Child, Command},
     sync::mpsc,
@@ -34,7 +37,6 @@ use tokio::{
 };
 
 pub const SOCKET: &str = "/records/control/workspace.sock";
-const STREAM_CHUNK_BYTES: usize = 8192;
 const MAX_STDERR_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn load_spec() -> io::Result<Option<WorkspaceSpec>> {
@@ -103,47 +105,6 @@ fn spawn_traced(
         .spawn()
 }
 
-async fn stream_pipe(
-    mut input: impl AsyncRead + Unpin,
-    handle_id: u64,
-    is_stdout: bool,
-    max_total: Option<usize>,
-    events: mpsc::Sender<WorkspaceEvent>,
-) {
-    let mut buffer = [0; STREAM_CHUNK_BYTES];
-    let mut sent = 0usize;
-    while let Ok(count) = input.read(&mut buffer).await {
-        if count == 0 {
-            break;
-        }
-        let emit = match max_total {
-            Some(limit) => {
-                let allowed = limit.saturating_sub(sent);
-                sent += count.min(allowed);
-                count.min(allowed)
-            }
-            None => count,
-        };
-        if emit == 0 {
-            continue;
-        }
-        let event = if is_stdout {
-            WorkspaceEvent::ProcessStdout {
-                handle_id,
-                bytes: buffer[..emit].to_vec(),
-            }
-        } else {
-            WorkspaceEvent::ProcessStderr {
-                handle_id,
-                bytes: buffer[..emit].to_vec(),
-            }
-        };
-        if events.send(event).await.is_err() {
-            break;
-        }
-    }
-}
-
 pub async fn run() -> io::Result<u8> {
     let spec = load_spec()?
         .ok_or_else(|| io::Error::other("workspace requires an agent specification"))?;
@@ -162,9 +123,9 @@ pub async fn run() -> io::Result<u8> {
     configure_command(&spec, &mut terminal)?;
     let mut terminal = terminal.kill_on_drop(true).spawn()?;
 
-    let (read, mut write) = connection.into_split();
+    let (read, write) = connection.into_split();
     let mut control = protocol::Reader::new(BufReader::new(read));
-    let (out_tx, mut out_rx) = mpsc::channel::<WorkspaceEvent>(128);
+    let (mut output, mut out_rx) = Output::new(write);
     let children: Arc<Mutex<HashMap<u64, ChildInfo>>> = Default::default();
     let mut loopback_tasks: HashMap<u64, JoinHandle<()>> = HashMap::new();
 
@@ -181,7 +142,7 @@ pub async fn run() -> io::Result<u8> {
                 return Ok(status?.code().unwrap_or(125) as u8);
             }
             Some(event) = out_rx.recv() => {
-                protocol::send(&mut write, &event).await?;
+                output.write(event).await?;
             }
             request = control.receive::<WorkspaceRequest>() => {
                 let request = match request {
@@ -237,21 +198,17 @@ pub async fn run() -> io::Result<u8> {
                         })();
                         match spawned {
                             Err(error) => {
-                                let _ = out_tx
-                                    .send(WorkspaceEvent::ProcessStartFailed {
-                                        handle_id,
-                                        error: error.to_string(),
-                                    })
-                                    .await;
+                                output.write(WorkspaceEvent::ProcessStartFailed {
+                                    handle_id,
+                                    error: error.to_string(),
+                                }).await?;
                             }
                             Ok((mut child, loopback)) => {
                                 let Some(pid) = child.id() else {
-                                    let _ = out_tx
-                                        .send(WorkspaceEvent::ProcessStartFailed {
-                                            handle_id,
-                                            error: "spawned process exited before reporting PID".into(),
-                                        })
-                                        .await;
+                                    output.write(WorkspaceEvent::ProcessStartFailed {
+                                        handle_id,
+                                        error: "spawned process exited before reporting PID".into(),
+                                    }).await?;
                                     continue;
                                 };
                                 let group = nix::unistd::Pid::from_raw(pid as i32);
@@ -264,6 +221,12 @@ pub async fn run() -> io::Result<u8> {
                                         loopback,
                                     },
                                 );
+                                // Notify the host before releasing input or starting any stream reader.
+                                output.write(WorkspaceEvent::ProcessStarted {
+                                    handle_id,
+                                    pid,
+                                    loopback_port: loopback.map(|addr| addr.port()),
+                                }).await?;
                                 if let Some(input_bytes) = stdin
                                     && let Some(mut child_stdin) = child.stdin.take()
                                 {
@@ -273,11 +236,11 @@ pub async fn run() -> io::Result<u8> {
                                     });
                                 }
                                 let stdout_task = child.stdout.take().map(|stdout| {
-                                    let tx = out_tx.clone();
+                                    let tx = output.sender();
                                     tokio::spawn(stream_pipe(stdout, handle_id, true, None, tx))
                                 });
                                 let stderr_task = child.stderr.take().map(|stderr| {
-                                    let tx = out_tx.clone();
+                                    let tx = output.sender();
                                     tokio::spawn(stream_pipe(
                                         stderr,
                                         handle_id,
@@ -286,28 +249,13 @@ pub async fn run() -> io::Result<u8> {
                                         tx,
                                     ))
                                 });
-                                let _ = out_tx
-                                    .send(WorkspaceEvent::ProcessStarted {
-                                        handle_id,
-                                        pid,
-                                        loopback_port: loopback.map(|addr| addr.port()),
-                                    })
-                                    .await;
                                 let registry = children.clone();
-                                let tx = out_tx.clone();
+                                let tx = output.sender();
                                 tokio::spawn(async move {
                                     let code = child.wait().await.ok().and_then(|s| s.code());
                                     registry.lock().unwrap().remove(&handle_id);
                                     // Bound pipe draining even if a surviving descendant holds stdout/stderr.
-                                    let drain = async {
-                                        if let Some(task) = stdout_task {
-                                            let _ = task.await;
-                                        }
-                                        if let Some(task) = stderr_task {
-                                            let _ = task.await;
-                                        }
-                                    };
-                                    let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+                                    drain_pipes(stdout_task, stderr_task, Duration::from_secs(2)).await;
                                     let _ = tx
                                         .send(WorkspaceEvent::ProcessExited {
                                             handle_id,
@@ -350,7 +298,7 @@ pub async fn run() -> io::Result<u8> {
                             .unwrap()
                             .get(&handle_id)
                             .and_then(|info| info.loopback.map(|addr| (info.pid, addr.port())));
-                        let tx = out_tx.clone();
+                        let tx = output.sender();
                         let task = tokio::spawn(async move {
                             let error = match target {
                                 Some((pid, port)) => {
@@ -381,7 +329,7 @@ pub async fn run() -> io::Result<u8> {
                             .unwrap()
                             .get(&handle_id)
                             .and_then(|info| info.loopback.map(|addr| (info.pid, addr)));
-                        let tx = out_tx.clone();
+                        let tx = output.sender();
                         let task = tokio::spawn(async move {
                             let error = match target {
                                 Some((pid, addr)) => loopback::http_request(
@@ -418,7 +366,7 @@ pub async fn run() -> io::Result<u8> {
                         path,
                         subdirs,
                     } => {
-                        let tx = out_tx.clone();
+                        let tx = output.sender();
                         tokio::spawn(async move {
                             let event = match fs::create_dir(&path, &subdirs).await {
                                 Ok(overlay) => WorkspaceEvent::DirCreated {
@@ -441,7 +389,7 @@ pub async fn run() -> io::Result<u8> {
                         relative,
                         contents,
                     } => {
-                        let tx = out_tx.clone();
+                        let tx = output.sender();
                         tokio::spawn(async move {
                             let error = fs::write_file(&root, &relative, &contents)
                                 .await
@@ -457,7 +405,7 @@ pub async fn run() -> io::Result<u8> {
                         path,
                         max_bytes,
                     } => {
-                        let tx = out_tx.clone();
+                        let tx = output.sender();
                         tokio::spawn(async move {
                             let event = match fs::read_file(&path, max_bytes).await {
                                 Ok(Some(bytes)) => WorkspaceEvent::FileRead {

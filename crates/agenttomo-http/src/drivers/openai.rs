@@ -5,7 +5,10 @@ use crate::{
         PROVIDER_CHAT_COMPLETIONS, PROVIDER_RESPONSES, ResponsesParams, TargetConfig,
     },
     redact::SecretScrubber,
-    session::{HttpSession, SessionInfo, TargetProvider, TaskOutcome, execute_protocol_exchange},
+    session::{
+        HttpSession, SessionInfo, TargetProvider, TaskOutcome,
+        execute_protocol_exchange_cancellable,
+    },
     transport::{HttpRequest, HttpTransport},
 };
 use agenttomo_core::{
@@ -93,6 +96,15 @@ impl HttpSession for OpenAiChatSession {
     }
 
     async fn send_turn(&mut self, prompt: &str) -> io::Result<TaskOutcome> {
+        self.send_turn_cancellable(prompt, crate::CancelSignal::never())
+            .await
+    }
+
+    async fn send_turn_cancellable(
+        &mut self,
+        prompt: &str,
+        cancel: crate::CancelSignal,
+    ) -> io::Result<TaskOutcome> {
         if self.closed {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -126,13 +138,14 @@ impl HttpSession for OpenAiChatSession {
         }
 
         let deadline = Instant::now() + self.config.turn_timeout();
-        let outcome = execute_protocol_exchange(
+        let outcome = execute_protocol_exchange_cancellable(
             &self.transport,
             &self.scrubber,
             &ChatCompletions,
             request,
             self.params.stream,
             deadline,
+            cancel,
         )
         .await?;
 
@@ -222,6 +235,15 @@ impl HttpSession for OpenAiResponsesSession {
     }
 
     async fn send_turn(&mut self, prompt: &str) -> io::Result<TaskOutcome> {
+        self.send_turn_cancellable(prompt, crate::CancelSignal::never())
+            .await
+    }
+
+    async fn send_turn_cancellable(
+        &mut self,
+        prompt: &str,
+        cancel: crate::CancelSignal,
+    ) -> io::Result<TaskOutcome> {
         if self.closed {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -253,13 +275,14 @@ impl HttpSession for OpenAiResponsesSession {
         }
 
         let deadline = Instant::now() + self.config.turn_timeout();
-        let outcome = execute_protocol_exchange(
+        let outcome = execute_protocol_exchange_cancellable(
             &self.transport,
             &self.scrubber,
             &Responses,
             request,
             self.params.stream,
             deadline,
+            cancel,
         )
         .await?;
 
@@ -285,40 +308,9 @@ mod tests {
     use super::*;
     use crate::drivers::build_provider;
     use agenttomo_core::protocol::ModelEvent;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-    };
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
 
-    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> (String, Value) {
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 4096];
-        let header_end = loop {
-            let n = socket.read(&mut tmp).await.unwrap();
-            assert!(n > 0);
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-        let content_len = head
-            .lines()
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                k.eq_ignore_ascii_case("content-length")
-                    .then(|| v.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap_or(0);
-        while buf.len() < header_end + content_len {
-            let n = socket.read(&mut tmp).await.unwrap();
-            assert!(n > 0);
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        let body = serde_json::from_slice(&buf[header_end..header_end + content_len]).unwrap();
-        (head, body)
-    }
+    use crate::read_test_request as read_http_request;
 
     #[tokio::test]
     async fn chat_completions_multi_turn_sse_preserves_history_usage_and_fresh_sessions() {

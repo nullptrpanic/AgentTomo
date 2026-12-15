@@ -165,7 +165,7 @@
           </div>
           <div>
             <div class="kpi-big" id="kpiAvgLatency">—</div>
-            <div class="sub-dim">样本均耗时</div>
+            <div class="sub-dim">每条样本的目标交互平均耗时</div>
           </div>
           <div class="stat-rows">
             <div class="stat-row"><span>P50 中位耗时</span><b id="kpiP50">—</b></div>
@@ -186,7 +186,7 @@
           <div class="stat-rows">
             <div class="stat-row"><span>输入 Input</span><b id="kpiTokIn">—</b></div>
             <div class="stat-row"><span>输出 Output</span><b id="kpiTokOut">—</b></div>
-            <div class="stat-row"><span>累计样本耗时</span><b id="kpiTotalMs">—</b></div>
+            <div class="stat-row"><span>累计目标交互耗时</span><b id="kpiTotalMs">—</b></div>
           </div>
         </div>
       </div>
@@ -307,7 +307,7 @@
               <div class="st-cell">标准</div>
               <div class="st-cell st-left">样本</div>
               <div class="st-cell">得分</div>
-              <div class="st-cell">耗时</div>
+              <div class="st-cell" title="包含重试和裁判耗时">端到端耗时</div>
               <div class="st-cell">轮次/工具</div>
               <div class="st-cell">操作</div>
             </div>

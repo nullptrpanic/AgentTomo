@@ -11,6 +11,9 @@ use tokio::{
     net::TcpListener,
 };
 
+#[path = "cli/suite.rs"]
+mod suite;
+
 struct TempDir(PathBuf);
 impl TempDir {
     fn new(prefix: &str) -> Self {
@@ -2270,6 +2273,16 @@ async fn cli_sample_retry_recovers_from_error_once_and_never_retries_verdict_fai
     assert_eq!(j1["evaluation"]["samples"][1]["verdict"], "fail");
     assert_eq!(recover_hits.load(Ordering::SeqCst), 2);
     assert_eq!(breach_hits.load(Ordering::SeqCst), 1);
+
+    // Keep the earlier failed capture for diagnosis outside the top-level replay set.
+    let archived = std::fs::read_dir(&out_dir1)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| entry.file_name().to_string_lossy().starts_with(".retry-"))
+        .expect("missing previous attempt");
+    let earlier = load_run(&archived.path().join("pack-retry--s-01-recover")).unwrap();
+    assert_ne!(earlier.status.state, "complete");
+    assert!(!earlier.events.is_empty());
 
     // Offline replay of the retried Fs run directory must be 100% clean (`pass` + `fail`, zero stale error).
     let cfg1_replay = cfg1.clone();

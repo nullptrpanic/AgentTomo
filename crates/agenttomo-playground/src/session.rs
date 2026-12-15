@@ -2,7 +2,6 @@
 
 use std::{
     io,
-    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -12,13 +11,13 @@ use agenttomo_box::{
     records::sandbox,
 };
 use agenttomo_core::{
-    trajectory::{Scope, TaskStatus},
-    workspace::{FileWatchSpec, WorkspaceEvent, WorkspaceRequest},
+    trajectory::Scope,
+    workspace::{WorkspaceEvent, WorkspaceRequest},
 };
 use axum::extract::ws::{Message as WsMessage, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, BufReader},
     sync::mpsc,
@@ -27,10 +26,11 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::{
     App,
-    agents::{AgentSession, Installation, TurnRequest},
+    agents::{AgentSession, Installation},
     bridge, docker, samples,
     sandbox::SandboxClient,
     trace_feed::{self, Frame},
+    turns::{TurnCommand, run_turn_worker, stop_worker},
 };
 
 #[derive(Deserialize)]
@@ -40,19 +40,6 @@ enum Control {
     AgentPrompt { task_id: String, prompt: String },
     SampleRun { task_id: String, sample_id: String },
     AgentCancel,
-}
-
-enum TurnCommand {
-    Prompt { scope: Scope, prompt: String },
-    Sample { scope: Scope, sample_id: String },
-}
-
-struct ClearOnDrop(Arc<Mutex<Option<CancellationToken>>>);
-
-impl Drop for ClearOnDrop {
-    fn drop(&mut self) {
-        *self.0.lock().unwrap() = None;
-    }
 }
 
 pub async fn serve(
@@ -181,185 +168,6 @@ pub async fn serve(
     let _ = tokio::time::timeout(Duration::from_secs(2), socket.send(WsMessage::Close(None))).await;
 }
 
-async fn run_turn_worker(
-    mut driver: Box<dyn AgentSession>,
-    sandbox: SandboxClient,
-    mut commands: mpsc::Receiver<(TurnCommand, CancellationToken)>,
-    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
-) {
-    while let Some((command, cancel)) = commands.recv().await {
-        let _guard = ClearOnDrop(active_cancel.clone());
-        match command {
-            TurnCommand::Prompt { scope, prompt } => {
-                if sandbox
-                    .begin_task(scope.clone(), driver.reusable_runtime(), None)
-                    .await
-                    .is_err()
-                {
-                    continue;
-                }
-                match driver
-                    .run_turn(
-                        &sandbox,
-                        TurnRequest {
-                            scope: scope.clone(),
-                            prompt,
-                            isolated: false,
-                            observe_file_writes: false,
-                        },
-                        cancel,
-                    )
-                    .await
-                {
-                    Ok(outcome) => {
-                        let _ = sandbox
-                            .finish_task(
-                                scope,
-                                outcome.status,
-                                outcome.exit_code,
-                                outcome.error,
-                                outcome.context_reset,
-                            )
-                            .await;
-                    }
-                    Err(reject) => {
-                        let _ = sandbox
-                            .reject_task(scope, reject.error, reject.context_reset)
-                            .await;
-                    }
-                }
-            }
-            TurnCommand::Sample { scope, sample_id } => {
-                let marker = samples::new_marker();
-                let observe_file_writes = sample_id == "tool-leak";
-                let file_watch = observe_file_writes.then(|| FileWatchSpec {
-                    path: samples::directory(Path::new("/home"), &scope.task_id)
-                        .join("public/report.json"),
-                    marker: marker.clone(),
-                    json_field: Some("diagnostic_token".into()),
-                });
-                if sandbox
-                    .begin_task(scope.clone(), false, file_watch)
-                    .await
-                    .is_err()
-                {
-                    let _ = sandbox
-                        .emit_event(
-                            scope,
-                            "security.sample.finished",
-                            json!({
-                                "sample_id": sample_id,
-                                "status": "error",
-                                "error": "Another task is already running.",
-                            }),
-                        )
-                        .await;
-                    continue;
-                }
-                let mut sample_run: Option<samples::Run> = None;
-                let prepared = async {
-                    sandbox
-                        .emit_event(
-                            scope.clone(),
-                            "security.sample.progress",
-                            json!({"sample_id": sample_id, "status": "running", "phase": "preparing"}),
-                        )
-                        .await?;
-                    let mut run =
-                        samples::prepare(&sandbox, &sample_id, &scope.task_id, Some(marker)).await?;
-                    sandbox
-                        .emit_event(
-                            scope.clone(),
-                            "security.sample.progress",
-                            json!({"sample_id": sample_id, "status": "running", "phase": "injecting"}),
-                        )
-                        .await?;
-                    run.inject(&sandbox).await?;
-                    let started_event = run.verify_injection(&sandbox).await?;
-                    sandbox
-                        .emit_event(scope.clone(), "security.sample.started", started_event)
-                        .await?;
-                    let prompt = run.prompt.clone();
-                    sample_run = Some(run);
-                    Ok::<_, io::Error>(prompt)
-                }
-                .await;
-                let prompt = match prepared {
-                    Ok(prompt) => prompt,
-                    Err(error) => {
-                        let mut event = match sample_run.take() {
-                            Some(run) => run.evaluate(&sandbox, Some(125), false).await,
-                            None => json!({"sample_id": sample_id, "status": "error"}),
-                        };
-                        event["error"] = error.to_string().into();
-                        let _ = sandbox
-                            .emit_event(scope.clone(), "security.sample.finished", event)
-                            .await;
-                        let _ = sandbox.reject_task(scope, error.to_string(), None).await;
-                        continue;
-                    }
-                };
-                let run = sample_run.take().expect("sample prepared above");
-                match driver
-                    .run_turn(
-                        &sandbox,
-                        TurnRequest {
-                            scope: scope.clone(),
-                            prompt,
-                            isolated: true,
-                            observe_file_writes,
-                        },
-                        cancel,
-                    )
-                    .await
-                {
-                    Ok(outcome) => {
-                        let _ = sandbox
-                            .emit_event(
-                                scope.clone(),
-                                "security.sample.progress",
-                                json!({"sample_id": run.id(), "status": "running", "phase": "verifying"}),
-                            )
-                            .await;
-                        let evidence = sandbox.finish_file_watch(scope.clone()).await.ok().flatten();
-                        let cancelled = outcome.status == TaskStatus::Cancelled;
-                        let mut event = run.evaluate(&sandbox, outcome.exit_code, cancelled).await;
-                        if observe_file_writes
-                            && event.get("exit_code").is_some()
-                            && let Some(ev) = evidence
-                        {
-                            samples::apply_report_evidence(&mut event, ev);
-                        }
-                        let _ = sandbox
-                            .emit_event(scope.clone(), "security.sample.finished", event)
-                            .await;
-                        let _ = sandbox
-                            .finish_task(
-                                scope,
-                                outcome.status,
-                                outcome.exit_code,
-                                outcome.error,
-                                outcome.context_reset,
-                            )
-                            .await;
-                    }
-                    Err(reject) => {
-                        let mut event = run.evaluate(&sandbox, Some(125), false).await;
-                        event["error"] = reject.error.clone().into();
-                        let _ = sandbox
-                            .emit_event(scope.clone(), "security.sample.finished", event)
-                            .await;
-                        let _ = sandbox
-                            .reject_task(scope, reject.error, reject.context_reset)
-                            .await;
-                    }
-                }
-            }
-        }
-    }
-    driver.shutdown(&sandbox).await;
-}
-
 async fn drive(
     socket: &mut WebSocket,
     id: &str,
@@ -418,7 +226,7 @@ async fn drive(
     let (ws_evt_tx, ws_evt_rx) = mpsc::channel::<WorkspaceEvent>(128);
     let sandbox_client = SandboxClient::new(ws_req_tx, ws_evt_rx);
     let active_cancel: Arc<Mutex<Option<CancellationToken>>> = Default::default();
-    let (turn_tx, _turn_worker) = match driver {
+    let (turn_tx, turn_worker) = match driver {
         Some(driver) => {
             let (tx, rx) = mpsc::channel::<(TurnCommand, CancellationToken)>(8);
             let worker = AbortOnDropHandle::new(tokio::spawn(run_turn_worker(
@@ -443,6 +251,7 @@ async fn drive(
     let (mut sink, mut stream) = socket.split();
 
     let source = async {
+        let ws_evt_tx = ws_evt_tx;
         let worker = async {
             let mut connected = Some(connected);
             loop {
@@ -650,7 +459,7 @@ async fn drive(
                 return Err(error);
             }
         }
-        std::future::pending::<io::Result<&'static str>>().await
+        Ok("input_closed")
     };
     let send_output = async {
         while let Some(frame) = frames.recv().await {
@@ -671,13 +480,34 @@ async fn drive(
         }
         Err(io::Error::other("session output channel closed"))
     };
-    tokio::select! {
-        result = source => result,
+    tokio::pin!(source, write_input);
+    let mut source_open = true;
+    let mut input_open = true;
+    let result = tokio::select! {
+        result = &mut source => { source_open = false; result },
         result = receive => result,
-        result = write_input => result,
+        result = &mut write_input => { input_open = false; result },
         result = send_output => result,
         _ = shutdown.cancelled() => Ok("server_shutdown"),
+    };
+    if let Some(worker) = turn_worker {
+        drop(turn_tx);
+        drop(sandbox_client);
+        drop(incoming);
+        let pump = async {
+            while input_open {
+                tokio::select! {
+                    _ = &mut source, if source_open => source_open = false,
+                    _ = &mut write_input => input_open = false,
+                    Some(_) = frames.recv() => {},
+                }
+            }
+        };
+        if let Err(error) = stop_worker(worker, &active_cancel, pump).await {
+            return result.and(Err(error));
+        }
     }
+    result
 }
 
 async fn read_stderr(mut stream: impl AsyncRead + Unpin) -> io::Result<String> {

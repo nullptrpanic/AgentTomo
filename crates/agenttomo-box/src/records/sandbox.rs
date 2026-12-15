@@ -108,10 +108,23 @@ pub async fn initialize(
 }
 
 pub async fn completed(id: &str) -> io::Result<()> {
+    if !super::valid_session(id) {
+        return Err(io::Error::other("invalid session id"));
+    }
     let directory = Path::new(ROOT).join(id);
-    let status: Value = serde_json::from_slice(
-        &tokio::fs::read(directory.join("run/collection-status.json")).await?,
-    )?;
+    let run = directory.join("run");
+    let status =
+        tokio::task::spawn_blocking(move || agenttomo_core::store::read_collection_status(&run))
+            .await??;
+    if status.state != "complete"
+        || status.error.is_some()
+        || status.collector_pid != Some(std::process::id())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected collector completion status",
+        ));
+    }
     let body = serde_json::to_vec(&json!({"reason":"completed", "status":status}))?;
     agenttomo_core::storage::atomic_write_private(&directory.join("session-result.json"), &body)
         .await?;

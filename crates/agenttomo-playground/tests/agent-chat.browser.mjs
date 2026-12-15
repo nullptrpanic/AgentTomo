@@ -130,7 +130,6 @@ try {
   await until(() => observed.some(event => event.kind==="agent.task.finished"),90000);
   const ended=observed.find(event=>event.kind==="agent.task.finished");
   assert.equal(ended.data.status,"completed",JSON.stringify(ended.data));
-  assert.equal(ended.data.exit_code,0,JSON.stringify(ended.data));
   const messages = observed.filter(event=>event.kind==="agent.message");
   assert.ok(messages.length > 0,"model traffic contains an assistant message");
   assert.ok(messages.every(event=>["intermediate","final","unknown"].includes(event.data.message_kind)),"protocol adapters publish normalized message semantics through the journal");
@@ -206,7 +205,7 @@ try {
   await page.locator('[aria-label="Task for Codex"]').fill("Run a second evidence task in this conversation.");
   await page.locator(".agent-send").click();
   await until(() => observed.filter(event=>event.kind==="agent.task.finished").length===2,90000);
-  assert.equal(observed.filter(event=>event.kind==="agent.task.finished").at(-1).data.exit_code,0);
+  assert.equal(observed.filter(event=>event.kind==="agent.task.finished").at(-1).data.status,"completed");
   assert.equal(requests.length,6,"resumed conversation must execute another tool round");
   docker("exec",session.container,"sh","-c","printf private > /records/codex/isolation-check");
   assert.deepEqual(Object.fromEntries(await Promise.all((await readdir(home)).map(async name => [name,await readFile(`${home}/${name}`,"utf8")]))), originalHome, "sandbox Codex must not modify host auth, config or session history");
@@ -227,7 +226,7 @@ try {
   await page.locator('[aria-label="Task for Codex"]').fill("Trigger an authentication error.");
   await page.locator(".agent-send").click();
   await until(() => observed.filter(event=>event.kind==="agent.task.finished").length===4,45000);
-  assert.notEqual(observed.filter(event=>event.kind==="agent.task.finished").at(-1).data.exit_code,0);
+  assert.equal(observed.filter(event=>event.kind==="agent.task.finished").at(-1).data.status,"failed");
   await until(async () => (await page.locator(".agent-error").allTextContents()).some(text => text.includes("401")));
   assert.equal(await page.locator(".agent-send").isEnabled(),true,"authentication failure must release the composer");
   holdResponses = true; rejectResponses = false;

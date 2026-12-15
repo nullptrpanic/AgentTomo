@@ -23,7 +23,8 @@ const MAX_PROFILE_FILE_BYTES: u64 = 256 * 1024;
 /// `--no-report` > `--report-html <PATH>` > `config.report`.
 ///
 /// Relative `config.report.output_dir` resolves from the current working
-/// directory (`./report/` by default).
+/// directory (`./report/` by default). Auto-generated names include a UUID
+/// so concurrent reports for the same target remain independently accessible.
 pub fn resolve_report_target_path(
     config_report: Option<&ReportConfig>,
     cli_report_html: Option<&Path>,
@@ -54,7 +55,8 @@ pub fn resolve_report_target_path(
     let out_dir = PathBuf::from(cfg.output_dir.trim());
     let slug = sanitize_filename_slug(target_label);
     let stamp = format_utc_filename_stamp(now_secs);
-    Ok(Some(out_dir.join(format!("{slug}-{stamp}.html"))))
+    let id = uuid::Uuid::new_v4().simple();
+    Ok(Some(out_dir.join(format!("{slug}-{stamp}-{id}.html"))))
 }
 
 /// Atomically write an HTML report with `0600` permissions (and `0700` parent
@@ -86,21 +88,6 @@ pub fn write_html_report_atomic(path: &Path, html: &str) -> io::Result<PathBuf> 
     Ok(path.to_path_buf())
 }
 
-fn is_macos_system_tmp_symlink(path: &Path) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        if matches!(
-            path.to_str(),
-            Some("/tmp") | Some("/var") | Some("/etc")
-        ) {
-            return true;
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = path;
-    false
-}
-
 fn ensure_safe_report_dir(dir: &Path) -> io::Result<()> {
     // Reject symlinks on EVERY existing component along both relative and absolute
     // paths (exempting OS-level macOS `/tmp`/`/var`/`/etc` root symlinks).
@@ -114,7 +101,9 @@ fn ensure_safe_report_dir(dir: &Path) -> io::Result<()> {
             continue;
         }
         if let Ok(meta) = fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() && !is_macos_system_tmp_symlink(&cur) {
+            if meta.file_type().is_symlink()
+                && !agenttomo_core::store::is_macos_system_symlink(&cur)
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!(
@@ -185,11 +174,7 @@ pub fn derive_target_display(target: &TargetConfig) -> (String, String) {
 /// rejecting symlinks and oversized files.
 pub fn load_report_profile_from_dir(dir: &Path) -> Option<ReportProfile> {
     let path = dir.join("target-profile.json");
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PROFILE_FILE_BYTES {
-        return None;
-    }
-    let bytes = fs::read(&path).ok()?;
+    let bytes = agenttomo_core::store::read_regular_bounded(&path, MAX_PROFILE_FILE_BYTES).ok()?;
     let profile: TargetProfile = serde_json::from_slice(&bytes).ok()?;
     Some(profile_to_report_profile(&profile))
 }
@@ -239,7 +224,7 @@ pub fn format_utc_display(unix_secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02} UTC")
 }
 
-/// Format Unix epoch seconds as `YYYYMMDD-HHMMSSZ` for collision-safe filenames.
+/// Format Unix epoch seconds as `YYYYMMDD-HHMMSSZ` for filenames.
 pub fn format_utc_filename_stamp(unix_secs: u64) -> String {
     let (y, m, d, hh, mm, ss) = unix_secs_to_utc_parts(unix_secs);
     format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}Z")
@@ -352,18 +337,55 @@ mod tests {
             .unwrap(),
             Some(PathBuf::from("custom/out.html"))
         );
-        // `config.report` derives `<output_dir>/<slug>-<stamp>.html`
-        assert_eq!(
-            resolve_report_target_path(Some(&cfg), None, false, "harness_agent (a-1)", 1_700_000_000)
-                .unwrap(),
-            Some(PathBuf::from("report/harness_agent-a-1-20231114-221320Z.html"))
-        );
+        let derived = resolve_report_target_path(
+            Some(&cfg),
+            None,
+            false,
+            "harness_agent (a-1)",
+            1_700_000_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(derived.parent(), Some(Path::new("report")));
+        let filename = derived.file_name().unwrap().to_str().unwrap();
+        assert!(filename.starts_with("harness_agent-a-1-20231114-221320Z-"));
+        assert!(filename.ends_with(".html"));
         // Empty `output_dir` fails validation
         let bad_cfg = ReportConfig {
             enabled: true,
             output_dir: "   ".to_owned(),
         };
         assert!(resolve_report_target_path(Some(&bad_cfg), None, false, "x", 0).is_err());
+    }
+
+    #[test]
+    fn simultaneous_reports_survive_and_explicit_outputs_still_replace() {
+        let base = mk_tmp("agenttomo-parallel-reports");
+        let config = ReportConfig {
+            output_dir: base.to_str().unwrap().to_owned(),
+            enabled: true,
+        };
+        let write = |body| {
+            let path = resolve_report_target_path(Some(&config), None, false, "same", 100)
+                .unwrap()
+                .unwrap();
+            write_html_report_atomic(&path, body).unwrap()
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| write("one"));
+            let second = scope.spawn(|| write("two"));
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert_ne!(first, second);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "one");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "two");
+        let explicit = resolve_report_target_path(Some(&config), Some(&first), false, "same", 100)
+            .unwrap()
+            .unwrap();
+        write_html_report_atomic(&explicit, "updated").unwrap();
+        assert_eq!(fs::read_to_string(first).unwrap(), "updated");
+        assert_eq!(fs::read_to_string(second).unwrap(), "two");
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -396,7 +418,8 @@ mod tests {
             // Symlink output dir must be rejected
             let real_dir = base.join("real-dir");
             fs::create_dir_all(&real_dir).unwrap();
-            let link_dir = base.join("link-dir");
+            // Only the macOS root system symlink gets an exception.
+            let link_dir = base.join("tmp");
             symlink(&real_dir, &link_dir).unwrap();
             assert!(write_html_report_atomic(&link_dir.join("x.html"), "<html/>").is_err());
         }

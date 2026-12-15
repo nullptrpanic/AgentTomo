@@ -1,6 +1,7 @@
 //! HTTP/1.1 and task-CA TLS inspection, independent of ptrace and the UI.
 mod body;
 mod io;
+mod semantic;
 mod streams;
 pub use agenttomo_core::proxy::transport;
 
@@ -71,8 +72,7 @@ pub struct Inspection {
     ids: AtomicU64,
     agents: crate::agent::Hub,
     detector: Arc<dyn crate::agent::ModelDetector>,
-    semantic: crate::agent::store::Store,
-    semantic_serial: Mutex<()>,
+    semantic: semantic::Writer<SemanticDestination>,
 }
 impl Inspection {
     pub async fn create(
@@ -101,15 +101,24 @@ impl Inspection {
             ids: AtomicU64::new(1),
             agents,
             detector,
-            semantic: crate::agent::store::Store::create(directory).await?,
-            semantic_serial: Mutex::new(()),
+            semantic: {
+                let store = Arc::new(crate::agent::store::Store::create(directory).await?);
+                semantic::Writer::new(
+                    semantic::MAX_BATCHES,
+                    agenttomo_core::limits::MAX_RUN_RESOLVED_PAYLOAD_BYTES,
+                    move |destination: SemanticDestination, events| {
+                        destination.write(store.clone(), events)
+                    },
+                )
+            },
         })))
     }
 }
 
 impl Inspection {
     pub async fn flush(&self) -> stdio::Result<()> {
-        self.streams.flush().await
+        let semantic = self.semantic.flush().await;
+        semantic.and(self.streams.flush().await)
     }
 }
 
@@ -156,7 +165,7 @@ fn header_token(headers: &HeaderMap, name: &str, expected: &str) -> bool {
 #[derive(Clone)]
 struct Session {
     inspection: Arc<Inspection>,
-    context: Context,
+    context: Arc<Context>,
     events: mpsc::Sender<Observation>,
     writes: TaskTracker,
     finished: CancellationToken,
@@ -192,46 +201,17 @@ impl MessageContext {
         })
     }
     fn semantic(&self, events: Vec<crate::agent::BoundModelEvent>) {
-        if events.is_empty() {
-            return;
+        if !events.is_empty() {
+            self.session.inspection.semantic.submit(
+                &self.session.writes,
+                SemanticDestination {
+                    context: self.session.context.clone(),
+                    events: self.session.events.clone(),
+                    request_id: self.request_id,
+                },
+                events,
+            );
         }
-        let message = self.clone();
-        self.session.writes.spawn(async move {
-            let _ordered = message.session.inspection.semantic_serial.lock().await;
-            for mut bound in events {
-                let kind = bound.kind();
-                if let Some(raw) = bound.take_payload() {
-                    let preview = if let Some(text) = raw.as_str() {
-                        text.chars()
-                            .take(agenttomo_core::limits::PREVIEW_MAX_CHARS)
-                            .collect::<String>()
-                    } else {
-                        "Structured content".to_owned()
-                    };
-                    let reference = match message.session.inspection.semantic.save(&raw).await {
-                        Ok(reference) => reference,
-                        Err(error) => agenttomo_core::trajectory::PayloadRef::unavailable(
-                            error.to_string(),
-                        ),
-                    };
-                    bound.context.preview = Some(preview);
-                    bound.context.payload = Some(reference);
-                }
-                let mut data = agenttomo_core::fact::EventData::Model {
-                    context: Box::new(bound.context),
-                    event: bound.event,
-                }
-                .to_json_value();
-                if let Some(obj) = data.as_object_mut() {
-                    obj.insert("transport_request_id".into(), message.request_id.into());
-                }
-                let _ = message
-                    .session
-                    .events
-                    .send(message.session.context.event(kind, data))
-                    .await;
-            }
-        });
     }
     async fn emit(&self, kind: &'static str, mut data: Value) -> stdio::Result<()> {
         data["request_id"] = self.request_id.into();
@@ -254,6 +234,54 @@ impl MessageContext {
         duration: u128,
     ) -> stdio::Result<()> {
         self.emit(if self.status.is_some() { "network.http.response.body" } else { "network.http.request.body" }, json!({"body":body,"trailers":trailers,"completed_unix_ns":completed,"duration_ns":duration})).await
+    }
+}
+
+struct SemanticDestination {
+    context: Arc<Context>,
+    events: mpsc::Sender<Observation>,
+    request_id: u64,
+}
+
+impl SemanticDestination {
+    async fn write(
+        self,
+        store: Arc<crate::agent::store::Store>,
+        events: Vec<crate::agent::BoundModelEvent>,
+    ) -> stdio::Result<()> {
+        for mut bound in events {
+            let kind = bound.kind();
+            if let Some(raw) = bound.take_payload() {
+                let preview = if let Some(text) = raw.as_str() {
+                    text.chars()
+                        .take(agenttomo_core::limits::PREVIEW_MAX_CHARS)
+                        .collect::<String>()
+                } else {
+                    "Structured content".to_owned()
+                };
+                let reference = match store.save(&raw).await {
+                    Ok(reference) => reference,
+                    Err(error) => {
+                        agenttomo_core::trajectory::PayloadRef::unavailable(error.to_string())
+                    }
+                };
+                bound.context.preview = Some(preview);
+                bound.context.payload = Some(reference);
+            }
+            let mut data = agenttomo_core::fact::EventData::Model {
+                context: Box::new(bound.context),
+                event: bound.event,
+            }
+            .to_json_value();
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("transport_request_id".into(), self.request_id.into());
+            }
+            self.events
+                .send(self.context.event(kind, data))
+                .await
+                .map_err(stdio::Error::other)?;
+        }
+        Ok(())
     }
 }
 
@@ -303,7 +331,7 @@ pub(crate) async fn forward(
     if is_http {
         let session = Session {
             inspection,
-            context: context.clone(),
+            context: Arc::new(context.clone()),
             events: events.clone(),
             writes: TaskTracker::new(),
             finished: finished.clone(),
@@ -532,7 +560,8 @@ async fn handle(
     );
     let model_protocol = session.inspection.detector.detect(&head);
     let mut session = session;
-    let agent = session.context.metadata.as_mut().and_then(|metadata| {
+    let context = Arc::make_mut(&mut session.context);
+    let agent = context.metadata.as_mut().and_then(|metadata| {
         if metadata.actors.is_empty() {
             return None;
         }

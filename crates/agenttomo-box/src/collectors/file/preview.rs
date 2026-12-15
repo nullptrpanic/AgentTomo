@@ -71,7 +71,7 @@ pub(super) fn read_handle(pin: &File, preview: &mut Value) -> io::Result<File> {
     // Local regular files only. In particular, do not read virtual proc/sys
     // files or invoke arbitrary FUSE/network filesystem read implementations.
     if !matches!(
-        magic as u64,
+        i128::from(magic),
         0xef53 | 0x58465342 | 0x9123683e | 0x794c7630 | 0x01021994 | 0x858458f6 | 0x73717368
     ) {
         preview["reason"] = "unsupported_filesystem".into();

@@ -46,6 +46,45 @@ pub fn private_namespace() -> io::Result<()> {
     mount("", Path::new("/"), "", libc::MS_REC | libc::MS_PRIVATE, "")
 }
 
+/// Only the workload enters this namespace. The collector and the separate
+/// read-only record server retain their original view of the session tmpfs.
+/// Never start the workload with the collector's writable mounts on setup failure.
+pub(super) fn protect_records(session: &str) -> io::Result<()> {
+    if !agenttomo_core::session::valid_session(session) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid sandbox session",
+        ));
+    }
+    let root = Path::new(crate::records::sandbox::ROOT);
+    let control = root.join("control");
+    let flags = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    private_namespace()?;
+    mount(
+        "tmpfs",
+        &root.join(session),
+        "tmpfs",
+        flags,
+        "size=4k,mode=000",
+    )?;
+    // Only the workspace specification and trust bundle need to remain readable.
+    // The sibling agent home stays writable and executable for managed programs.
+    mount_bytes(
+        control.as_os_str().as_encoded_bytes(),
+        &control,
+        "",
+        libc::MS_BIND,
+        "",
+    )?;
+    mount(
+        "",
+        &control,
+        "",
+        libc::MS_REMOUNT | libc::MS_BIND | flags,
+        "",
+    )
+}
+
 pub fn detached_tree(source: &Path) -> io::Result<OwnedFd> {
     let source = CString::new(source.as_os_str().as_encoded_bytes())?;
     let fd = Errno::result(unsafe {

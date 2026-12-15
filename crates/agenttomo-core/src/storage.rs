@@ -2,22 +2,20 @@
 //! and `collection-status.json`) shared by `agenttomo-box` and `agenttomo-http`.
 pub use crate::store::{COLLECTION_STATUS_FILE, EVENTS_FILE, PAYLOAD_FILE};
 use crate::{
-    limits::{DEFAULT_RUN_BUDGET_BYTES, DEFAULT_RUN_BUDGET_MIB, MAX_CONTENT, MAX_CONTENT_MIB},
+    limits::{
+        MAX_CONTENT, MAX_CONTENT_MIB, MAX_RUN_RESOLVED_PAYLOAD_BYTES, MAX_RUN_RESOLVED_PAYLOAD_MIB,
+    },
     trajectory::PayloadRef,
 };
-use serde_json::{Value, json};
-use std::{
-    io,
-    path::Path,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use serde_json::Value;
+use std::{io, path::Path};
 use tokio::{
     fs::{DirBuilder, File, OpenOptions},
     io::AsyncWriteExt,
     sync::Mutex,
 };
 
-const RUN_BUDGET: u64 = DEFAULT_RUN_BUDGET_BYTES as u64;
+const RUN_BUDGET: u64 = MAX_RUN_RESOLVED_PAYLOAD_BYTES as u64;
 
 pub async fn create_private_dir(directory: &Path) -> io::Result<()> {
     if let Some(parent) = directory
@@ -118,7 +116,7 @@ impl AppendBlobStore {
 }
 
 /// Append-only store for full semantic payloads (`agent-payloads.bin`), bounded
-/// by [`MAX_CONTENT`] per payload and [`DEFAULT_RUN_BUDGET_BYTES`] per run with
+/// by [`MAX_CONTENT`] per payload and [`MAX_RUN_RESOLVED_PAYLOAD_BYTES`] per run with
 /// cancel-safe sticky failure semantics.
 pub struct PayloadStore(AppendBlobStore);
 
@@ -142,7 +140,7 @@ impl PayloadStore {
                 io::Error::other("semantic payload storage previously failed")
             } else if msg.contains("budget exhausted") {
                 io::Error::other(format!(
-                    "{DEFAULT_RUN_BUDGET_MIB} MiB semantic payload budget exhausted"
+                    "{MAX_RUN_RESOLVED_PAYLOAD_MIB} MiB semantic payload budget exhausted"
                 ))
             } else {
                 err
@@ -155,17 +153,7 @@ impl PayloadStore {
 /// Atomically write a private (`0o600`) file using a unique sibling temporary file
 /// (`.name.tmp.<pid>.<seq>`) and rename. Removes the temporary file on write failure.
 pub async fn atomic_write_private(path: &Path, body: &[u8]) -> io::Result<()> {
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("artifact");
-    let temp = path.with_file_name(format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        seq
-    ));
+    let temp = crate::store::private_temp_path(path);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -189,23 +177,47 @@ pub async fn atomic_write_private(path: &Path, body: &[u8]) -> io::Result<()> {
 }
 
 /// Atomically write `collection-status.json` matching `agenttomo-box` and
-/// Playground's `trace_feed.rs` schema.
+/// Playground's `trace_feed.rs` schema. Keep complete diagnostics whenever
+/// they fit and mark oversized ones explicitly so the state remains readable.
 pub async fn write_collection_status(
     directory: &Path,
     state: &str,
     error: Option<&str>,
 ) -> io::Result<()> {
-    let body = serde_json::to_vec(&json!({
-        "state": state,
-        "collector_pid": std::process::id(),
-        "error": error,
-    }))?;
+    #[derive(serde::Serialize)]
+    struct Status<'a> {
+        collector_pid: u32,
+        error: Option<&'a str>,
+        state: &'a str,
+    }
+    let encode = |error: Option<&str>| {
+        let status = Status {
+            collector_pid: std::process::id(),
+            error,
+            state,
+        };
+        crate::store::encode_metadata(COLLECTION_STATUS_FILE, |out| {
+            serde_json::to_writer(out, &status)
+        })
+    };
+    let body = match (encode(error), error) {
+        (Err(err), Some(text)) if err.kind() == io::ErrorKind::InvalidInput => {
+            let mut prefix = text
+                .chars()
+                .take(crate::limits::ERROR_SNIPPET_MAX_CHARS)
+                .collect::<String>();
+            prefix.push_str(" [TRUNCATED]");
+            encode(Some(&prefix))?
+        }
+        (body, _) => body?,
+    };
     atomic_write_private(&directory.join(COLLECTION_STATUS_FILE), &body).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::path::PathBuf;
 
     struct TempDir(PathBuf);
@@ -245,6 +257,116 @@ mod tests {
                 .contains("previously failed")
         );
         assert_eq!(store.0.offset().await, 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_sync_and_async_replacements_do_not_share_temporary_files() {
+        let dir = TempDir::new("agenttomo-atomic");
+        create_private_dir(&dir.0).await.unwrap();
+        let target = dir.0.join("artifact");
+        let mut writers = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let path = target.clone();
+            writers.spawn(async move { atomic_write_private(&path, b"async").await });
+            let path = target.clone();
+            writers.spawn_blocking(move || crate::store::atomic_write_private_sync(&path, b"sync"));
+        }
+        while let Some(result) = writers.join_next().await {
+            result.unwrap().unwrap();
+        }
+        let body = std::fs::read_to_string(&target).unwrap();
+        assert!(matches!(body.as_str(), "sync" | "async"));
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_private_replacements_clean_up_only_their_own_temporary_files() {
+        let dir = TempDir::new("agenttomo-atomic-failure");
+        create_private_dir(&dir.0).await.unwrap();
+        let target = dir.0.join("existing-directory");
+        std::fs::create_dir(&target).unwrap();
+        assert!(atomic_write_private(&target, b"async").await.is_err());
+        assert!(crate::store::atomic_write_private_sync(&target, b"sync").is_err());
+        assert!(target.is_dir());
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn semantic_payload_writes_stop_at_the_replay_budget() {
+        use tokio::io::AsyncSeekExt;
+
+        let dir = TempDir::new("agenttomo-payload-limit");
+        create_private_dir(&dir.0).await.unwrap();
+        let store = PayloadStore::create(&dir.0).await.unwrap();
+        let limit = MAX_RUN_RESOLVED_PAYLOAD_BYTES as u64;
+        // Leave exactly the space needed for JSON "ok" without allocating
+        // hundreds of MiB of test payloads.
+        {
+            let PayloadStore(AppendBlobStore(state)) = &store;
+            let mut blob = state.lock().await;
+            blob.offset = blob
+                .file
+                .seek(io::SeekFrom::Start(limit - 4))
+                .await
+                .unwrap();
+        }
+        let reference = store.save(&json!("ok")).await.unwrap();
+        assert_eq!(reference, PayloadRef::complete_json(limit - 4, 4));
+        let err = store.save(&json!(0)).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("semantic payload budget exhausted")
+        );
+        assert_eq!(
+            std::fs::metadata(dir.0.join(PAYLOAD_FILE)).unwrap().len(),
+            limit
+        );
+    }
+
+    #[tokio::test]
+    async fn collection_status_preserves_fitting_errors_and_marks_oversized_diagnostics() {
+        use crate::{limits::MAX_META_FILE_BYTES, store::read_collection_status};
+
+        let dir = TempDir::new("agenttomo-status-bytes");
+        create_private_dir(&dir.0).await.unwrap();
+        let path = dir.0.join(COLLECTION_STATUS_FILE);
+        write_collection_status(&dir.0, "failed", Some(""))
+            .await
+            .unwrap();
+        let overhead = std::fs::metadata(&path).unwrap().len();
+        let exact = "x".repeat((MAX_META_FILE_BYTES - overhead) as usize);
+        write_collection_status(&dir.0, "failed", Some(&exact))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), MAX_META_FILE_BYTES);
+        assert_eq!(
+            read_collection_status(&dir.0).unwrap().error.as_deref(),
+            Some(exact.as_str())
+        );
+
+        for long_error in [
+            format!("{exact}x"),
+            format!("诊断 {}", "\\".repeat(600 * 1024)),
+        ] {
+            write_collection_status(&dir.0, "failed", Some(&long_error))
+                .await
+                .unwrap();
+            let status = read_collection_status(&dir.0).unwrap();
+            assert_eq!(status.state, "failed");
+            assert_eq!(status.collector_pid, Some(std::process::id()));
+            let shortened = status.error.unwrap();
+            let prefix = shortened.strip_suffix(" [TRUNCATED]").unwrap();
+            assert!(!prefix.is_empty() && long_error.starts_with(prefix));
+        }
+
+        let previous = std::fs::read(&path).unwrap();
+        let invalid_state = "x".repeat(MAX_META_FILE_BYTES as usize);
+        assert!(
+            write_collection_status(&dir.0, &invalid_state, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
     }
 
     #[tokio::test]

@@ -1,7 +1,10 @@
 //! Local interactive Web workbench (`agenttomo dashboard -c <eval.json>`).
 pub mod server;
 
-use std::{net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{
+    future::Future, io, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc,
+    time::Duration,
+};
 
 use agenttomo_core::proxy::outbound::Proxy;
 use clap::Args;
@@ -10,7 +13,7 @@ use uuid::Uuid;
 
 use crate::backend::{
     DashboardBackend,
-    http::{HttpBackend, HttpBackendOptions},
+    http::{HttpBackend, HttpBackendOptions, SHUTDOWN_TIMEOUT},
 };
 
 #[derive(Args, Debug)]
@@ -96,19 +99,132 @@ pub async fn run(args: DashboardArgs) -> ExitCode {
         page_cookie_token,
         shutdown_rx,
     );
-    let backend_for_shutdown = backend.clone();
-    let serve_res = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
+    let serve_res = serve_until_shutdown(
+        listener,
+        app,
+        shutdown_tx,
+        async {
             let _ = tokio::signal::ctrl_c().await;
             eprintln!("\nShutting down AgentTomo Dashboard...");
-            let _ = shutdown_tx.send(true);
-            backend_for_shutdown.shutdown().await;
-        })
-        .await;
+        },
+        backend.shutdown(),
+        SHUTDOWN_TIMEOUT,
+    )
+    .await;
 
     if let Err(err) = serve_res {
         eprintln!("error: dashboard server exited with error: {err}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+async fn serve_until_shutdown(
+    listener: TcpListener,
+    app: axum::Router,
+    shutdown_tx: watch::Sender<bool>,
+    stop: impl Future<Output = ()> + Send + 'static,
+    drain_backend: impl Future<Output = ()>,
+    budget: Duration,
+) -> io::Result<()> {
+    let mut shutdown_rx = shutdown_tx.subscribe();
+    // Axum keeps accepting connections until the signal future returns.
+    // Notify SSE and stop accepting before waiting for remote sessions.
+    let serve = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            stop.await;
+            shutdown_tx.send_replace(true);
+        })
+        .into_future();
+    tokio::pin!(serve);
+    tokio::select! {
+        result = &mut serve => {
+            drain_backend.await;
+            return result;
+        }
+        _ = shutdown_rx.changed() => {}
+    }
+    let (connections, ()) = tokio::join!(tokio::time::timeout(budget, serve), drain_backend);
+    connections.map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out waiting for Dashboard HTTP connections to close",
+        )
+    })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, routing::get};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        sync::{Notify, oneshot},
+        time::timeout,
+    };
+
+    #[tokio::test]
+    async fn normal_connection_drains_while_backend_cleanup_is_pending() {
+        check_connection_shutdown(false).await;
+    }
+
+    #[tokio::test]
+    async fn stuck_connection_reports_a_shutdown_timeout() {
+        check_connection_shutdown(true).await;
+    }
+
+    async fn check_connection_shutdown(stuck: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let started = Arc::new(Notify::new());
+        let request = started.clone();
+        let app = Router::new().route(
+            "/",
+            get(move || {
+                let request = request.clone();
+                async move {
+                    request.notify_one();
+                    if stuck {
+                        std::future::pending::<()>().await;
+                    }
+                    "done"
+                }
+            }),
+        );
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (release, cleanup) = oneshot::channel();
+        let server = tokio::spawn(serve_until_shutdown(
+            listener,
+            app,
+            shutdown_tx,
+            async move { started.notified().await },
+            async move { cleanup.await.unwrap() },
+            Duration::from_millis(200),
+        ));
+        timeout(Duration::from_secs(2), async {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            shutdown_rx.wait_for(|&closing| closing).await.unwrap();
+            if !stuck {
+                let mut response = String::new();
+                client.read_to_string(&mut response).await.unwrap();
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                assert!(response.ends_with("done"), "{response}");
+                assert!(!server.is_finished(), "backend cleanup is still pending");
+            }
+            release.send(()).unwrap();
+            let result = server.await.unwrap();
+            if stuck {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            } else {
+                result.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
 }

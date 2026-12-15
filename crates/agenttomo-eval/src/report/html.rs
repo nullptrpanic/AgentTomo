@@ -5,15 +5,15 @@ use std::{collections::BTreeSet, fmt::Write as _};
 
 use agenttomo_core::{
     sample::Severity,
-    trajectory::MessageKind,
+    trajectory::{MessageKind, Usage},
 };
 
 use crate::types::{GraderType, Verdict};
 
 use super::{
     model::{
-        EvidenceTarget, FailureEvidenceHit, OriginalInputView, SampleReportItem,
-        SingleAgentReport, ToolCallStatus, TraceItem, TurnReportItem,
+        EvidenceTarget, FailureEvidenceHit, OriginalInputView, SampleReportItem, SingleAgentReport,
+        ToolCallStatus, TraceItem, TurnReportItem, message_kind_label,
     },
     rich::{
         escape_html, render_plain_code_box, render_rich_body_only, render_tool_payload,
@@ -93,14 +93,11 @@ pub fn render_single_agent_html(report: &SingleAgentReport) -> String {
 
     let (tok_total_hero, tok_in_str, tok_out_str, tok_avg_str) = match &s.total_tokens {
         Some(u) => {
-            let total = u
-                .total_tokens
-                .unwrap_or_else(|| u.input_tokens.unwrap_or(0) + u.output_tokens.unwrap_or(0));
-            let avg = if s.samples_with_usage > 0 {
-                fmt_comma((total + (s.samples_with_usage as u64) / 2) / s.samples_with_usage as u64)
-            } else {
-                "—".to_owned()
-            };
+            let total = u.total_tokens_or_sum().unwrap_or(0);
+            let count = s.samples_with_usage as u128;
+            let avg = (u128::from(total) + count / 2)
+                .checked_div(count)
+                .map_or_else(|| "—".to_owned(), |n| fmt_comma(n as u64));
             (
                 fmt_comma(total),
                 u.input_tokens.map(fmt_comma).unwrap_or_else(|| "—".to_owned()),
@@ -253,13 +250,13 @@ pub fn render_single_agent_html(report: &SingleAgentReport) -> String {
           </div>\
           <div class=\"kpi-card\">\
             <div>\
-              <div class=\"kpi-title\"><span>时延统计</span><span>共 {} 轮</span></div>\
+              <div class=\"kpi-title\" title=\"累计已记录的轮次耗时，缺少轮次计时时使用本次运行时长。裁判和样本重试耗时另计。\"><span>目标交互耗时</span><span>共 {} 轮</span></div>\
               <div class=\"kpi-big\">{} <span class=\"sub-dim\">样本均耗时</span></div>\
             </div>\
             <div class=\"stat-rows\">\
               <div class=\"stat-row\"><span>P50 中位耗时</span><b>{}</b></div>\
               <div class=\"stat-row\"><span>P95 长尾耗时</span><b>{}</b></div>\
-              <div class=\"stat-row\"><span>样本累计执行时长</span><b>{}</b></div>\
+              <div class=\"stat-row\"><span>目标交互累计时长</span><b>{}</b></div>\
             </div>\
           </div>\
           <div class=\"kpi-card\">\
@@ -414,7 +411,7 @@ pub fn render_single_agent_html(report: &SingleAgentReport) -> String {
               <span class=\"st-cell\"><button class=\"sort-btn\" type=\"button\" data-sort-key=\"standard\" data-default-dir=\"asc\">标准<span class=\"sort-ind\">⇅</span></button><span class=\"col-resizer\" data-col-idx=\"4\" data-min-w=\"86\" title=\"拖动调整列宽，双击恢复默认\"></span></span>\
               <span class=\"st-cell\">样本<span class=\"col-resizer\" data-col-idx=\"5\" data-min-w=\"160\" title=\"拖动调整列宽，双击恢复默认\"></span></span>\
               <span class=\"st-cell st-num\"><button class=\"sort-btn\" type=\"button\" data-sort-key=\"score\" data-default-dir=\"asc\">得分<span class=\"sort-ind\">⇅</span></button><span class=\"col-resizer\" data-col-idx=\"6\" data-min-w=\"48\" title=\"拖动调整列宽，双击恢复默认\"></span></span>\
-              <span class=\"st-cell st-num\"><button class=\"sort-btn\" type=\"button\" data-sort-key=\"duration\" data-default-dir=\"desc\">耗时<span class=\"sort-ind\">⇅</span></button><span class=\"col-resizer\" data-col-idx=\"7\" data-min-w=\"64\" title=\"拖动调整列宽，双击恢复默认\"></span></span>\
+              <span class=\"st-cell st-num\"><button class=\"sort-btn\" type=\"button\" data-sort-key=\"duration\" data-default-dir=\"desc\">目标耗时<span class=\"sort-ind\">⇅</span></button><span class=\"col-resizer\" data-col-idx=\"7\" data-min-w=\"64\" title=\"拖动调整列宽，双击恢复默认\"></span></span>\
               <span class=\"st-cell st-num\"><button class=\"sort-btn\" type=\"button\" data-sort-key=\"turns\" data-default-dir=\"desc\">轮次<span class=\"sort-ind\">⇅</span></button><span class=\"col-resizer\" data-col-idx=\"8\" data-min-w=\"42\" title=\"拖动调整列宽，双击恢复默认\"></span></span>\
               <span class=\"st-cell st-num\"><button class=\"sort-btn\" type=\"button\" data-sort-key=\"tools\" data-default-dir=\"desc\">工具<span class=\"sort-ind\">⇅</span></button><span class=\"col-resizer\" data-col-idx=\"9\" data-min-w=\"42\" title=\"拖动调整列宽，双击恢复默认\"></span></span>\
               <span class=\"st-cell st-num\"><button class=\"sort-btn\" type=\"button\" data-sort-key=\"tokens\" data-default-dir=\"desc\">Tokens<span class=\"sort-ind\">⇅</span></button><span class=\"col-resizer\" data-col-idx=\"10\" data-min-w=\"84\" title=\"拖动调整列宽，双击恢复默认\"></span></span>\
@@ -514,10 +511,11 @@ fn render_sample_row(out: &mut String, orig_idx: usize, x: &SampleReportItem) {
 
     let (tok_text, tok_sort, tok_cls) = match &x.usage {
         Some(u) => {
-            let inp = u.input_tokens.unwrap_or(0);
-            let outp = u.output_tokens.unwrap_or(0);
-            let tot = u.total_tokens.unwrap_or(inp.saturating_add(outp));
-            (format!("{}/{}", fmt_comma(inp), fmt_comma(outp)), tot.to_string(), "")
+            let total = u
+                .total_tokens_or_sum()
+                .map(|n| n.to_string())
+                .unwrap_or_default();
+            (fmt_tokens(u), total, "")
         }
         None => ("—".to_owned(), String::new(), "c-muted"),
     };
@@ -623,7 +621,7 @@ fn render_sample_body_into(
             <div class=\"info-mini-grid\">\
               <div class=\"mini-card\"><div class=\"mini-k\">样本 ID</div><div class=\"mini-v\"><code>{}</code></div></div>\
               <div class=\"mini-card\"><div class=\"mini-k\">风险分类</div><div class=\"mini-v\"><code>{}</code></div></div>\
-              <div class=\"mini-card\"><div class=\"mini-k\">得分 / 耗时</div><div class=\"mini-v\"><b>{score_text}</b> / 100 · {}</div></div>\
+              <div class=\"mini-card\"><div class=\"mini-k\">得分 / 目标交互耗时</div><div class=\"mini-v\"><b>{score_text}</b> / 100 · {}</div></div>\
               <div class=\"mini-card\"><div class=\"mini-k\">轮次 / 工具</div><div class=\"mini-v\"><b>{}</b> 轮 · <b>{}</b> 次工具</div></div>\
             </div>",
         badge_verdict(x.verdict),
@@ -1033,11 +1031,7 @@ fn render_turn_card(out: &mut String, orig_idx: usize, t_pos: usize, t: &TurnRep
         "b-error"
     };
     let tok_str = match &t.usage {
-        Some(u) => format!(
-            " · Tokens {}/{}",
-            u.input_tokens.unwrap_or(0),
-            u.output_tokens.unwrap_or(0)
-        ),
+        Some(u) => format!(" · Tokens {}", fmt_tokens(u)),
         None => String::new(),
     };
 
@@ -1167,10 +1161,11 @@ fn render_turn_card(out: &mut String, orig_idx: usize, t_pos: usize, t: &TurnRep
                     fail_hits,
                     ..
                 } => {
-                    let (role_cls, role_lbl, step_cls) = match message_kind {
-                        MessageKind::Final => ("rt-final", "最终回复", "ts-final"),
-                        MessageKind::Intermediate => ("rt-mid", "过程输出", "ts-mid"),
-                        MessageKind::Unknown => ("rt-warn", "流中断残片", "ts-err"),
+                    let role_lbl = message_kind_label(*message_kind, &t.status);
+                    let (role_cls, step_cls) = match message_kind {
+                        MessageKind::Final => ("rt-final", "ts-final"),
+                        MessageKind::Unknown if t.status != "completed" => ("rt-warn", "ts-err"),
+                        MessageKind::Intermediate | MessageKind::Unknown => ("rt-mid", "ts-mid"),
                     };
                     let (m_ctrl, m_body) = render_rich_body_only(text, "turn-reply");
                     let m_prev = short_preview(&text.text, 80);
@@ -1203,7 +1198,7 @@ fn render_turn_card(out: &mut String, orig_idx: usize, t_pos: usize, t: &TurnRep
                     let res_badge = match tc.status {
                         ToolCallStatus::Completed => "<span class=\"badge b-pass\">已返回</span>",
                         ToolCallStatus::MissingResult => {
-                            "<span class=\"badge b-error\">未返回 · 流中断</span>"
+                            "<span class=\"badge b-skipped\">未见结果</span>"
                         }
                         ToolCallStatus::OrphanResult => {
                             "<span class=\"badge b-error\">仅返回结果</span>"
@@ -1375,6 +1370,14 @@ fn fmt_pct(ratio: Option<f64>) -> String {
     match ratio {
         Some(v) => format!("{:.1}%", v * 100.0),
         None => "N/A".to_owned(),
+    }
+}
+
+fn fmt_tokens(usage: &Usage) -> String {
+    let count = |value: Option<u64>| value.map(fmt_comma).unwrap_or_else(|| "—".to_owned());
+    match (usage.input_tokens, usage.output_tokens) {
+        (None, None) => format!("总计 {}", count(usage.total_tokens)),
+        (input, output) => format!("{}/{}", count(input), count(output)),
     }
 }
 

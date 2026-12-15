@@ -123,7 +123,7 @@ pub fn datagram(fd: RawFd, buffer: &mut [u8]) -> io::Result<Datagram> {
     header.msg_iov = &mut iov;
     header.msg_iovlen = 1;
     header.msg_control = ancillary.as_mut_ptr().cast();
-    header.msg_controllen = std::mem::size_of_val(&ancillary);
+    header.msg_controllen = std::mem::size_of_val(&ancillary) as _;
     let count =
         Errno::result(unsafe { libc::recvmsg(fd, &mut header, libc::MSG_DONTWAIT) })? as usize;
     if header.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 {
@@ -141,12 +141,12 @@ pub fn datagram(fd: RawFd, buffer: &mut [u8]) -> io::Result<Datagram> {
             if (item.cmsg_level == libc::IPPROTO_IP && item.cmsg_type == libc::IP_ORIGDSTADDR)
                 || (item.cmsg_level == libc::IPPROTO_IPV6 && item.cmsg_type == 74)
             {
-                let len = item.cmsg_len.saturating_sub(libc::CMSG_LEN(0) as usize);
+                let len = item.cmsg_len.saturating_sub(libc::CMSG_LEN(0) as _) as _;
                 destination =
                     address::decode(std::slice::from_raw_parts(libc::CMSG_DATA(cmsg), len));
             } else if item.cmsg_level == libc::SOL_SOCKET
                 && item.cmsg_type == libc::SCM_TIMESTAMPNS
-                && item.cmsg_len >= libc::CMSG_LEN(size_of::<libc::timespec>() as u32) as usize
+                && item.cmsg_len >= libc::CMSG_LEN(size_of::<libc::timespec>() as u32) as _
             {
                 let ts = libc::CMSG_DATA(cmsg)
                     .cast::<libc::timespec>()

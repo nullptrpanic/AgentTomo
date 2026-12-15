@@ -57,6 +57,8 @@ SO_MARK = 36
 UDP_PORT = 15002
 UDP_MAX_DATA = 65507
 BYPASS_MARK = 2
+TCP_IDLE_TIMEOUT = 300
+TCP_ADMISSION_TIMEOUT = 0.25
 
 
 def parse_original_destination(raw):
@@ -272,41 +274,69 @@ def shutdown(sock, how):
         sock.shutdown(how)
 
 
-def relay(left, right):
-    def pump(source, target):
-        try:
-            while True:
-                data = source.recv(65536)
-                if not data:
-                    shutdown(target, socket.SHUT_WR)
-                    return
-                target.sendall(data)
-        except OSError:
-            shutdown(source, socket.SHUT_RDWR)
-            shutdown(target, socket.SHUT_RDWR)
+def relay(left, right, idle_timeout):
+    # Share an idle deadline across directions. A one-way stream remains active
+    # even if the other end has sent FIN. Buffer at most one chunk per direction.
+    peers = {left: right, right: left}
+    reading = set(peers)
+    pending = {}
+    for sock in peers:
+        sock.setblocking(False)
+    deadline = time.monotonic() + idle_timeout
+    with selectors.DefaultSelector() as selector:
+        while reading or pending:
+            for sock, peer in peers.items():
+                mask = selectors.EVENT_WRITE if sock in pending else 0
+                if sock in reading and peer not in pending:
+                    mask |= selectors.EVENT_READ
+                if sock in selector.get_map():
+                    if mask:
+                        selector.modify(sock, mask)
+                    else:
+                        selector.unregister(sock)
+                elif mask:
+                    selector.register(sock, mask)
 
-    upstream = threading.Thread(target=pump, args=(left, right), daemon=True)
-    upstream.start()
-    pump(right, left)
-    upstream.join()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("TCP idle timeout")
+            for key, mask in selector.select(min(remaining, 86400)):
+                sock = key.fileobj
+                if mask & selectors.EVENT_WRITE:
+                    with contextlib.suppress(BlockingIOError):
+                        sent = sock.send(pending[sock])
+                        if sent == 0:
+                            raise ConnectionError("TCP write failed")
+                        pending[sock] = pending[sock][sent:]
+                        if not pending[sock]:
+                            del pending[sock]
+                        deadline = time.monotonic() + idle_timeout
+                if mask & selectors.EVENT_READ:
+                    with contextlib.suppress(BlockingIOError):
+                        data = sock.recv(65536)
+                        if data:
+                            pending[peers[sock]] = memoryview(data)
+                            deadline = time.monotonic() + idle_timeout
+                        else:
+                            reading.remove(sock)
+                            shutdown(peers[sock], socket.SHUT_WR)
 
 
-def forward_tcp(client, source, destination, log_stream=None):
+def forward_tcp(client, source, destination, log_stream=None, idle_timeout=TCP_IDLE_TIMEOUT):
     with client:
         log_flow(log_stream, "TCP", source, destination)
         try:
             with socket.create_connection(destination, timeout=10) as upstream:
-                upstream.settimeout(None)
-                relay(client, upstream)
+                relay(client, upstream, idle_timeout)
         except OSError as error:
             print(f"secguard: TCP {destination}: {error}", file=sys.stderr, flush=True)
 
 
-def serve_tcp(listener, log_stream):
+def serve_tcp(listener, log_stream, idle_timeout=TCP_IDLE_TIMEOUT, admission_timeout=TCP_ADMISSION_TIMEOUT):
     slots = threading.BoundedSemaphore(128)
     def handle(client, source, destination):
         try:
-            forward_tcp(client, source, destination, log_stream)
+            forward_tcp(client, source, destination, log_stream, idle_timeout)
         finally:
             slots.release()
 
@@ -314,9 +344,9 @@ def serve_tcp(listener, log_stream):
         try:
             client, source = listener.accept()
         except OSError as error:
+            print(f"secguard: TCP accept: {error}", file=sys.stderr, flush=True)
             if error.errno in (errno.EBADF, errno.EINVAL):
                 return
-            print(f"secguard: TCP accept: {error}", file=sys.stderr, flush=True)
             time.sleep(0.1)
             continue
         try:
@@ -326,13 +356,16 @@ def serve_tcp(listener, log_stream):
             client.close()
             print(f"secguard: original destination unavailable: {error}", file=sys.stderr, flush=True)
             continue
-        slots.acquire()
+        if not slots.acquire(timeout=admission_timeout):
+            print("secguard: TCP session limit reached, closing incoming connection", file=sys.stderr, flush=True)
+            client.close()
+            continue
         try:
             threading.Thread(target=handle, args=(client, source, destination), daemon=True).start()
-        except RuntimeError:
+        except (OSError, RuntimeError) as error:
             slots.release()
             client.close()
-            raise
+            print(f"secguard: TCP worker unavailable: {error}", file=sys.stderr, flush=True)
 
 
 def run_worker(control_fd, parent_netns, lock_path, command):
@@ -382,7 +415,7 @@ def run_worker(control_fd, parent_netns, lock_path, command):
     ]).returncode
 
 
-def run(mode, command):
+def run(mode, command, idle_timeout=TCP_IDLE_TIMEOUT, admission_timeout=TCP_ADMISSION_TIMEOUT):
     # Set the kernel flag directly; children inherit it across fork and exec.
     # This avoids depending on capsh support for a no_new_privs option.
     libc = ctypes.CDLL(None, use_errno=True)
@@ -411,7 +444,9 @@ def run(mode, command):
                 tcp, udp, reply = [stack.enter_context(sock) for sock in receive_sockets(control)]
                 reply.setblocking(False)
                 log_stream = sys.stdout if mode == "redirect" else None
-                threading.Thread(target=serve_tcp, args=(tcp, log_stream), daemon=True).start()
+                tcp_thread = threading.Thread(
+                    target=serve_tcp, args=(tcp, log_stream, idle_timeout, admission_timeout), daemon=True)
+                tcp_thread.start()
 
                 def send_reply(key, payload):
                     # This FD still belongs to the inner netns. No outer raw
@@ -425,6 +460,8 @@ def run(mode, command):
                     control.sendall(b"R")
                     control.close()
                     while child.poll() is None:
+                        if not tcp_thread.is_alive():
+                            raise RuntimeError("TCP listener stopped unexpectedly")
                         relay_udp.poll()
                     return child.wait()
             finally:
@@ -436,11 +473,22 @@ def run(mode, command):
                     child.wait()
 
 
+def timeout_seconds(value):
+    seconds = float(value)
+    if not 0 < seconds <= threading.TIMEOUT_MAX:
+        raise argparse.ArgumentTypeError("expected a positive timeout within system limits")
+    return seconds
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         description="Transparent outbound IPv4 TCP/UDP relay (including DNS). Requires namespace-local TPROXY, policy routing and raw replies.")
     parser.add_argument("--mode", choices=("direct", "redirect"), default="direct",
                         help="direct: forward silently (default); redirect: also log TCP/UDP five-tuples")
+    parser.add_argument("--tcp-idle-timeout", type=timeout_seconds, default=TCP_IDLE_TIMEOUT,
+                        help="seconds without TCP traffic before closing a connection (default: %(default)s)")
+    parser.add_argument("--tcp-admission-timeout", type=timeout_seconds, default=TCP_ADMISSION_TIMEOUT,
+                        help="seconds to wait for a TCP worker slot (default: %(default)s)")
     parser.add_argument("-c", dest="command", required=True, help="command to run as namespace root without capabilities")
     return parser.parse_args(argv)
 
@@ -456,7 +504,7 @@ def main():
         raise SystemExit(128 + signum)
 
     signal.signal(signal.SIGTERM, stop)
-    return run(args.mode, args.command)
+    return run(args.mode, args.command, args.tcp_idle_timeout, args.tcp_admission_timeout)
 
 
 if __name__ == "__main__":

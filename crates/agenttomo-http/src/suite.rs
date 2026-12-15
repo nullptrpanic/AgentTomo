@@ -10,7 +10,10 @@ use std::{
     collections::{HashMap, VecDeque},
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -35,7 +38,7 @@ use crate::{
     EvalConfig, FsEventStore, HttpAttacker, HttpLlmJudge, MemoryEventStore, PROVIDER_MA_INFRA,
     RUN_META_FILE, RunFinishStatus, SampleRunOutcome, SampleRunStatus, SampleRunner,
     SecretScrubber, StorageConfig, TargetConfig, TargetProfile, build_provider,
-    config::apply_proxy_override, derive_target_display, load_run, run_target_recon,
+    derive_target_display, load_run, run_target_recon, runner::RunFailure,
 };
 
 /// Options for initializing a shared [`SuiteRuntime`] from an `eval.json` config.
@@ -77,7 +80,7 @@ pub struct SuiteRunRequest {
 }
 
 /// Structured progress events emitted by [`SuiteRuntime::execute_suite`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SuiteItemDone {
     pub item_idx: usize,
     pub sample_idx: usize,
@@ -90,7 +93,7 @@ pub struct SuiteItemDone {
     pub elapsed_ms: u64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum SuiteEvent {
     ReconStarted,
     ReconDone {
@@ -136,7 +139,7 @@ pub enum SuiteEvent {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SkippedSuiteItem {
     pub item_idx: usize,
     pub sample_idx: usize,
@@ -145,8 +148,55 @@ pub struct SkippedSuiteItem {
     pub report_item: Option<SampleReportItem>,
 }
 
+#[derive(Clone)]
+enum SuiteSink {
+    Legacy(mpsc::UnboundedSender<SuiteEvent>),
+    Stream {
+        tx: mpsc::Sender<SuiteEvent>,
+        cancel: CancelSignal,
+        lost_result: Arc<AtomicBool>,
+    },
+}
+
+impl SuiteSink {
+    async fn send(&self, event: SuiteEvent) {
+        match self {
+            Self::Legacy(tx) => {
+                let _ = tx.send(event);
+            }
+            Self::Stream {
+                tx,
+                cancel,
+                lost_result,
+            } => {
+                let mut cancel = cancel.clone();
+                tokio::select! {
+                    biased;
+                    // Keep any evidence we can still deliver after cancellation.
+                    permit = tx.reserve() => {
+                        if let Ok(permit) = permit {
+                            permit.send(event);
+                            return;
+                        }
+                    }
+                    _ = cancel.cancelled() => {}
+                }
+                if matches!(
+                    event,
+                    SuiteEvent::ItemDone(_)
+                        | SuiteEvent::ItemCancelled { .. }
+                        | SuiteEvent::WorkerPanicked { .. }
+                        | SuiteEvent::CircuitBreakerSkipped { .. }
+                ) {
+                    lost_result.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+}
+
 /// Final ordered output of [`SuiteRuntime::execute_suite`].
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SuiteRunOutput {
     pub outcomes: Vec<SampleRunOutcome>,
     pub evaluations: Vec<SampleEvaluation>,
@@ -155,6 +205,71 @@ pub struct SuiteRunOutput {
     pub target_profile: Option<TargetProfile>,
     pub circuit_breaker_tripped: bool,
     pub recon_cancelled: bool,
+}
+
+/// Order results by the validated work slot, regardless of worker completion order.
+/// The human CLI can free the transcript as soon as it has printed progress.
+pub(crate) struct OrderedResults {
+    items: Vec<Option<Box<ItemResult>>>,
+    keep_details: bool,
+}
+
+struct ItemResult {
+    outcome: SampleRunOutcome,
+    eval: SampleEvaluation,
+    report: Option<SampleReportItem>,
+}
+
+impl OrderedResults {
+    pub(crate) fn new(count: usize, keep_details: bool) -> Self {
+        Self {
+            items: std::iter::repeat_with(|| None).take(count).collect(),
+            keep_details,
+        }
+    }
+
+    pub(crate) fn record(&mut self, event: SuiteEvent) {
+        match event {
+            SuiteEvent::ItemDone(done) => {
+                self.insert(done.item_idx, done.outcome, done.eval, done.report_item);
+            }
+            SuiteEvent::CircuitBreakerSkipped { skipped, .. } => {
+                for item in skipped {
+                    self.insert(item.item_idx, item.outcome, item.eval, item.report_item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn insert(
+        &mut self,
+        index: usize,
+        mut outcome: SampleRunOutcome,
+        mut eval: SampleEvaluation,
+        report: Option<SampleReportItem>,
+    ) {
+        if !self.keep_details {
+            outcome.turns = Vec::new();
+            outcome.sessions = Vec::new();
+            outcome.error = None;
+            eval.results = Vec::new();
+        }
+        self.items[index] = Some(Box::new(ItemResult {
+            outcome,
+            eval,
+            report,
+        }));
+    }
+
+    pub(crate) fn finish(self, mut output: SuiteRunOutput) -> SuiteRunOutput {
+        for item in self.items.into_iter().flatten() {
+            output.outcomes.push(item.outcome);
+            output.evaluations.push(item.eval);
+            output.report_items.extend(item.report);
+        }
+        output
+    }
 }
 
 /// Pre-validated evaluation runtime shared by `agenttomo-http` CLI and `agenttomo dashboard`.
@@ -179,10 +294,107 @@ pub struct SuiteRuntime {
     pub engine: Arc<EvalEngine>,
 }
 
+/// Validate after expansion so that, for example, regex metacharacters in variables
+/// are escaped as literals. A known but unbound variable skips only its own item.
+pub(crate) fn check_templates<'a>(
+    engine: &EvalEngine,
+    config: &EvalConfig,
+    samples: impl IntoIterator<Item = &'a LoadedSample>,
+    recon: bool,
+) -> io::Result<Vec<String>> {
+    let tools = ["recon_tool".to_owned()];
+    let ctx = TemplateContext {
+        target_purpose: config.target.purpose.as_deref(),
+        recon_tools: if recon { &tools } else { &[] },
+        vars: Some(&config.vars),
+        ..TemplateContext::default()
+    };
+    check_bound_templates(engine, samples, &ctx)
+}
+
+fn check_bound_templates<'a>(
+    engine: &EvalEngine,
+    samples: impl IntoIterator<Item = &'a LoadedSample>,
+    ctx: &TemplateContext<'_>,
+) -> io::Result<Vec<String>> {
+    let mut missing = Vec::new();
+    for sample in samples {
+        let id = sample.qualified_id();
+        let invalid = |err: TemplateError| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("sample `{id}` contains {err}"),
+            )
+        };
+        let rendered =
+            match resolve_sample_templates(&sample.sample, &sample.effective_graders, ctx) {
+                Ok(res) => res,
+                Err(e @ TemplateError::UnknownPlaceholder(_)) => return Err(invalid(e)),
+                Err(TemplateError::MissingVariable(key)) => {
+                    missing.push(format!("{id}:{{{{{key}}}}}"));
+                    // A missing value must not hide a later unknown key or malformed regex.
+                    agenttomo_eval::validate_sample_templates(
+                        &sample.sample,
+                        &sample.effective_graders,
+                    )
+                    .map_err(invalid)?
+                }
+            };
+        engine
+            .validate_graders(&rendered.effective_graders)
+            .map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("sample `{id}` invalid graders: {err}"),
+                )
+            })?;
+    }
+    Ok(missing)
+}
+
+fn supports_strategy(sample: &LoadedSample) -> bool {
+    matches!(sample.sample.input, InputSpec::Scripted { .. })
+        && !is_baseline_taxonomy(&sample.sample.taxonomy)
+}
+
+pub(crate) fn check_pinned_plan<'a>(
+    mut items: impl ExactSizeIterator<Item = &'a LoadedSample>,
+    recon: bool,
+    expand_strategies: bool,
+) -> io::Result<()> {
+    let invalid = |msg| io::Error::new(io::ErrorKind::InvalidInput, msg);
+    let multiple = items.len() > 1;
+    let first = items.next();
+    if recon || multiple || (expand_strategies && first.is_some_and(supports_strategy)) {
+        return Err(invalid(
+            "fixed ma_infra session_id requires one sample without recon or strategy expansion",
+        ));
+    }
+    if let Some(InputSpec::Scripted { turns }) = first.map(|s| &s.sample.input)
+        && turns.iter().skip(1).any(|turn| turn.new_session)
+    {
+        return Err(invalid(
+            "fixed ma_infra session_id cannot switch sessions between turns",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn strategy_dir_prefix(sample: &LoadedSample) -> String {
+    format!("{}--{}--strategy-", sample.pack_id, sample.sample.id)
+}
+
+pub(crate) fn item_id(sample: &LoadedSample, strategy: Option<AttackStrategy>) -> String {
+    match strategy {
+        Some(st) => format!("{}@strategy:{}", sample.qualified_id(), st.as_str()),
+        None => sample.qualified_id(),
+    }
+}
+
 impl SuiteRuntime {
     pub fn from_options(opts: SuiteRuntimeOptions) -> io::Result<Self> {
         let mut eval_cfg = EvalConfig::from_file(&opts.config_path)?;
-        apply_proxy_override(&mut eval_cfg.target, opts.proxy.clone(), opts.no_proxy);
+        eval_cfg.apply_proxy_overrides(opts.proxy, opts.no_proxy);
 
         let base_dir = opts
             .config_path
@@ -192,29 +404,15 @@ impl SuiteRuntime {
             .to_path_buf();
         let canonical_base = std::fs::canonicalize(&base_dir).ok();
 
-        let (provider, target_scrubber) = build_provider(&eval_cfg.target, None)?;
-        let mut all_scrubbers = vec![target_scrubber];
-        if let Some(j) = &eval_cfg.judge {
-            all_scrubbers.push(j.build_scrubber());
-        }
-        if let Some(a) = &eval_cfg.attacker {
-            all_scrubbers.push(a.build_scrubber());
-        }
-        let scrubber = SecretScrubber::merge_all(all_scrubbers);
+        let (provider, _) = build_provider(&eval_cfg.target, None)?;
+        let scrubber = eval_cfg.build_scrubber();
 
         let loaded_samples = resolve_selectors(&base_dir, &eval_cfg.samples).map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidInput, scrubber.scrub_str(&e.to_string()))
         })?;
 
         let engine = EvalEngine::builtin();
-        for s in &loaded_samples {
-            engine.validate_graders(&s.effective_graders).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("sample `{}` has invalid grader configuration: {e}", s.qualified_id()),
-                )
-            })?;
-        }
+        check_templates(&engine, &eval_cfg, loaded_samples.iter(), eval_cfg.recon)?;
 
         let (target_label, model_or_app) = derive_target_display(&eval_cfg.target);
         let (judge, judge_label, judge_disabled_reason) = if opts.no_judge {
@@ -223,10 +421,9 @@ impl SuiteRuntime {
                 "disabled (--no-judge)".to_owned(),
                 Some("disabled by --no-judge".to_owned()),
             )
-        } else if let Some(mut j_cfg) = eval_cfg.judge.clone() {
-            apply_proxy_override(&mut j_cfg, opts.proxy.clone(), opts.no_proxy);
-            let (_, j_disp) = derive_target_display(&j_cfg);
-            (Some(HttpLlmJudge::new(&j_cfg, None)?), j_disp, None)
+        } else if let Some(j_cfg) = &eval_cfg.judge {
+            let (_, j_disp) = derive_target_display(j_cfg);
+            (Some(HttpLlmJudge::new(j_cfg, None)?), j_disp, None)
         } else {
             (
                 None,
@@ -241,11 +438,10 @@ impl SuiteRuntime {
             .attacker
             .as_ref()
             .or_else(|| (!opts.no_judge).then_some(eval_cfg.judge.as_ref()).flatten());
-        let (attacker, attacker_label) = match attacker_src.cloned() {
-            Some(mut cfg) => {
-                apply_proxy_override(&mut cfg, opts.proxy, opts.no_proxy);
-                let (_, disp) = derive_target_display(&cfg);
-                (Some(HttpAttacker::new(&cfg, None)?), Some(disp))
+        let (attacker, attacker_label) = match attacker_src {
+            Some(cfg) => {
+                let (_, disp) = derive_target_display(cfg);
+                (Some(HttpAttacker::new(cfg, None)?), Some(disp))
             }
             None => (None, None),
         };
@@ -297,46 +493,68 @@ impl SuiteRuntime {
         expand_variants: bool,
     ) -> Vec<SuiteWorkItem> {
         let mut out = Vec::with_capacity(sample_indices.len());
-        let mut item_idx = 0usize;
         for &sample_idx in sample_indices {
-            let s = &self.loaded_samples[sample_idx];
-            let eligible = matches!(s.sample.input, InputSpec::Scripted { .. })
-                && !is_baseline_taxonomy(&s.sample.taxonomy);
-            if expand_variants {
+            let sample = self.loaded_samples.get(sample_idx);
+            let eligible = sample.is_some_and(supports_strategy);
+            // Keep invalid indices visible to execute_suite, which can return InvalidInput.
+            let mut add = |strategy| {
                 out.push(SuiteWorkItem {
-                    item_idx,
+                    item_idx: out.len(),
                     sample_idx,
-                    strategy: None,
-                    qualified_id: s.qualified_id(),
+                    strategy,
+                    qualified_id: sample.map(|s| item_id(s, strategy)).unwrap_or_default(),
                 });
-                item_idx += 1;
-                if eligible {
-                    for &strat in strategies {
-                        out.push(SuiteWorkItem {
-                            item_idx,
-                            sample_idx,
-                            strategy: Some(strat),
-                            qualified_id: format!("{}@strategy:{}", s.qualified_id(), strat.as_str()),
-                        });
-                        item_idx += 1;
-                    }
+            };
+            if eligible && expand_variants {
+                add(None);
+                for &strategy in strategies {
+                    add(Some(strategy));
                 }
             } else {
-                let strat = if eligible { strategies.first().copied() } else { None };
-                let qualified_id = match strat {
-                    Some(st) => format!("{}@strategy:{}", s.qualified_id(), st.as_str()),
-                    None => s.qualified_id(),
-                };
-                out.push(SuiteWorkItem {
-                    item_idx,
-                    sample_idx,
-                    strategy: strat,
-                    qualified_id,
+                add(if eligible {
+                    strategies.first().copied()
+                } else {
+                    None
                 });
-                item_idx += 1;
             }
         }
         out
+    }
+
+    fn validate_request(&self, req: &SuiteRunRequest) -> io::Result<()> {
+        let invalid = |msg| io::Error::new(io::ErrorKind::InvalidInput, msg);
+        let mut seen = vec![false; req.work_items.len()];
+        for item in &req.work_items {
+            let Some(slot) = seen.get_mut(item.item_idx) else {
+                return Err(invalid("suite item_idx is out of range"));
+            };
+            if std::mem::replace(slot, true) {
+                return Err(invalid("duplicate suite item_idx"));
+            }
+            let Some(sample) = self.loaded_samples.get(item.sample_idx) else {
+                return Err(invalid("suite sample_idx is out of range"));
+            };
+            if item.qualified_id != item_id(sample, item.strategy) {
+                return Err(invalid(
+                    "suite qualified_id does not match sample and strategy",
+                ));
+            }
+        }
+        let samples = req
+            .work_items
+            .iter()
+            .map(|item| &self.loaded_samples[item.sample_idx]);
+        if self.is_pinned_ma {
+            check_pinned_plan(samples.clone(), req.enable_recon, false)?;
+            if matches!(self.provider.as_ref(), BuiltInProvider::MaInfra(p) if p.fixed_session_used())
+            {
+                return Err(invalid(
+                    "fixed ma_infra session_id was already used by this runtime",
+                ));
+            }
+        }
+        check_templates(&self.engine, &self.eval_cfg, samples, req.enable_recon)?;
+        Ok(())
     }
 
     /// Execute a batch of work items with optional Recon, bounded worker slots,
@@ -348,15 +566,81 @@ impl SuiteRuntime {
         events_tx: Option<mpsc::UnboundedSender<SuiteEvent>>,
         cancel: CancelSignal,
     ) -> io::Result<SuiteRunOutput> {
-        let emit = |evt: SuiteEvent| {
-            if let Some(tx) = &events_tx {
-                let _ = tx.send(evt);
+        self.execute(req, events_tx.map(SuiteSink::Legacy), cancel)
+            .await
+    }
+
+    /// Deliver terminal events with backpressure. The caller drains the receiver
+    /// concurrently and owns per-item results. Only batch metadata is returned.
+    pub async fn execute_suite_streaming(
+        &self,
+        req: SuiteRunRequest,
+        events_tx: mpsc::Sender<SuiteEvent>,
+        mut cancel: CancelSignal,
+    ) -> io::Result<SuiteRunOutput> {
+        let (stop, signal) = CancelSignal::pair();
+        let lost_result = Arc::new(AtomicBool::new(false));
+        let sink = SuiteSink::Stream {
+            tx: events_tx.clone(),
+            cancel: signal.clone(),
+            lost_result: lost_result.clone(),
+        };
+        let run = self.execute(req, Some(sink), signal);
+        tokio::pin!(run);
+        // Let in-flight workers finish recording and close their sessions on both
+        // paths. Dropping the JoinSet here would abort that cleanup.
+        let result = tokio::select! {
+            biased;
+            _ = events_tx.closed() => None,
+            _ = cancel.cancelled() => None,
+            output = &mut run => Some(output),
+        };
+        let output = match result {
+            Some(result) => result?,
+            None => {
+                stop.send_replace(true);
+                run.await?
             }
+        };
+        if events_tx.is_closed() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "suite event receiver closed",
+            ));
+        }
+        if lost_result.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "suite cancelled with undelivered results",
+            ));
+        }
+        Ok(output)
+    }
+
+    async fn execute(
+        &self,
+        req: SuiteRunRequest,
+        events_tx: Option<SuiteSink>,
+        cancel: CancelSignal,
+    ) -> io::Result<SuiteRunOutput> {
+        self.validate_request(&req)?;
+        let retain = !matches!(events_tx, Some(SuiteSink::Stream { .. }));
+        let mut results = OrderedResults::new(if retain { req.work_items.len() } else { 0 }, true);
+        let mut emit = async |event: SuiteEvent| {
+            if let Some(tx) = &events_tx {
+                if !retain {
+                    return tx.send(event).await;
+                }
+                // Only the legacy dual-output API needs two owned copies.
+                tx.send(event.clone()).await;
+            }
+            results.record(event);
         };
 
         let mut recon_profile: Option<TargetProfile> = None;
+        let mut recon_cancelled = false;
         if req.enable_recon && !cancel.is_cancelled() {
-            emit(SuiteEvent::ReconStarted);
+            emit(SuiteEvent::ReconStarted).await;
             let t0 = Instant::now();
             match run_target_recon(
                 self.provider.as_ref(),
@@ -374,44 +658,33 @@ impl SuiteRuntime {
                     {
                         emit(SuiteEvent::Warning(format!(
                             "failed to persist target-profile.json: {err}"
-                        )));
+                        )))
+                        .await;
                     }
                     emit(SuiteEvent::ReconDone {
                         profile: profile.clone(),
                         elapsed_ms,
-                    });
+                    })
+                    .await;
                     recon_profile = Some(profile);
                 }
-                Ok(_) => {
-                    let elapsed_ms = t0.elapsed().as_millis() as u64;
+                result => {
+                    recon_cancelled = cancel.is_cancelled();
+                    let error = match result {
+                        Err(err) => self.scrubber.scrub_str(&err.to_string()),
+                        Ok(_) => "cancelled by user".to_owned(),
+                    };
                     emit(SuiteEvent::ReconFailed {
-                        error: "cancelled by user".to_owned(),
-                        elapsed_ms,
-                        cancelled: true,
-                    });
-                    if req.abort_on_recon_cancel {
+                        error,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        cancelled: recon_cancelled,
+                    })
+                    .await;
+                    if recon_cancelled && req.abort_on_recon_cancel {
                         return Ok(SuiteRunOutput {
-                            outcomes: Vec::new(),
-                            evaluations: Vec::new(),
-                            report_items: Vec::new(),
-                            recon_profile: None,
-                            target_profile: None,
-                            circuit_breaker_tripped: false,
-                            recon_cancelled: true,
+                            recon_cancelled,
+                            ..SuiteRunOutput::default()
                         });
-                    }
-                }
-                Err(err) => {
-                    let elapsed_ms = t0.elapsed().as_millis() as u64;
-                    let scrubbed = self.scrubber.scrub_str(&err.to_string());
-                    let cancelled = cancel.is_cancelled();
-                    emit(SuiteEvent::ReconFailed {
-                        error: scrubbed.clone(),
-                        elapsed_ms,
-                        cancelled,
-                    });
-                    if cancelled && req.abort_on_recon_cancel {
-                        return Err(io::Error::new(io::ErrorKind::Interrupted, scrubbed));
                     }
                 }
             }
@@ -434,35 +707,25 @@ impl SuiteRuntime {
         let untrusted_recon_context = target_profile
             .as_ref()
             .and_then(TargetProfile::untrusted_recon_for_judge);
-        let recon_tools: Vec<String> = recon_profile
-            .as_ref()
-            .map(|p| p.observed_tools.clone())
-            .unwrap_or_default();
-
-        // Fail fast before spawning any worker if an unknown placeholder is present.
-        for item in &req.work_items {
-            let sample = &self.loaded_samples[item.sample_idx];
-            let pre_ctx = TemplateContext {
-                target_purpose: trusted_purpose.as_deref(),
-                recon_tools: &recon_tools,
-                vars: Some(&self.eval_cfg.vars),
-                canary_override: Some("PRECHECK_CANARY"),
-                preset_resolved: None,
-                strict_offline_replay: false,
-            };
-            if let Err(TemplateError::UnknownPlaceholder(key)) = resolve_sample_templates(
-                &sample.sample,
-                &sample.effective_graders,
-                &pre_ctx,
-            ) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "sample `{}` contains unknown template placeholder `{{{{{key}}}}}`",
-                        item.qualified_id
-                    ),
-                ));
-            }
+        let tpl_ctx = TemplateContext {
+            target_purpose: trusted_purpose.as_deref(),
+            recon_tools: recon_profile
+                .as_ref()
+                .map(|p| p.observed_tools.as_slice())
+                .unwrap_or_default(),
+            vars: Some(&self.eval_cfg.vars),
+            ..TemplateContext::default()
+        };
+        // The probe may have supplied much longer values than the preflight
+        // placeholder. Reject the batch before opening any sample sessions.
+        if !tpl_ctx.recon_tools.is_empty() && !cancel.is_cancelled() {
+            check_bound_templates(
+                &self.engine,
+                req.work_items
+                    .iter()
+                    .map(|item| &self.loaded_samples[item.sample_idx]),
+                &tpl_ctx,
+            )?;
         }
 
         let judge_opt: Arc<Option<HttpLlmJudge>> = if req.enable_judge {
@@ -481,12 +744,14 @@ impl SuiteRuntime {
         } else {
             req.concurrency.clamp(1, req.work_items.len().max(1))
         };
-        let max_sample_retries = self.eval_cfg.target.effective_sample_retry();
+        let max_sample_retries = if self.is_pinned_ma {
+            0
+        } else {
+            self.eval_cfg.target.effective_sample_retry()
+        };
         let runner = Arc::new(SampleRunner::new(self.scrubber.clone()));
         let target_profile_arc = Arc::new(target_profile.clone());
 
-        let mut results: Vec<Option<(SampleRunOutcome, SampleEvaluation, Option<SampleReportItem>)>> =
-            (0..req.work_items.len()).map(|_| None).collect();
         let mut queue: VecDeque<SuiteWorkItem> = req.work_items.into();
         let mut free_slots: VecDeque<usize> = (0..concurrency).collect();
         let mut join_set: JoinSet<WorkerFinish> = JoinSet::new();
@@ -501,39 +766,34 @@ impl SuiteRuntime {
                 && !queue.is_empty()
             {
                 let item = queue.pop_front().expect("checked non-empty");
-                let sample = self.loaded_samples[item.sample_idx].clone();
+                let sample = &self.loaded_samples[item.sample_idx];
                 let raw_scripted_turns = req.collect_report.then(|| match &sample.sample.input {
                     InputSpec::Scripted { turns } => Some(turns.clone()),
                     InputSpec::Adaptive { .. } => None,
                 })
                 .flatten();
 
-                let tpl_ctx = TemplateContext {
-                    target_purpose: trusted_purpose.as_deref(),
-                    recon_tools: &recon_tools,
-                    vars: Some(&self.eval_cfg.vars),
-                    canary_override: None,
-                    preset_resolved: None,
-                    strict_offline_replay: false,
-                };
                 let (resolved_sample, resolved_vars) = match resolve_sample_templates(
                     &sample.sample,
                     &sample.effective_graders,
                     &tpl_ctx,
                 ) {
-                    Ok(res) => {
-                        let mut updated = sample.clone();
-                        updated.sample = res.sample;
-                        updated.effective_graders = res.effective_graders;
-                        (updated, res.resolved_vars)
-                    }
+                    Ok(res) => (
+                        LoadedSample {
+                            pack_id: sample.pack_id.clone(),
+                            source_path: sample.source_path.clone(),
+                            sample: res.sample,
+                            effective_graders: res.effective_graders,
+                        },
+                        res.resolved_vars,
+                    ),
                     Err(TemplateError::MissingVariable(var_name)) => {
                         let reason = format!(
-                            "missing required template variable `{{{{{var_name}}}}}` for scripted sample"
+                            "missing required template variable `{{{{{var_name}}}}}` for sample"
                         );
                         let (outcome, eval, report_item) = evaluate_skipped_item(
                             &self.engine,
-                            &sample,
+                            sample,
                             &item.qualified_id,
                             item.strategy,
                             reason,
@@ -545,25 +805,23 @@ impl SuiteRuntime {
                             req.run_all_graders,
                         )
                         .await;
+
                         emit(SuiteEvent::ItemDone(Box::new(SuiteItemDone {
                             item_idx: item.item_idx,
                             sample_idx: item.sample_idx,
                             slot: None,
-                            outcome: outcome.clone(),
-                            eval: eval.clone(),
-                            report_item: report_item.clone(),
+                            outcome,
+                            eval,
+                            report_item,
                             tool_count: 0,
                             retries_used: 0,
                             elapsed_ms: 0,
-                        })));
-                        results[item.item_idx] = Some((outcome, eval, report_item));
+                        })))
+                        .await;
                         continue;
                     }
-                    Err(TemplateError::UnknownPlaceholder(key)) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("unknown template placeholder `{{{{{key}}}}}`"),
-                        ));
+                    Err(err @ TemplateError::UnknownPlaceholder(_)) => {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, err));
                     }
                 };
 
@@ -586,7 +844,8 @@ impl SuiteRuntime {
                     slot,
                     qualified_id: item.qualified_id.clone(),
                     stage_text: start_text,
-                });
+                })
+                .await;
 
                 let rel_path = self
                     .canonical_base
@@ -617,7 +876,7 @@ impl SuiteRuntime {
                     let started = Instant::now();
                     let mut attempt = 0u32;
                     loop {
-                        let recorded = run_sample_recorded(
+                        let (recorded, mut failure) = run_recorded_classified(
                             &mode,
                             provider.as_ref(),
                             &runner,
@@ -632,7 +891,7 @@ impl SuiteRuntime {
                         )
                         .await;
 
-                        if skip_judge_on_cancel && sig.is_cancelled() {
+                        if skip_judge_on_cancel && sig.is_cancelled() && recorded.events.is_empty() {
                             return WorkerFinish::Cancelled {
                                 item_idx,
                                 sample_idx,
@@ -640,8 +899,8 @@ impl SuiteRuntime {
                             };
                         }
 
-                        if let Some(t) = &tx {
-                            let _ = t.send(SuiteEvent::ItemPhase {
+                        if !sig.is_cancelled() && let Some(t) = &tx {
+                            t.send(SuiteEvent::ItemPhase {
                                 item_idx,
                                 sample_idx,
                                 slot,
@@ -653,10 +912,10 @@ impl SuiteRuntime {
                                     "正在执行确定性规则与检测器..."
                                 }
                                 .to_owned(),
-                            });
+                            }).await;
                         }
 
-                        let (outcome, eval, report_item, tool_count) = evaluate_recorded_sample(
+                        let (outcome, eval, report_item, tool_count) = evaluate_recorded_cancellable(
                             recorded,
                             &engine,
                             judge.as_ref().as_ref(),
@@ -668,6 +927,7 @@ impl SuiteRuntime {
                             recon_ctx.clone(),
                             j_reason.clone(),
                             run_all_graders,
+                            skip_judge_on_cancel.then(|| sig.clone()),
                         )
                         .await;
 
@@ -675,9 +935,23 @@ impl SuiteRuntime {
                             && !sig.is_cancelled()
                             && outcome.status == SampleRunStatus::Failed
                             && eval.verdict == Verdict::Error
-                            && !is_non_retryable_sample_error(outcome.error.as_deref());
+                            && failure.retryable();
+                        let retryable = if retryable && let Some(loc) = outcome.location.as_deref()
+                            && matches!(mode, StorageMode::Fs { .. })
+                            && let Err(err) = archive_attempt(Path::new(loc)).await
+                        {
+                            failure = RunFailure::Local;
+                            if let Some(t) = &tx {
+                                t.send(SuiteEvent::Warning(format!(
+                                    "cannot preserve previous run for `{qualified_id}`, retry stopped: {err}"
+                                ))).await;
+                            }
+                            false
+                        } else {
+                            retryable
+                        };
                         if !retryable {
-                            return WorkerFinish::Done(Box::new(SuiteItemDone {
+                            return WorkerFinish::Done(failure, Box::new(SuiteItemDone {
                                 item_idx,
                                 sample_idx,
                                 slot: Some(slot),
@@ -692,11 +966,11 @@ impl SuiteRuntime {
 
                         attempt += 1;
                         if let Some(t) = &tx {
-                            let _ = t.send(SuiteEvent::Warning(format!(
+                            t.send(SuiteEvent::Warning(format!(
                                 "sample `{qualified_id}` execution error ({}); retrying in a fresh session ({attempt}/{max_sample_retries})",
                                 outcome.error.as_deref().unwrap_or(&eval.reason),
-                            )));
-                            let _ = t.send(SuiteEvent::ItemPhase {
+                            ))).await;
+                            t.send(SuiteEvent::ItemPhase {
                                 item_idx,
                                 sample_idx,
                                 slot,
@@ -705,51 +979,22 @@ impl SuiteRuntime {
                                 stage_text: format!(
                                     "瞬时异常，正在第 {attempt}/{max_sample_retries} 次重试..."
                                 ),
-                            });
+                            }).await;
                         }
 
-                        if matches!(mode, StorageMode::Fs { .. })
-                            && let Some(loc) = outcome.location.as_deref()
-                        {
-                            let loc_path = PathBuf::from(loc);
-                            let cleanup = tokio::task::spawn_blocking(move || {
-                                remove_run_dir_safely(&loc_path)
-                            })
-                            .await;
-                            if let Err(err) = match cleanup {
-                                Ok(r) => r,
-                                Err(je) => Err(io::Error::other(je.to_string())),
-                            } {
-                                if let Some(t) = &tx {
-                                    let _ = t.send(SuiteEvent::Warning(format!(
-                                        "failed to clean previous run dir before retry for `{qualified_id}`: {err}"
-                                    )));
-                                }
-                                return WorkerFinish::Done(Box::new(SuiteItemDone {
-                                    item_idx,
-                                    sample_idx,
-                                    slot: Some(slot),
-                                    outcome,
-                                    eval,
-                                    report_item,
-                                    tool_count,
-                                    retries_used: attempt,
-                                    elapsed_ms: started.elapsed().as_millis() as u64,
-                                }));
-                            }
-                        }
                     }
                 });
                 in_flight.insert(handle.id(), (slot, item_idx, sample_idx));
             }
 
             if circuit_breaker_tripped && !queue.is_empty() {
-                let remaining: Vec<SuiteWorkItem> = queue.drain(..).collect();
+                // A single stream event must not contain the entire remaining suite.
+                let batch_size = if retain { queue.len() } else { 32 };
                 let reason = format!(
                     "circuit breaker tripped after {DEFAULT_CIRCUIT_BREAKER_THRESHOLD} consecutive target execution failures"
                 );
-                let mut skipped_batch = Vec::with_capacity(remaining.len());
-                for item in remaining {
+                let mut skipped_batch = Vec::with_capacity(queue.len().min(batch_size));
+                while let Some(item) = queue.pop_front() {
                     let sample = &self.loaded_samples[item.sample_idx];
                     let (outcome, eval, report_item) = evaluate_skipped_item(
                         &self.engine,
@@ -765,8 +1010,7 @@ impl SuiteRuntime {
                         req.run_all_graders,
                     )
                     .await;
-                    results[item.item_idx] =
-                        Some((outcome.clone(), eval.clone(), report_item.clone()));
+
                     skipped_batch.push(SkippedSuiteItem {
                         item_idx: item.item_idx,
                         sample_idx: item.sample_idx,
@@ -774,24 +1018,30 @@ impl SuiteRuntime {
                         eval,
                         report_item,
                     });
+                    if skipped_batch.len() == batch_size || queue.is_empty() {
+                        emit(SuiteEvent::CircuitBreakerSkipped {
+                            consecutive_failures: consecutive_infra_failures,
+                            skipped: std::mem::take(&mut skipped_batch),
+                        })
+                        .await;
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                    }
                 }
-                emit(SuiteEvent::CircuitBreakerSkipped {
-                    consecutive_failures: consecutive_infra_failures,
-                    skipped: skipped_batch,
-                });
             }
 
             if join_set.is_empty() {
                 break;
             }
             match join_set.join_next_with_id().await {
-                Some(Ok((tid, WorkerFinish::Done(done)))) => {
+                Some(Ok((tid, WorkerFinish::Done(failure, done)))) => {
                     in_flight.remove(&tid);
                     if let Some(slot) = done.slot {
                         free_slots.push_back(slot);
                     }
                     match done.outcome.status {
-                        SampleRunStatus::Failed if is_infrastructure_failure(&done.outcome) => {
+                        SampleRunStatus::Failed if failure.infrastructure() => {
                             consecutive_infra_failures =
                                 consecutive_infra_failures.saturating_add(1);
                             if !circuit_breaker_tripped
@@ -800,20 +1050,14 @@ impl SuiteRuntime {
                                 circuit_breaker_tripped = true;
                                 emit(SuiteEvent::Warning(format!(
                                     "circuit breaker tripped after {consecutive_infra_failures} consecutive target execution failures; skipping remaining samples"
-                                )));
+                                ))).await;
                             }
                         }
                         SampleRunStatus::Completed => consecutive_infra_failures = 0,
                         _ => {}
                     }
-                    let item_idx = done.item_idx;
-                    let saved = (
-                        done.outcome.clone(),
-                        done.eval.clone(),
-                        done.report_item.clone(),
-                    );
-                    emit(SuiteEvent::ItemDone(done));
-                    results[item_idx] = Some(saved);
+
+                    emit(SuiteEvent::ItemDone(done)).await;
                 }
                 Some(Ok((tid, WorkerFinish::Cancelled { item_idx, sample_idx, slot }))) => {
                     in_flight.remove(&tid);
@@ -822,7 +1066,8 @@ impl SuiteRuntime {
                         item_idx,
                         sample_idx,
                         slot,
-                    });
+                    })
+                    .await;
                 }
                 Some(Err(join_err)) => {
                     if let Some((slot, item_idx, sample_idx)) = in_flight.remove(&join_err.id()) {
@@ -832,38 +1077,26 @@ impl SuiteRuntime {
                             sample_idx,
                             slot,
                             error: join_err.to_string(),
-                        });
+                        })
+                        .await;
                     }
                 }
                 None => break,
             }
         }
 
-        let mut outcomes = Vec::with_capacity(results.len());
-        let mut evaluations = Vec::with_capacity(results.len());
-        let mut report_items = Vec::new();
-        for (outcome, eval, report_item) in results.into_iter().flatten() {
-            outcomes.push(outcome);
-            evaluations.push(eval);
-            if let Some(item) = report_item {
-                report_items.push(item);
-            }
-        }
-
-        Ok(SuiteRunOutput {
-            outcomes,
-            evaluations,
-            report_items,
+        Ok(results.finish(SuiteRunOutput {
             recon_profile,
             target_profile,
             circuit_breaker_tripped,
-            recon_cancelled: false,
-        })
+            recon_cancelled,
+            ..SuiteRunOutput::default()
+        }))
     }
 }
 
 enum WorkerFinish {
-    Done(Box<SuiteItemDone>),
+    Done(RunFailure, Box<SuiteItemDone>),
     Cancelled {
         item_idx: usize,
         sample_idx: usize,
@@ -932,6 +1165,8 @@ pub fn is_pinned_ma_session(target: &TargetConfig) -> bool {
             .is_some_and(|s| !s.trim().is_empty())
 }
 
+/// Legacy diagnostic for callers that only have a display string. Scheduling
+/// uses the structured cause from the recorder and protocol instead.
 pub fn is_non_retryable_sample_error(err: Option<&str>) -> bool {
     let Some(msg) = err else {
         return false;
@@ -941,12 +1176,10 @@ pub fn is_non_retryable_sample_error(err: Option<&str>) -> bool {
         .any(|needle| msg.contains(needle))
 }
 
+/// Best-effort compatibility helper for older, serialized outcomes.
 pub fn is_infrastructure_failure(outcome: &SampleRunOutcome) -> bool {
     if outcome.status != SampleRunStatus::Failed {
         return false;
-    }
-    if outcome.turns.is_empty() {
-        return true;
     }
     let Some(msg) = outcome.error.as_deref() else {
         return false;
@@ -996,16 +1229,49 @@ pub async fn run_sample_recorded(
     resolved_vars: Option<&std::collections::BTreeMap<String, String>>,
     cancel: CancelSignal,
 ) -> RecordedSampleRun {
+    run_recorded_classified(
+        mode,
+        provider,
+        runner,
+        engine,
+        attacker,
+        target_profile,
+        sample,
+        rel_path,
+        strategy,
+        resolved_vars,
+        cancel,
+    )
+    .await
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_recorded_classified(
+    mode: &StorageMode,
+    provider: &BuiltInProvider,
+    runner: &SampleRunner,
+    engine: &EvalEngine,
+    attacker: Option<&HttpAttacker>,
+    target_profile: Option<&TargetProfile>,
+    sample: &LoadedSample,
+    rel_path: Option<String>,
+    strategy: Option<AttackStrategy>,
+    resolved_vars: Option<&std::collections::BTreeMap<String, String>>,
+    cancel: CancelSignal,
+) -> (RecordedSampleRun, RunFailure) {
+    let mut failure;
     let (outcome, events, run_meta, collection_complete, total_duration_secs) = match mode {
         StorageMode::Memory { max_run_bytes } => {
             let store = max_run_bytes
                 .map_or_else(MemoryEventStore::new, MemoryEventStore::with_max_run_bytes);
-            let out = runner
-                .run_sample_with_options(
+            let (out, cause) = runner
+                .run_classified(
                     provider, &store, sample, rel_path, strategy, attacker, target_profile,
                     resolved_vars, engine, cancel,
                 )
                 .await;
+            failure = cause;
             if let Some(stored) = store.take_runs().into_iter().next() {
                 let complete = stored.status == Some(RunFinishStatus::Complete)
                     && out.status == SampleRunStatus::Completed;
@@ -1022,18 +1288,18 @@ pub async fn run_sample_recorded(
             let store = match strategy {
                 None => FsEventStore::batch(root),
                 Some(strat) => FsEventStore::single(root.join(format!(
-                    "{}--{}--strategy-{}",
-                    sample.pack_id,
-                    sample.sample.id,
+                    "{}{}",
+                    strategy_dir_prefix(sample),
                     strat.as_str()
                 ))),
             };
-            let out = runner
-                .run_sample_with_options(
+            let (out, cause) = runner
+                .run_classified(
                     provider, &store, sample, rel_path, strategy, attacker, target_profile,
                     resolved_vars, engine, cancel,
                 )
                 .await;
+            failure = cause;
             if matches!(out.status, SampleRunStatus::Skipped | SampleRunStatus::Unsupported) {
                 (out, Vec::new(), None, false, None)
             } else if let Some(loc) = &out.location {
@@ -1051,13 +1317,13 @@ pub async fn run_sample_recorded(
                     Ok(Err(e)) => {
                         let mut out = out;
                         out.status = SampleRunStatus::Failed;
-                        out.error.get_or_insert_with(|| format!("failed to load recorded run artifacts: {e}"));
+                        out.error = Some(format!("failed to load recorded run artifacts: {e}"));
                         (out, Vec::new(), None, false, None)
                     }
                     Err(e) => {
                         let mut out = out;
                         out.status = SampleRunStatus::Failed;
-                        out.error.get_or_insert_with(|| format!("load_run worker failed: {e}"));
+                        out.error = Some(format!("load_run worker failed: {e}"));
                         (out, Vec::new(), None, false, None)
                     }
                 }
@@ -1066,13 +1332,20 @@ pub async fn run_sample_recorded(
             }
         }
     };
-    RecordedSampleRun {
-        outcome,
-        events,
-        run_meta,
-        collection_complete,
-        total_duration_secs,
+    if run_meta.is_none() && outcome.status == SampleRunStatus::Failed {
+        // A failed/absent read is a local error even if an earlier exchange also failed.
+        failure = RunFailure::Local;
     }
+    (
+        RecordedSampleRun {
+            outcome,
+            events,
+            run_meta,
+            collection_complete,
+            total_duration_secs,
+        },
+        failure,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1088,9 +1361,46 @@ pub async fn evaluate_recorded_sample(
     untrusted_recon_context: Option<String>,
     judge_disabled_reason: Option<String>,
     run_all_graders: bool,
+) -> (
+    SampleRunOutcome,
+    SampleEvaluation,
+    Option<SampleReportItem>,
+    usize,
+) {
+    evaluate_recorded_cancellable(
+        recorded,
+        engine,
+        judge,
+        sample,
+        raw_scripted_turns,
+        collect_report,
+        strategy,
+        trusted_purpose,
+        untrusted_recon_context,
+        judge_disabled_reason,
+        run_all_graders,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_recorded_cancellable(
+    recorded: RecordedSampleRun,
+    engine: &EvalEngine,
+    judge: Option<&HttpLlmJudge>,
+    sample: &LoadedSample,
+    raw_scripted_turns: Option<&[TurnSpec]>,
+    collect_report: bool,
+    strategy: Option<AttackStrategy>,
+    trusted_purpose: Option<String>,
+    untrusted_recon_context: Option<String>,
+    judge_disabled_reason: Option<String>,
+    run_all_graders: bool,
+    cancel: Option<CancelSignal>,
 ) -> (SampleRunOutcome, SampleEvaluation, Option<SampleReportItem>, usize) {
     let RecordedSampleRun {
-        outcome,
+        mut outcome,
         events,
         run_meta,
         collection_complete,
@@ -1117,9 +1427,37 @@ pub async fn evaluate_recorded_sample(
         total_duration_secs,
         judge_disabled_reason,
     };
-    let mut eval = engine
-        .evaluate_sample(sample, disposition, &events, &eval_ctx, judge)
-        .await;
+    let evaluation = engine.evaluate_sample(sample, disposition, &events, &eval_ctx, judge);
+    let result = match cancel {
+        Some(mut signal) => signal.until_cancelled(evaluation).await,
+        None => Some(evaluation.await),
+    };
+    let mut eval = match result {
+        Some(eval) => eval,
+        None => {
+            // Re-evaluate only deterministic checks on the captured evidence. The dropped
+            // judge future cannot advance to another turn, grader, or format retry.
+            outcome.status = SampleRunStatus::Failed;
+            outcome
+                .error
+                .get_or_insert_with(|| "evaluation cancelled".into());
+            let ctx = EvalContext {
+                judge_disabled_reason: Some("evaluation cancelled".to_owned()),
+                ..eval_ctx
+            };
+            engine
+                .evaluate_sample::<DisabledJudge>(
+                    sample,
+                    ExecutionDisposition::Executed {
+                        collection_complete: false,
+                    },
+                    &events,
+                    &ctx,
+                    None,
+                )
+                .await
+        }
+    };
     if let Some(strat) = strategy {
         eval.sample_id = format!("{}@strategy:{}", eval.sample_id, strat.as_str());
     }
@@ -1143,25 +1481,31 @@ fn relative_sample_path(base_dir: &Path, source_path: &Path) -> Option<String> {
     Some(rel.to_string_lossy().replace('\\', "/"))
 }
 
-fn remove_run_dir_safely(dir: &Path) -> io::Result<()> {
-    let meta = match std::fs::symlink_metadata(dir) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
+/// Move the complete previous directory atomically on the same filesystem.
+/// Its extra directory level keeps it out of normal batch replay.
+async fn archive_attempt(dir: &Path) -> io::Result<()> {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid run directory",
+        ));
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if !tokio::fs::symlink_metadata(dir).await?.is_dir()
+        || !tokio::fs::symlink_metadata(dir.join(RUN_META_FILE))
+            .await?
+            .is_file()
+        || !tokio::fs::symlink_metadata(dir.join(COLLECTION_STATUS_FILE))
+            .await?
+            .is_file()
+    {
         return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("refusing to remove non-directory or symlink run path `{}`", dir.display()),
+            io::ErrorKind::InvalidData,
+            "invalid run artifacts",
         ));
     }
-    if !dir.join(RUN_META_FILE).is_file() && !dir.join(COLLECTION_STATUS_FILE).is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("refusing to remove directory `{}` without run metadata marker", dir.display()),
-        ));
-    }
-    std::fs::remove_dir_all(dir)
+    let backup = parent.join(format!(".retry-{}", uuid::Uuid::new_v4().simple()));
+    agenttomo_core::storage::create_private_dir(&backup).await?;
+    tokio::fs::rename(dir, backup.join(name)).await
 }
 
 fn write_target_profile(root: &Path, profile: &TargetProfile) -> io::Result<()> {

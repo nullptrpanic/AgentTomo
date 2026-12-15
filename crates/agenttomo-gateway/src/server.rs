@@ -241,14 +241,30 @@ async fn connect(
     let port = target
         .port_u16()
         .ok_or_else(|| invalid("CONNECT port is required"))?;
-    if proxy.is_some() {
-        let parsed = outbound::parse_ip_literal(host);
-        let mut pinned_ip = parsed;
+    connect_resolving(
+        host,
+        port,
+        proxy,
+        configured,
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+}
+
+async fn connect_resolving<I: Iterator<Item = SocketAddr>>(
+    host: &str,
+    port: u16,
+    proxy: Option<&Proxy>,
+    configured: bool,
+    lookup: impl Future<Output = io::Result<I>>,
+) -> io::Result<BoxIo> {
+    if let Some(proxy) = proxy {
+        let pinned_ip = outbound::parse_ip_literal(host);
         if !configured {
             let local = local_interface_ips()?;
             let allowed =
                 |ip: IpAddr| public_destination(ip) && !local.contains(&ip.to_canonical());
-            if let Some(ip) = parsed {
+            if let Some(ip) = pinned_ip {
                 if !allowed(ip) {
                     return Err(invalid("proxied destination is restricted"));
                 }
@@ -257,32 +273,34 @@ async fn connect(
                 if outbound::is_local_hostname(normalized) || !normalized.contains('.') {
                     return Err(invalid("proxied destination is restricted"));
                 }
-                let resolved = timeout(
-                    Duration::from_secs(2),
-                    tokio::net::lookup_host((host, port)),
-                )
-                .await
-                .map_err(|_| invalid("proxied destination DNS lookup timed out"))?
-                .map_err(|_| invalid("proxied destination DNS resolution failed"))?;
+                let resolved = timeout(Duration::from_secs(2), lookup)
+                    .await
+                    .map_err(|_| invalid("proxied destination DNS lookup timed out"))?
+                    .map_err(|_| invalid("proxied destination DNS resolution failed"))?;
                 let addrs: Vec<SocketAddr> = resolved.collect();
                 if addrs.is_empty() || addrs.iter().any(|addr| !allowed(addr.ip())) {
                     return Err(invalid("proxied destination is restricted"));
                 }
-                // Connect the upstream proxy to the verified public IP literal rather than
-                // re-resolving the hostname on the proxy (prevents DNS rebinding TOCTOU).
-                pinned_ip = Some(addrs[0].ip());
+                // Validate the full answer before sending any CONNECT. Keep the original
+                // port and resolver order, without resolving the hostname on the proxy.
+                let first = addrs[0].ip();
+                let next = addrs
+                    .iter()
+                    .map(SocketAddr::ip)
+                    .find(|ip| ip.to_canonical() != first.to_canonical());
+                return outbound::connect_pinned(proxy, SocketAddr::new(first, port), next).await;
             }
         }
         let ip = pinned_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         let domain = pinned_ip.is_none().then_some(host);
-        outbound::connect(SocketAddr::new(ip, port), proxy, domain).await
+        outbound::connect(SocketAddr::new(ip, port), Some(proxy), domain).await
     } else {
         let local = if configured {
             Vec::new()
         } else {
             local_interface_ips()?
         };
-        let addresses: Vec<_> = tokio::net::lookup_host((host, port))
+        let addresses: Vec<_> = lookup
             .await?
             .filter(|addr| {
                 configured
@@ -751,6 +769,165 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_fallback_uses_only_the_next_distinct_verified_ip() {
+        for status in ["502 Bad Gateway", "504 Gateway Timeout"] {
+            let rejection = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+            let (result, requests) = proxy_attempts(
+                false,
+                &["2001:db9::1", "2001:db9::1", "192.0.2.20"],
+                &[
+                    &rejection,
+                    "HTTP/1.1 200 Connection Established\r\n\r\nhello",
+                ],
+            )
+            .await;
+            assert_eq!(
+                requests,
+                [
+                    "CONNECT [2001:db9::1]:443 HTTP/1.1",
+                    "CONNECT 192.0.2.20:443 HTTP/1.1"
+                ]
+            );
+            let mut tunnel = result.unwrap();
+            let mut data = [0; 5];
+            tunnel.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"hello");
+        }
+    }
+
+    async fn proxy_attempts(
+        configured: bool,
+        addresses: &[&str],
+        replies: &[&str],
+    ) -> (io::Result<BoxIo>, Vec<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy: Proxy = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let lookup = async {
+            assert!(!configured, "configured hosts must go to the proxy by name");
+            Ok(addresses
+                .iter()
+                .map(|ip| SocketAddr::new(ip.parse().unwrap(), 443)))
+        };
+        let mut requests = vec![];
+        let server = async {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = headers(&mut stream).await;
+                let reply = replies
+                    .get(requests.len())
+                    .expect("unexpected extra proxy attempt");
+                requests.push(request.lines().next().unwrap().to_owned());
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        };
+        let result = timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = connect_resolving("origin.example", 443, Some(&proxy), configured, lookup) => result,
+                () = server => unreachable!(),
+            }
+        }).await.unwrap();
+        (result, requests)
+    }
+
+    #[tokio::test]
+    async fn proxy_fallback_releases_the_stalled_second_tunnel_at_the_callers_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy: Proxy = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let server = async {
+            let (mut first, _) = listener.accept().await.unwrap();
+            assert!(
+                headers(&mut first)
+                    .await
+                    .starts_with("CONNECT 192.0.2.10:443 ")
+            );
+            first
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            let (mut second, _) = listener.accept().await.unwrap();
+            assert!(
+                headers(&mut second)
+                    .await
+                    .starts_with("CONNECT 192.0.2.20:443 ")
+            );
+            // Neither socket may outlive its CONNECT attempt.
+            for stream in [&mut first, &mut second] {
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            }
+        };
+        let lookup = async {
+            Ok(["192.0.2.10:443", "192.0.2.20:443"]
+                .into_iter()
+                .map(|ip| ip.parse().unwrap()))
+        };
+        let attempt = connect_resolving("origin.example", 443, Some(&proxy), false, lookup);
+        let (result, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(timeout(Duration::from_millis(300), attempt), server)
+        })
+        .await
+        .expect("proxy sockets remained open");
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn proxy_fallback_is_bounded_and_never_retries_policy_or_ambiguous_errors() {
+        let ips = ["192.0.2.10", "192.0.2.20", "192.0.2.30"];
+        let gateway_error = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
+        let (result, requests) = proxy_attempts(false, &ips, &[gateway_error, gateway_error]).await;
+        assert!(result.is_err());
+        assert_eq!(requests.len(), 2);
+        let (result, requests) = proxy_attempts(
+            false,
+            &["192.0.2.10", "::ffff:192.0.2.10"],
+            &[gateway_error],
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(requests.len(), 1);
+        for rejection in [
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 502 Blocked\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nProxy-Status: corp; error=destination_ip_prohibited\r\n\r\n",
+            "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nX-Squid-Error: ERR_ACCESS_DENIED\r\n\r\n",
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nProxy-Authenticate: Basic\r\n\r\n",
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 6\r\n\r\ndenied",
+            "HTTP/1.1 502 Bad Gateway\r\n\r\n",
+            "not an HTTP response",
+            "",
+        ] {
+            let (result, requests) = proxy_attempts(false, &ips, &[rejection]).await;
+            assert!(result.is_err(), "{rejection}");
+            assert_eq!(requests, ["CONNECT 192.0.2.10:443 HTTP/1.1"]);
+        }
+        let (result, requests) = proxy_attempts(true, &ips, &[gateway_error]).await;
+        assert!(result.is_err());
+        assert_eq!(requests, ["CONNECT origin.example:443 HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn proxy_fallback_checks_every_address_before_sending_any_connect() {
+        for restricted in [
+            "127.0.0.1",
+            "::ffff:127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "fd00::10",
+        ] {
+            let (result, requests) =
+                proxy_attempts(false, &["192.0.2.10", "192.0.2.20", restricted], &[]).await;
+            assert!(result.is_err());
+            assert!(requests.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn proxied_routes_reject_unconfigured_local_and_private_destinations() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy: Proxy = format!("http://{}", listener.local_addr().unwrap())
@@ -770,8 +947,6 @@ mod tests {
             "localhost.localdomain:8080",
             "metadata.google.internal:80",
             "intranet:80",
-            // Unresolvable/NXDOMAIN hostnames must Fail-Closed in proxy mode (never bypass DNS SSRF check).
-            "nonexistent.invalid:443",
         ] {
             let authority: HttpAuthority = destination.parse().unwrap();
             assert!(
@@ -779,6 +954,13 @@ mod tests {
                 "{destination}"
             );
         }
+        // A failed lookup must not delegate resolution to the proxy.
+        let failed = async { Err::<std::iter::Empty<SocketAddr>, _>(io::Error::other("NXDOMAIN")) };
+        assert!(
+            connect_resolving("nonexistent.invalid", 443, Some(&proxy), false, failed)
+                .await
+                .is_err()
+        );
         let accept = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let request = headers(&mut socket).await;

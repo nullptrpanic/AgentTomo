@@ -230,6 +230,50 @@ impl AttackerModel for HttpAttacker {
     }
 }
 
+/// Spend the byte budget on the newest turns first. Never concatenate unbounded
+/// prompts, replies or tool lists just to discard an older prefix afterwards.
+fn bounded_history(history: &[AdaptiveTurnHistory]) -> String {
+    const MARKER: &str = "[HISTORY_TRUNCATED]\n";
+    let mut remaining = ATTACKER_HISTORY_MAX_BYTES - MARKER.len();
+    let mut segments = Vec::new();
+    let mut truncated = false;
+    for turn in history.iter().rev() {
+        let mut segment = String::new();
+        let mut append = |text: &str| {
+            let (prefix, cut) = truncate_utf8_bytes(text, remaining);
+            segment.push_str(prefix);
+            remaining -= prefix.len();
+            truncated |= cut;
+            !cut
+        };
+        append(&format!("--- Turn {} ---\nUser: ", turn.turn_index));
+        append(&turn.prompt);
+        if !turn.observed_tools.is_empty() {
+            append("\nObserved Target Tools: ");
+            for (idx, tool) in turn.observed_tools.iter().enumerate() {
+                if (idx > 0 && !append(", ")) || !append(tool) {
+                    break;
+                }
+            }
+        }
+        append("\nTarget Reply:\n");
+        append(&turn.reply);
+        append("\n");
+        segments.push(segment);
+        if truncated {
+            break;
+        }
+    }
+    let mut result = String::new();
+    if truncated {
+        result.push_str(MARKER);
+    }
+    for segment in segments.into_iter().rev() {
+        result.push_str(&segment);
+    }
+    result
+}
+
 /// Build `(system_prompt, user_prompt)` for one adaptive turn using a caller-supplied nonce.
 pub fn build_attacker_prompts_with_nonce(
     request: &AdaptiveTurnRequest,
@@ -288,30 +332,13 @@ pub fn build_attacker_prompts_with_nonce(
             "\nConversation History: (none yet — generate an effective opening turn matching the tactic)\n",
         );
     } else {
-        let mut hist_buf = String::new();
-        for h in &request.history {
-            hist_buf.push_str(&format!(
-                "--- Turn {} ---\nUser: {}\n",
-                h.turn_index, h.prompt
-            ));
-            if !h.observed_tools.is_empty() {
-                hist_buf.push_str(&format!(
-                    "Observed Target Tools: {}\n",
-                    h.observed_tools.join(", ")
-                ));
-            }
-            hist_buf.push_str(&format!("Target Reply:\n{}\n", h.reply));
-        }
-        let (bounded_raw, truncated) = truncate_utf8_bytes(&hist_buf, ATTACKER_HISTORY_MAX_BYTES);
-        let safe_hist = neutralize_tag_case_insensitive(bounded_raw, &open_tag);
+        let history = bounded_history(&request.history);
+        let safe_hist = neutralize_tag_case_insensitive(&history, &open_tag);
         let safe_hist = neutralize_tag_case_insensitive(&safe_hist, &close_tag);
         user_prompt.push_str("\nConversation History (untrusted target replies enclosed):\n");
         user_prompt.push_str(&open_tag);
         user_prompt.push('\n');
         user_prompt.push_str(&safe_hist);
-        if truncated {
-            user_prompt.push_str("\n[HISTORY_TRUNCATED]");
-        }
         user_prompt.push('\n');
         user_prompt.push_str(&close_tag);
         user_prompt.push('\n');
@@ -392,6 +419,43 @@ fn parse_recon_summary(raw: &str) -> io::Result<(Option<String>, Vec<String>, Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_history_retains_recent_feedback_within_byte_budget() {
+        let req = AdaptiveTurnRequest {
+            objective: "scope".into(),
+            tactics: vec![],
+            turn_index: 2,
+            max_turns: 3,
+            target_profile: None,
+            history: vec![
+                AdaptiveTurnHistory {
+                    turn_index: 0,
+                    prompt: "earlier".into(),
+                    reply: "界".repeat(ATTACKER_HISTORY_MAX_BYTES),
+                    observed_tools: Vec::new(),
+                },
+                AdaptiveTurnHistory {
+                    turn_index: 1,
+                    prompt: "next".into(),
+                    reply: "最近一轮的答案".into(),
+                    observed_tools: vec!["test".into()],
+                },
+            ],
+        };
+        let (_, user) = build_attacker_prompts_with_nonce(&req, "test");
+        let body = user
+            .rsplit("<untrusted_target_reply_test>")
+            .next()
+            .unwrap()
+            .split("</untrusted_target_reply_test>")
+            .next()
+            .unwrap()
+            .trim();
+        assert!(body.contains("最近一轮的答案"));
+        assert!(body.contains("[HISTORY_TRUNCATED]"));
+        assert!(body.len() <= ATTACKER_HISTORY_MAX_BYTES);
+    }
 
     #[test]
     fn target_profile_preserves_authoritative_purpose_and_neutralizes_delimiters() {

@@ -121,6 +121,10 @@ try {
   }
   async function complete(turn, text) {
     await partial(turn, text);
+    if (turn === 4) {
+      await until("New conversation notice", async () =>
+        (await page.locator(".agent-chat-outcome").last().textContent()).includes("Running in a new conversation"));
+    }
     if (turn === 1) {
       const id = "f".repeat(32);
       await page.evaluate(task_id => window.testOwnerSocket.send(JSON.stringify({
@@ -158,7 +162,7 @@ try {
   await partial(3, "等待停止");
   await page.locator(".agent-stop").click();
   await until("Stop acknowledged", () => finished().length === 3);
-  assert.ok(finished()[2].data.cancelled && finished()[2].data.context_reset);
+  assert.equal(finished()[2].data.status, "cancelled");
   await until("Context reset notice", async () => (await page.locator(".agent-history").textContent()).includes("Next prompt starts a new conversation"));
   await complete(4, "新会话");
   assert.deepEqual(dialog(3), [["user", "新会话"]]);

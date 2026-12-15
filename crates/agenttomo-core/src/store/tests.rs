@@ -222,6 +222,88 @@ fn group_turns_borrows_by_scope_pairs_tools_and_flags_unavailable_payload() {
 }
 
 #[test]
+fn macos_symlink_exceptions_are_limited_to_exact_system_roots() {
+    for name in ["tmp", "var", "etc"] {
+        assert_eq!(
+            is_macos_system_symlink(&Path::new("/").join(name)),
+            cfg!(target_os = "macos")
+        );
+        assert!(!is_macos_system_symlink(Path::new(name)));
+        assert!(!is_macos_system_symlink(
+            &Path::new("/workspace").join(name)
+        ));
+    }
+}
+
+#[test]
+fn load_run_rejects_non_regular_events_and_payloads_before_reading() {
+    for artifact in [PAYLOAD_FILE, EVENTS_FILE] {
+        let dir = TempDir::new("agenttomo-reader-special");
+        fs::write(
+            dir.0.join(COLLECTION_STATUS_FILE),
+            r#"{"state":"complete"}"#,
+        )
+        .unwrap();
+        fs::create_dir(dir.0.join(artifact)).unwrap();
+        if artifact == PAYLOAD_FILE {
+            fs::write(dir.0.join(EVENTS_FILE), "").unwrap();
+        }
+        let err = load_run(&dir.0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains(artifact));
+    }
+}
+
+#[test]
+fn load_run_rejects_unknown_encoding_even_when_the_payload_is_valid_json() {
+    let dir = TempDir::new("agenttomo-reader-encoding");
+    fs::write(
+        dir.0.join(COLLECTION_STATUS_FILE),
+        r#"{"state":"complete"}"#,
+    )
+    .unwrap();
+    fs::write(dir.0.join(PAYLOAD_FILE), br#""ok""#).unwrap();
+    let mut context = ctx(&scope("s", "t"), "step", None);
+    context.payload = Some(PayloadRef::Complete {
+        offset: 0,
+        captured_bytes: 4,
+        encoding: "unknown".into(),
+    });
+    let record = EventRecord::model(
+        1,
+        "test",
+        0,
+        context,
+        ModelEvent::Reasoning {
+            response_id: None,
+            item_id: "r".into(),
+            text: String::new(),
+        },
+    );
+    fs::write(
+        dir.0.join(EVENTS_FILE),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    let err = load_run(&dir.0).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("encoding"));
+}
+
+#[test]
+fn regular_file_limit_includes_equality_and_does_not_wrap_at_u64_max() {
+    let dir = TempDir::new("agenttomo-bounded");
+    let path = dir.0.join("small");
+    fs::write(&path, b"abc").unwrap();
+    assert_eq!(
+        read_regular_bounded(&path, 2).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(read_regular_bounded(&path, 3).unwrap(), b"abc");
+    assert_eq!(read_regular_bounded(&path, u64::MAX).unwrap(), b"abc");
+}
+
+#[test]
 fn load_run_rejects_corrupt_out_of_bounds_payload_offset_and_symlinks() {
     let dir = TempDir::new("agenttomo-reader-security");
     fs::write(
@@ -291,6 +373,38 @@ fn block_on_ready<F: std::future::Future>(fut: F) -> F::Output {
 }
 
 #[test]
+fn memory_event_store_limits_retained_strings_and_inline_payloads() {
+    let mut text = String::with_capacity(4096);
+    text.push('x');
+    let inline = EventContext {
+        payload: Some(PayloadRef::Inline {
+            value: json!({"items": ["y".repeat(4096)]}),
+        }),
+        ..Default::default()
+    };
+    for (context, model) in [(EventContext::default(), text), (inline, String::new())] {
+        let store = MemoryEventStore::with_max_run_bytes(2048);
+        let mut recorder = block_on_ready(store.open_run(&RunMeta::ad_hoc("mock", 1))).unwrap();
+        let event = EventRecord::model(
+            1,
+            "mock",
+            1,
+            context,
+            ModelEvent::Started {
+                response_id: None,
+                model: Some(model),
+                status: None,
+                status_code: Some(200),
+                detail: None,
+            },
+        );
+        let error = block_on_ready(recorder.record(event)).unwrap_err();
+        assert!(error.to_string().contains("budget"));
+        assert!(store.snapshot()[0].events.is_empty());
+    }
+}
+
+#[test]
 fn memory_event_store_groups_turns_and_enforces_run_budget() {
     let store = MemoryEventStore::with_max_run_bytes(512);
     let meta = RunMeta::ad_hoc("agentkit", 1_733_744_000);
@@ -354,6 +468,77 @@ fn memory_event_store_groups_turns_and_enforces_run_budget() {
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].turn_index(), Some(1));
     assert_eq!(turns[0].messages()[0].text, "ok");
+}
+
+#[cfg(feature = "storage")]
+#[tokio::test]
+async fn fs_run_meta_rejects_escaped_oversize_before_creating_a_run_or_replacing_a_file() {
+    let root = TempDir::new("agenttomo-fs-escaped-meta");
+    let runs = root.0.join("runs");
+    let store = FsEventStore::batch(&runs);
+    let mut meta = RunMeta::for_sample("test", "pack", "id", "sample.json", 42);
+    meta.resolved_vars
+        .insert("vars.long".into(), "\\".repeat(600 * 1024));
+
+    let err = store
+        .open_run(&meta)
+        .await
+        .err()
+        .expect("oversized metadata was accepted");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains(RUN_META_FILE));
+    assert!(!runs.exists());
+
+    let path = root.0.join(RUN_META_FILE);
+    fs::write(&path, b"keep").unwrap();
+    assert!(write_run_meta(&root.0, &meta).await.is_err());
+    assert_eq!(fs::read(path).unwrap(), b"keep");
+}
+
+#[cfg(feature = "storage")]
+#[tokio::test]
+async fn fs_run_meta_reserves_the_serialized_finish_timestamp_including_at_the_limit() {
+    use crate::limits::MAX_META_FILE_BYTES;
+
+    let root = TempDir::new("agenttomo-fs-final-meta");
+    let mut meta = RunMeta::ad_hoc("test", 42);
+    meta.finished_at = Some(u64::MAX);
+    meta.resolved_vars.insert("vars.text".into(), String::new());
+    let overhead = serde_json::to_vec_pretty(&meta).unwrap().len();
+    meta.resolved_vars.insert(
+        "vars.text".into(),
+        "x".repeat(MAX_META_FILE_BYTES as usize - overhead),
+    );
+    meta.finished_at = None;
+
+    let accepted = root.0.join("accepted");
+    let mut rec = FsEventStore::single(&accepted)
+        .open_run(&meta)
+        .await
+        .unwrap();
+    assert_eq!(load_run(&accepted).unwrap().meta, Some(meta.clone()));
+    rec.finish(RunFinishStatus::Complete, u64::MAX, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::metadata(accepted.join(RUN_META_FILE)).unwrap().len(),
+        MAX_META_FILE_BYTES
+    );
+    assert_eq!(
+        load_run(&accepted).unwrap().meta.unwrap().finished_at,
+        Some(u64::MAX)
+    );
+
+    meta.resolved_vars.get_mut("vars.text").unwrap().push('x');
+    assert!(serde_json::to_vec_pretty(&meta).unwrap().len() < MAX_META_FILE_BYTES as usize);
+    let rejected = root.0.join("rejected");
+    assert!(
+        FsEventStore::single(&rejected)
+            .open_run(&meta)
+            .await
+            .is_err()
+    );
+    assert!(!rejected.exists());
 }
 
 #[cfg(feature = "storage")]
@@ -506,4 +691,27 @@ fn load_run_rejects_duplicate_offset_payload_oom_amplification() {
     let err = load_run(&dir.0).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(err.to_string().contains("cumulative resolved payloads exceed"));
+}
+
+#[test]
+fn collection_status_only_reads_regular_bounded_records() {
+    let dir = TempDir::new("agenttomo-status");
+    let status = dir.0.join(COLLECTION_STATUS_FILE);
+    fs::write(&status, br#"{"state":"complete","collector_pid":42}"#).unwrap();
+    assert_eq!(
+        read_collection_status(&dir.0).unwrap().collector_pid,
+        Some(42)
+    );
+    let mut long = br#"{"state":"complete"}"#.to_vec();
+    long.resize(crate::limits::MAX_META_FILE_BYTES as usize + 1, b' ');
+    fs::write(&status, &long).unwrap();
+    assert!(read_collection_status(&dir.0).is_err());
+    #[cfg(unix)]
+    {
+        let elsewhere = dir.0.join("other.json");
+        fs::rename(&status, &elsewhere).unwrap();
+        fs::write(&elsewhere, br#"{"state":"complete"}"#).unwrap();
+        std::os::unix::fs::symlink(elsewhere, &status).unwrap();
+        assert!(read_collection_status(&dir.0).is_err());
+    }
 }

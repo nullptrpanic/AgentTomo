@@ -8,7 +8,8 @@ use agenttomo_box::agent::{
         chat_completions::ChatCompletions,
     },
 };
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use agenttomo_core::fact::EventRecord;
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header::AUTHORIZATION};
 use serde_json::json;
 use std::{io, sync::Arc};
 
@@ -502,21 +503,53 @@ fn damaged_chat_stream_cannot_be_marked_completed_by_a_later_sentinel() {
             ..
         }
     )));
+}
 
-    let mut denied = observer(protocol.as_ref());
-    denied.feed_body(br#"{"error":{"message":"private upstream diagnostics"}}"#);
-    let events = denied.finish_body("identity", true, Some(StatusCode::UNAUTHORIZED));
+#[test]
+fn model_facts_preserve_bounded_upstream_diagnostics_without_outbound_credentials() {
+    use agenttomo_box::agent::protocol::ERROR_SNIPPET_MAX_CHARS;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, "Bearer outbound-fixture".parse().unwrap());
+    let uri = "/v1/chat/completions".parse().unwrap();
+    let protocol = default_detector()
+        .detect(&RequestHead::new(&Method::POST, None, &uri, &headers))
+        .unwrap();
+    let mut wire = observer(protocol.as_ref());
+    let request = json!({"model":"test", "messages":[{"role":"user","content":"hello"}]});
+    wire.feed_body(request.to_string().as_bytes());
+    let requests = wire.finish_body("identity", true, None);
+    assert!(requests.iter().any(|event| matches!(
+        &event.event,
+        ModelEvent::Request { body, .. } if body == &request
+    )));
+
+    let expected = "诊".repeat(ERROR_SNIPPET_MAX_CHARS);
+    let message = format!("{expected}beyond-the-limit");
+    wire.feed_body(json!({"error":{"message":message}}).to_string().as_bytes());
+    let events = wire.finish_body("identity", true, Some(StatusCode::UNAUTHORIZED));
     assert!(events.iter().any(|event| matches!(
-        event.event,
+        &event.event,
+        ModelEvent::CaptureError { status_code: Some(401), error, .. }
+            if error == &format!("HTTP 401 Unauthorized: {expected}")
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
         ModelEvent::Complete {
             status: ModelStatus::Failed,
+            status_code: Some(401),
+            detail: Some(detail),
             ..
-        }
+        } if detail["error"] == expected
     )));
-    assert!(events.iter().all(|event| {
-        let serialized = event.clone().into_data(1, 0, None);
-        !serialized
-            .to_string()
-            .contains("private upstream diagnostics")
-    }));
+    let records: Vec<_> = requests
+        .into_iter()
+        .chain(events)
+        .enumerate()
+        .map(|(seq, e)| EventRecord::model(seq as u64, "box", 0, e.context, e.event))
+        .collect();
+    let serialized = serde_json::to_string(&records).unwrap();
+    assert!(serialized.contains(&expected));
+    assert!(!serialized.contains("beyond-the-limit"));
+    assert!(!serialized.contains("outbound-fixture"));
 }

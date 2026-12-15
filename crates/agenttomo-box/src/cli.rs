@@ -51,6 +51,8 @@ pub(crate) enum Command {
         #[arg(long)]
         root_session: bool,
         #[arg(long)]
+        sandbox_session: Option<String>,
+        #[arg(long)]
         root_overlay_directory: Option<PathBuf>,
         #[command(flatten)]
         rootfs: RootfsArgs,

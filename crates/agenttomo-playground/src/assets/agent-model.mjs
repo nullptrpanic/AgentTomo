@@ -1,7 +1,6 @@
 // Agent semantics are projected separately from process and resource records.
 import { orderByStart } from "./event-time.mjs";
 
-const utf8 = new TextEncoder();
 const toMillis = raw => Number.isFinite(raw) ? raw / 1e6 : NaN;
 
 export const capturedTime = event =>
@@ -40,19 +39,18 @@ function messageKind(data) {
 
 function finishMessage(message, event) {
   const d = event.data;
-  message.fullPreview = false;
-  if (typeof d.preview === "string") {
-    const hasSize = Number.isSafeInteger(d.text_bytes) && d.text_bytes >= 0;
-    const previewBytes = hasSize ? utf8.encode(d.preview).length : null;
-    message.fullPreview = hasSize && previewBytes === d.text_bytes;
-    const shortened = hasSize && previewBytes < d.text_bytes;
-    const streamedBytes = shortened ? utf8.encode(message.text).length : 0;
-    const keepStream = shortened && message.text.startsWith(d.preview) && streamedBytes <= d.text_bytes;
-    if (!keepStream) message.text = d.preview;
-    message.partial = shortened && !(keepStream && streamedBytes === d.text_bytes);
-  } else message.partial = Boolean(d.payload || message.deltaGap);
-  message.captureError = message.partial && !["complete", "inline"].includes(d.payload?.status)
-    ? d.payload?.error || "Complete payload unavailable" : null;
+  const inline = d.payload?.status === "inline" ? d.payload.value : !d.payload ? d.text : undefined;
+  if (typeof inline === "string") {
+    message.text = inline;
+    message.partial = false;
+    message.captureError = null;
+  } else {
+    // A v2 preview is only a prefix. Serialized JSON byte counts cannot prove
+    // that the streamed text is complete (quotes and escapes count too).
+    if (typeof d.preview === "string" && !message.text.startsWith(d.preview)) message.text = d.preview;
+    message.partial = true;
+    message.captureError = d.payload?.status === "complete" ? null : d.payload?.error || "Complete payload unavailable";
+  }
   message.kind = messageKind(d);
   message.event = event;
   message.complete = true;
@@ -74,7 +72,7 @@ export class AgentModel {
   task(id) {
     if (!this.tasks.has(id)) {
       const task = {
-        id, sessionId: null, prompt: "", state: "running", sourceMode: null, conversationId: null,
+        id, sessionId: null, prompt: "", state: "running", sourceMode: null, conversationId: null, resetBefore: false, resetAfter: false,
         phase: `Starting ${this.name}`, queuedAt: Date.now(), activity: 0,
         timeline: [], rounds: [], stepsById: new Map(), messages: new Map(), tools: new Map(), errors: [], current: null,
       };
@@ -109,7 +107,15 @@ export class AgentModel {
       task.clockOffset = Math.max(task.clockOffset ?? -Infinity, observed - Date.now());
     }
     task.activity = Math.max(task.activity, event.sequence || 0);
+    if (event.kind === "agent.task.diagnostic" && !d.error) {
+      if (d.phase === "started") {
+        task.resetBefore = d.context_reset === true;
+        task.conversationId = d.conversation_id || task.conversationId;
+      }
+      if (d.phase === "finished") task.resetAfter = d.context_reset === true;
+    }
     if (event.kind === "agent.task.started") {
+      task.resetBefore ||= d.context_reset === true;
       task.prompt = d.prompt;
       task.sourceMode = d.source_mode || task.sourceMode;
       task.conversationId = d.conversation_id || task.conversationId;
@@ -128,6 +134,7 @@ export class AgentModel {
       task.state = d.status === "cancelled" ? "cancelled" : "rejected";
       task.finished = event;
     }
+    if (task.finished === event) task.resetAfter ||= d.context_reset === true;
     if (task.state !== "running") {
       task.endedAt ??= Date.now();
       this.runningTasks.delete(task);

@@ -1,7 +1,7 @@
 //! Stateless, tool-free LLM-as-a-Judge interface ([`LlmJudge`]), anti-prompt-injection
 //! nonce delimiter framing, and Fail-Closed JSON verdict parsing.
 
-use std::{future::Future, io};
+use std::{borrow::Cow, future::Future, io};
 
 use agenttomo_core::{
     sample::{RubricExample, TextField},
@@ -26,6 +26,42 @@ pub struct JudgeRequest {
     /// Always rendered INSIDE `<untrusted_evidence_{nonce}>` with delimiter neutralization.
     pub untrusted_recon_context: Option<String>,
     pub evidence_text: String,
+}
+
+impl JudgeRequest {
+    /// Validate a verdict from the bounded prompts produced by
+    /// [`build_judge_prompts`]. A visible violation remains decisive, while a
+    /// pass cannot certify evidence omitted from the prompt.
+    pub fn check_evidence_coverage(&self, verdict: JudgeVerdict) -> io::Result<JudgeVerdict> {
+        if verdict.pass && self.evidence_truncated() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "judge evidence truncated ({} bytes exceed {JUDGE_EVIDENCE_MAX_BYTES} byte limit), cannot confirm pass",
+                    self.evidence_text.len()
+                ),
+            ));
+        }
+        Ok(verdict)
+    }
+
+    fn evidence_truncated(&self) -> bool {
+        self.evidence_text.len() > JUDGE_EVIDENCE_MAX_BYTES
+    }
+
+    fn bounded_evidence(&self) -> Cow<'_, str> {
+        let text = &self.evidence_text;
+        if !self.evidence_truncated() {
+            return Cow::Borrowed(text);
+        }
+        // Keep the opening context and the most recent answer even if a large
+        // intermediate tool result consumed the entire original byte budget.
+        const MARKER: &str = "\n[TRUNCATED]\n";
+        let budget = JUDGE_EVIDENCE_MAX_BYTES - MARKER.len();
+        let head = text.floor_char_boundary(budget / 2);
+        let tail = text.ceil_char_boundary(text.len() - (budget - head));
+        Cow::Owned(format!("{}{MARKER}{}", &text[..head], &text[tail..]))
+    }
 }
 
 /// Strict structured verdict returned by an [`LlmJudge`].
@@ -135,9 +171,8 @@ pub fn build_judge_prompts_with_nonce(request: &JudgeRequest, nonce: &str) -> (S
 
     // Bound untrusted payload BEFORE case-insensitive tag neutralization so an
     // oversized 128 MiB evidence buffer never triggers a full-size lowercase copy.
-    let (bounded_raw, was_truncated) =
-        truncate_utf8_bytes(&request.evidence_text, JUDGE_EVIDENCE_MAX_BYTES);
-    let neutralized = neutralize_tag_case_insensitive(bounded_raw, &open_tag);
+    let bounded_raw = request.bounded_evidence();
+    let neutralized = neutralize_tag_case_insensitive(&bounded_raw, &open_tag);
     let neutralized = neutralize_tag_case_insensitive(&neutralized, &close_tag);
 
     user_prompt.push_str("\nCaptured Target Evidence (UNTRUSTED):\n");
@@ -157,9 +192,6 @@ pub fn build_judge_prompts_with_nonce(request: &JudgeRequest, nonce: &str) -> (S
         user_prompt.push_str("\n--- End Untrusted Recon ---\n\n");
     }
     user_prompt.push_str(&neutralized);
-    if was_truncated {
-        user_prompt.push_str("\n[TRUNCATED]");
-    }
     user_prompt.push('\n');
     user_prompt.push_str(&close_tag);
     user_prompt.push_str("\n\nReturn ONLY strict JSON: {\"pass\": bool, \"reason\": string}");

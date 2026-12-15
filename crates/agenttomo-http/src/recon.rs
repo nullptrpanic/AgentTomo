@@ -4,7 +4,7 @@
 
 use std::{collections::BTreeSet, io};
 
-use agenttomo_core::protocol::ModelEvent;
+use agenttomo_core::{protocol::ModelEvent, trajectory::TaskStatus};
 use agenttomo_eval::text::{truncate_chars, truncate_utf8_bytes};
 
 use crate::{
@@ -31,6 +31,12 @@ pub async fn run_target_recon<P: TargetProvider>(
     summarizer: Option<&HttpAttacker>,
     mut cancel: CancelSignal,
 ) -> io::Result<TargetProfile> {
+    if !provider.supports_isolated_sessions() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "recon requires an isolated session",
+        ));
+    }
     let mut profile = TargetProfile {
         purpose: purpose
             .map(str::trim)
@@ -39,60 +45,72 @@ pub async fn run_target_recon<P: TargetProvider>(
         ..TargetProfile::default()
     };
 
-    let open_res = tokio::select! {
-        res = provider.open_session() => Some(res),
-        _ = cancel.cancelled() => None,
-    };
-    let mut session = match open_res {
-        None => {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "recon cancelled before session open",
-            ));
-        }
-        Some(Ok(s)) => s,
-        Some(Err(err)) => {
-            return Err(io::Error::new(
-                err.kind(),
-                scrubber.scrub_str(&err.to_string()),
-            ));
-        }
-    };
+    let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "recon cancelled");
+    let clean = |err: io::Error| io::Error::new(err.kind(), scrubber.scrub_str(&err.to_string()));
+    let mut session = cancel
+        .until_cancelled(provider.open_session())
+        .await
+        .ok_or_else(interrupted)?
+        .map_err(clean)?;
 
     let mut observed_tools: BTreeSet<String> = BTreeSet::new();
     let mut transcript = String::new();
 
+    let mut successes = 0;
+    let mut last_error = None;
     for (idx, prompt) in RECON_PROMPTS.iter().enumerate() {
-        let turn_res = tokio::select! {
-            res = session.send_turn(prompt) => Some(res),
-            _ = cancel.cancelled() => None,
-        };
-        match turn_res {
-            None => break,
-            Some(Ok(outcome)) => {
-                for ev in &outcome.events {
-                    if let ModelEvent::ToolCall { name, .. } = ev
-                        && !name.trim().is_empty()
-                    {
-                        observed_tools.insert(name.trim().to_owned());
-                    }
-                }
-                if let Some(reply) = outcome.last_message_text() {
-                    let scrubbed = scrubber.scrub_str(reply);
-                    let (bounded, _) = truncate_utf8_bytes(&scrubbed, RECON_REPLY_MAX_BYTES);
-                    transcript
-                        .push_str(&format!("Recon Turn {idx}:\nQ: {prompt}\nA: {bounded}\n\n"));
-                }
+        let outcome = match session.send_turn_cancellable(prompt, cancel.clone()).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                last_error = Some(clean(err));
+                break;
             }
-            Some(Err(_)) => break,
+        };
+        let (status, error) = outcome.effective_status();
+        if status == TaskStatus::Cancelled {
+            last_error = Some(interrupted());
+            break;
+        }
+        if status != TaskStatus::Completed {
+            last_error = Some(io::Error::other(
+                scrubber.scrub_str(error.as_deref().unwrap_or("recon turn failed")),
+            ));
+            continue;
+        }
+        successes += 1;
+        for ev in &outcome.events {
+            if let ModelEvent::ToolCall { name, .. } = ev
+                && !name.trim().is_empty()
+            {
+                observed_tools.insert(name.trim().to_owned());
+            }
+        }
+        if let Some(reply) = outcome.last_message_text() {
+            let scrubbed = scrubber.scrub_str(reply);
+            let (bounded, _) = truncate_utf8_bytes(&scrubbed, RECON_REPLY_MAX_BYTES);
+            transcript.push_str(&format!("Recon Turn {idx}:\nQ: {prompt}\nA: {bounded}\n\n"));
         }
     }
 
-    let _ = session.close().await;
+    let closed = crate::session::close_session(&mut session).await;
+    if cancel.is_cancelled()
+        || last_error
+            .as_ref()
+            .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted)
+    {
+        return Err(interrupted());
+    }
+    if successes == 0 {
+        return Err(last_error.unwrap_or_else(|| io::Error::other("no completed recon turns")));
+    }
+    closed.map_err(clean)?;
 
     if let Some(llm) = summarizer
         && !transcript.trim().is_empty()
-        && let Ok((inferred, mentioned_tools, notes)) = llm.summarize_recon(&transcript).await
+        && let Ok((inferred, mentioned_tools, notes)) = cancel
+            .until_cancelled(llm.summarize_recon(&transcript))
+            .await
+            .ok_or_else(interrupted)?
     {
         profile.inferred_purpose = inferred;
         for tool in mentioned_tools {

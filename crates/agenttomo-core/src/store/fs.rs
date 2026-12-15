@@ -4,7 +4,7 @@
 //! - `run-meta.json` (`0o600`, atomic write)
 //! - `collection-status.json` (`0o600`, atomic write)
 //! - `events.jsonl` (`0o600`, append + flush)
-//! - `agent-payloads.bin` (`0o600`, bounded 128 MiB/payload, 1 GiB/run)
+//! - `agent-payloads.bin` (`0o600`, bounded 128 MiB/payload, 256 MiB/run)
 use super::{EVENTS_FILE, EventStore, RUN_META_FILE, RunFinishStatus, RunMeta, RunRecorder};
 use crate::{
     fact::{EventData, EventRecord},
@@ -67,14 +67,21 @@ impl EventStore for FsEventStore {
 
     async fn open_run(&self, meta: &RunMeta) -> io::Result<Self::Recorder> {
         let directory = self.resolve_run_dir(meta)?;
+        // Validate escaped JSON before creating any artifacts. Finishing only
+        // sets this one field, so the widest timestamp covers both writes.
+        let mut meta = meta.clone();
+        let original_finish = meta.finished_at.replace(u64::MAX);
+        encode_run_meta(&meta)?;
+        meta.finished_at = original_finish;
+
         create_private_dir(&directory).await?;
         let payloads = PayloadStore::create(&directory).await?;
         let events_file = create_private_file(&directory, EVENTS_FILE).await?;
-        write_run_meta(&directory, meta).await?;
+        write_run_meta(&directory, &meta).await?;
         write_collection_status(&directory, "running", None).await?;
         Ok(FsRunRecorder {
             directory,
-            meta: meta.clone(),
+            meta,
             events_file,
             events_bytes: 0,
             events_failed: false,
@@ -190,8 +197,12 @@ impl RunRecorder for FsRunRecorder {
 
 /// Atomically write `run-meta.json` (`0o600` temp file + rename).
 pub async fn write_run_meta(directory: &Path, meta: &RunMeta) -> io::Result<()> {
-    let body = serde_json::to_vec_pretty(meta)?;
+    let body = encode_run_meta(meta)?;
     atomic_write_private(&directory.join(RUN_META_FILE), &body).await
+}
+
+fn encode_run_meta(meta: &RunMeta) -> io::Result<Vec<u8>> {
+    super::encode_metadata(RUN_META_FILE, |out| serde_json::to_writer_pretty(out, meta))
 }
 
 fn validate_dir_segment(label: &str, value: &str) -> io::Result<()> {

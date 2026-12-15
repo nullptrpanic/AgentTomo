@@ -43,6 +43,33 @@ use uuid::Uuid;
 
 const DEFAULT_USER_AGENT: &str = "agenttomo-http/0.1";
 
+/// The HTTP status remains available when a redirect is refused or an error
+/// response cannot be read. Retry decisions must not depend on display text.
+#[derive(Debug)]
+struct HttpResponseError {
+    status: u16,
+    message: String,
+}
+
+impl fmt::Display for HttpResponseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HttpResponseError {}
+
+pub(crate) fn response_error(status: u16, message: String) -> io::Error {
+    io::Error::other(HttpResponseError { status, message })
+}
+
+pub(crate) fn response_status(error: &io::Error) -> Option<u16> {
+    error
+        .get_ref()?
+        .downcast_ref::<HttpResponseError>()
+        .map(|err| err.status)
+}
+
 /// Outbound HTTP request without embedded credentials (auth headers are injected
 /// exclusively inside [`HttpTransport`] at send time).
 #[derive(Clone, Debug)]
@@ -151,6 +178,12 @@ impl SseStream {
 
     pub fn headers(&self) -> &HeaderMap {
         &self.headers
+    }
+
+    /// A terminal protocol frame is enough unless a compressed stream still
+    /// needs its integrity trailer. Don't accept an unverified compressed body.
+    pub(crate) fn can_finish_at_terminal(&self) -> bool {
+        self.decoder.is_none() || self.stream_ended
     }
 
     /// Read the next network chunk and decode any complete SSE events into `out`.
@@ -315,6 +348,21 @@ impl fmt::Debug for HttpTransport {
 }
 
 impl HttpTransport {
+    pub(crate) async fn send_exchange(
+        &self,
+        request: HttpRequest,
+        deadline: Instant,
+        stream: bool,
+    ) -> io::Result<SseResponse> {
+        if stream {
+            self.open_sse(request, Some(deadline)).await
+        } else {
+            self.send_buffered(request, Some(deadline))
+                .await
+                .map(SseResponse::Buffered)
+        }
+    }
+
     pub fn new(
         proxy: Option<Proxy>,
         connect_timeout: Duration,
@@ -387,16 +435,7 @@ impl HttpTransport {
         deadline: Option<Instant>,
     ) -> io::Result<BufferedResponse> {
         let (response, _driver) = self.send_head(request, deadline, true).await?;
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = self
-            .read_bounded_body(response.into_body(), &headers, deadline)
-            .await?;
-        Ok(BufferedResponse {
-            status,
-            headers,
-            body,
-        })
+        self.buffer_response(response, deadline).await
     }
 
     /// Execute a single buffered HTTP exchange without transport-level retries
@@ -407,16 +446,7 @@ impl HttpTransport {
         deadline: Option<Instant>,
     ) -> io::Result<BufferedResponse> {
         let (response, _driver) = self.send_head(request, deadline, false).await?;
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = self
-            .read_bounded_body(response.into_body(), &headers, deadline)
-            .await?;
-        Ok(BufferedResponse {
-            status,
-            headers,
-            body,
-        })
+        self.buffer_response(response, deadline).await
     }
 
     /// Open an SSE request (with bounded pre-body retry only — never retries after
@@ -432,30 +462,16 @@ impl HttpTransport {
     ) -> io::Result<SseResponse> {
         let (response, driver) = self.send_head(request, deadline, true).await?;
         let status = response.status();
-        let headers = response.headers().clone();
-
-        if !status.is_success() {
-            let body = self
-                .read_bounded_body(response.into_body(), &headers, deadline)
-                .await?;
-            return Ok(SseResponse::HttpError(BufferedResponse {
-                status,
-                headers,
-                body,
-            }));
+        if !status.is_success() || !is_sse_content_type(response.headers()) {
+            let buffered = self.buffer_response(response, deadline).await?;
+            return Ok(if status.is_success() {
+                SseResponse::Buffered(buffered)
+            } else {
+                SseResponse::HttpError(buffered)
+            });
         }
-
-        if !is_sse_content_type(&headers) {
-            let body = self
-                .read_bounded_body(response.into_body(), &headers, deadline)
-                .await?;
-            return Ok(SseResponse::Buffered(BufferedResponse {
-                status,
-                headers,
-                body,
-            }));
-        }
-
+        let (parts, body) = response.into_parts();
+        let headers = parts.headers;
         let encoding_header = content_encoding::header(&headers);
         let encoding = ContentEncoding::parse(&encoding_header)
             .ok_or_else(|| io::Error::other("unsupported SSE Content-Encoding"))?;
@@ -464,7 +480,7 @@ impl HttpTransport {
         Ok(SseResponse::Stream(Box::new(SseStream {
             status,
             headers,
-            body: response.into_body(),
+            body,
             _driver: driver,
             decoder,
             stream_ended: false,
@@ -501,10 +517,11 @@ impl HttpTransport {
             {
                 Ok((response, driver)) => {
                     if response.status().is_redirection() {
-                        return Err(io::Error::other(format!(
-                            "HTTP {} redirect not followed",
-                            response.status().as_u16()
-                        )));
+                        let status = response.status().as_u16();
+                        return Err(response_error(
+                            status,
+                            format!("HTTP {status} redirect not followed"),
+                        ));
                     }
                     let retry_after = parse_retry_after(response.headers());
                     if attempt < max_retries
@@ -762,6 +779,31 @@ impl HttpTransport {
         builder
             .body(Full::new(Bytes::copy_from_slice(&request.body)))
             .map_err(|error| io::Error::other(format!("failed to build HTTP request: {error}")))
+    }
+
+    async fn buffer_response(
+        &self,
+        response: hyper::Response<Incoming>,
+        deadline: Option<Instant>,
+    ) -> io::Result<BufferedResponse> {
+        let (parts, body) = response.into_parts();
+        let status = parts.status;
+        let headers = parts.headers;
+        let body = match self.read_bounded_body(body, &headers, deadline).await {
+            Err(err) if !status.is_success() => {
+                let code = status.as_u16();
+                return Err(response_error(
+                    code,
+                    format!("HTTP {code} response body unreadable: {err}"),
+                ));
+            }
+            result => result?,
+        };
+        Ok(BufferedResponse {
+            status,
+            headers,
+            body,
+        })
     }
 
     async fn read_bounded_body(

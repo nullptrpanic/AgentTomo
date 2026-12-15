@@ -33,6 +33,12 @@ impl SecretScrubber {
         Self::new(scrubbers.into_iter().flat_map(|s| s.secrets))
     }
 
+    pub(crate) fn contains_secret(&self, input: &str) -> bool {
+        self.secrets
+            .iter()
+            .any(|secret| input.contains(secret.as_str()))
+    }
+
     pub fn scrub_str(&self, input: &str) -> String {
         if self.secrets.is_empty() || input.is_empty() {
             return input.to_owned();

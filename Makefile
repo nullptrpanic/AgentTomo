@@ -18,18 +18,26 @@ build: ## Build workspace binaries (Linux includes agenttomo-box; non-Linux excl
 clippy: ## Run strict Clippy checks across the workspace
 	cargo clippy $(WORKSPACE_FLAGS) --all-targets -- -D warnings
 
-test: ## Run Rust unit/CLI tests and Playground JS unit tests
-	cargo test $(WORKSPACE_FLAGS) --lib --bins
-	cargo test -p agenttomo-http --test cli
-	cargo test -p agenttomo --test dashboard
-	cargo test -p agenttomo-playground --test cli
-ifeq ($(UNAME_S),Linux)
-	cargo test -p agenttomo-box --test launcher
-endif
-	node --test crates/agenttomo-playground/tests/*.test.mjs
+# Cargo builds this binary for the CLI integration tests. Reuse it in the
+# shell/Rust comparison. A custom Cargo build layout can override this path.
+AGENTTOMO_TEST_CLI ?= $(or $(CARGO_TARGET_DIR),target)/$(if $(CARGO_BUILD_TARGET),$(CARGO_BUILD_TARGET)/)debug/agenttomo-http
 
-test-docker: build ## Run real Docker end-to-end Playground tests
+# Linux Box tests require cc and the namespace, ptrace, seccomp and networking
+# support listed in crates/agenttomo-box/README.md.
+test: ## Run Rust unit and integration tests, Playground JS tests and script tests
+	cargo test $(WORKSPACE_FLAGS) --tests
+	node --test crates/agenttomo-playground/tests/*.test.mjs
+	AGENTTOMO_TEST_CLI="$(AGENTTOMO_TEST_CLI)" python3 -B -m unittest discover -s script/tests
+
+test-docker: ## Run Box and Playground Docker tests (Linux, local agenttomo-playground:24.04)
+ifeq ($(UNAME_S),Linux)
+test-docker: build
+	cargo test -p agenttomo-box --test root_overlay -- --ignored --test-threads=1
 	cargo test -p agenttomo-playground --test playground -- --ignored --test-threads=1
+else
+	@echo 'Docker tests require a Linux host.' >&2
+	@exit 1
+endif
 
 agentkit: ## Build example Go AgentKit binary
 	$(MAKE) -C example/agent/agentkit build

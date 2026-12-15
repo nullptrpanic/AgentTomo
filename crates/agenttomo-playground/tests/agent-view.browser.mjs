@@ -10,6 +10,17 @@ const index = await readFile(new URL("index.html", assets), "utf8");
 const chat = index.match(/<section id="agent-chat"[\s\S]*?<\/section>/)[0].replace(" hidden", "");
 const server = createServer(async (request, response) => {
   const path = new URL(request.url, "http://localhost").pathname.slice(1);
+  if (path === "fixture-payload") {
+    const params = new URL(request.url, "http://localhost").searchParams;
+    const offset = Number(params.get("offset")), length = Number(params.get("length"));
+    if (request.headers.authorization !== "Bearer fixture" || !(
+      offset === 0 && length === 33554432 || offset === 33554432 && length === 1
+    )) { response.writeHead(400).end(); return; }
+    const body = Buffer.alloc(length, 32);
+    body[0] = 34;
+    response.end(body);
+    return;
+  }
   if (!path) {
     response.setHeader("content-type", "text/html");
     response.end(`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/agent.css"><style>main{display:flex;margin:0;height:820px;padding:24px;gap:24px;border:0}#agent-chat{width:720px;max-width:720px;border:1px solid #314b5a}#detail{width:430px;overflow:auto}</style><main>${chat}<section id="agent-trajectory" hidden></section><aside id="detail" hidden></aside></main>`);
@@ -61,7 +72,9 @@ try {
   assert.equal(await page.locator('.agent-final-answers .agent-entry').count(),0,"running commentary stays with tools from the same response");
   assert.equal(await page.locator('.agent-user .agent-message-heading time').count(),0);
   assert.equal(await page.locator('.agent-user .agent-message-actions time').count(),1,"timestamps live in the bottom action toolbar");
-  assert.equal(await page.locator('.agent-user .agent-message-heading').evaluate(node=>getComputedStyle(node).justifyContent),"flex-start");
+  assert.ok(await page.locator('.agent-user .agent-message-heading').evaluate(node =>
+    Math.abs(node.firstElementChild.getBoundingClientRect().left - node.getBoundingClientRect().left - parseFloat(getComputedStyle(node).paddingLeft)) < 1
+  ), "the user avatar starts at the heading's left padding");
   assert.equal(await page.locator('.agent-user .agent-message-heading > .agent-avatar svg').count(),1,"You has a matching avatar before its label");
   assert.equal(await page.locator('.agent-user .agent-message-heading').evaluate(node=>node.lastElementChild.textContent),"You");
   assert.equal(await page.locator('.agent-work').evaluate(node=>node.open),true,"execution starts expanded while running");
@@ -152,7 +165,7 @@ try {
   assert.match(await page.locator(".agent-chat-status").textContent(),/Stopping/);
   assert.equal(await page.evaluate(() => cancels),1);
   await page.locator("textarea").fill("Keep this newer draft.");
-  await page.evaluate(() => add("agent.task.finished",{status:"failed",exit_code:1,error:"Connection timed out"}));
+  await page.evaluate(() => add("agent.task.finished",{status:"failed",error:"Connection timed out"}));
   await page.waitForFunction(()=>document.querySelector('[data-task-id="task"] .agent-work').dataset.state==="failed");
   assert.equal(await page.locator('[data-task-id="task"] .agent-work-title').textContent(),"Task failed","the terminal outcome replaces a pending stop");
   assert.equal(await page.locator('[data-task-id="task"] .agent-state-dot.agent-spinner').count(),0);
@@ -160,7 +173,7 @@ try {
   await page.locator("textarea").fill("");
   await page.evaluate(() => {
     add("agent.task.started",{task_id:"failed",prompt:"Recover this prompt."});
-    add("agent.task.finished",{task_id:"failed",status:"failed",exit_code:1,error:"HTTP 401 Unauthorized"});
+    add("agent.task.finished",{task_id:"failed",status:"failed",error:"HTTP 401 Unauthorized"});
   });
   assert.equal(await page.locator("textarea").inputValue(),"Recover this prompt.");
   await page.waitForFunction(()=>document.querySelector('[data-task-id="failed"] .agent-error > p')?.textContent==="Sign in to the fixture on the host.");
@@ -180,7 +193,7 @@ try {
   await page.evaluate(markdown => {
     add("agent.task.started",{task_id:"complete",prompt:"Check **this** endpoint."});
     add("agent.model.request",{task_id:"complete",step_id:"step-20",model:"test-model"});
-    add("agent.message",{task_id:"complete",step_id:"step-20",item_id:"progress",message_kind:"intermediate",preview:"I am checking the endpoint.",text_bytes:27});
+    add("agent.message",{task_id:"complete",step_id:"step-20",item_id:"progress",message_kind:"intermediate",text:"I am checking the endpoint."});
     for (const [index,id] of ["request", "verify"].entries()) {
       if (index) add("agent.model.request",{task_id:"complete",step_id:`step-${20+index}`,model:"test-model"});
       add("agent.tool.call",{task_id:"complete",step_id:`step-${20+index}`,tool_call_id:id,name:"shell",preview:id === "request" ? "curl https://example.test/" : "Verify the captured response",payload:{offset:1,status:"complete"}});
@@ -188,9 +201,9 @@ try {
     }
     add("agent.model.request",{task_id:"complete",step_id:"step-22",model:"test-model",payload:{offset:0,status:"complete"}});
     add("agent.message.delta",{task_id:"complete",step_id:"step-22",item_id:"final",delta:markdown});
-    add("agent.message",{task_id:"complete",step_id:"step-22",item_id:"final",message_kind:"final",preview:markdown,text_bytes:new TextEncoder().encode(markdown).length});
+    add("agent.message",{task_id:"complete",step_id:"step-22",item_id:"final",message_kind:"final",text:markdown});
     add("agent.model.complete",{task_id:"complete",step_id:"step-22",status:"completed",payload:{offset:3,status:"complete"}});
-    add("agent.task.finished",{task_id:"complete",status:"completed",exit_code:0});
+    add("agent.task.finished",{task_id:"complete",status:"completed"});
   },markdown);
   const completed = page.locator('[data-task-id="complete"]');
   const work = completed.locator('.agent-work');
@@ -210,7 +223,7 @@ try {
   assert.equal(await completed.locator('.agent-user .agent-message-text').textContent(),"Check **this** endpoint.");
   assert.ok(await completed.locator('time').first().getAttribute('datetime'));
   await work.locator(':scope > summary').click();
-  await page.evaluate(()=>add("agent.message",{task_id:"complete",step_id:"step-20",item_id:"progress",message_kind:"intermediate",preview:"Checked the endpoint.",text_bytes:21}));
+  await page.evaluate(()=>add("agent.message",{task_id:"complete",step_id:"step-20",item_id:"progress",message_kind:"intermediate",text:"Checked the endpoint."}));
   await page.waitForFunction(()=>document.querySelector('[data-entry-id="progress"]').textContent.includes("Checked the endpoint."));
   assert.equal(await work.evaluate(node=>node.open),true,"later updates preserve manual expansion");
   if(process.env.AGENTTOMO_TEST_ARTIFACTS) {
@@ -315,15 +328,16 @@ try {
   const normalizedRounds = await page.evaluate(() => {
     add("agent.task.started",{task_id:"normalized",prompt:"Render normalized messages from another protocol."});
     add("agent.model.request",{task_id:"normalized",step_id:"step-301"});
-    add("agent.message",{task_id:"normalized",step_id:"step-301",item_id:"normalized-progress",message_kind:"intermediate",phase:"final_answer",preview:"Checking the result.",text_bytes:20});
+    add("agent.message",{task_id:"normalized",step_id:"step-301",item_id:"normalized-progress",message_kind:"intermediate",phase:"final_answer",text:"Checking the result."});
     add("agent.model.request",{task_id:"normalized",step_id:"step-302"});
     add("agent.model.started",{task_id:"normalized",step_id:"step-302",model:"provider-model"});
-    add("agent.message",{task_id:"normalized",step_id:"step-302",item_id:"normalized-final",message_kind:"final",phase:"commentary",preview:"The result is ready.",text_bytes:20});
-    add("agent.task.finished",{task_id:"normalized",status:"completed",exit_code:0});
+    add("agent.message",{task_id:"normalized",step_id:"step-302",item_id:"normalized-final",message_kind:"final",phase:"commentary",text:"The result is ready."});
+    add("agent.task.finished",{task_id:"normalized",status:"completed"});
     view.root.hidden=false; view.render(); view.renderChat();
     return view.model.task("normalized").rounds.map(round=>round.id);
   });
   const normalized = page.locator('[data-task-id="normalized"]');
+  await normalized.locator('.agent-final-answers [data-entry-id="normalized-final"]').waitFor();
   assert.equal(await normalized.locator('.agent-final-answers [data-entry-id="normalized-final"]').count(),1);
   assert.equal(await normalized.locator('.agent-timeline [data-entry-id="normalized-progress"]').count(),1);
   assert.equal(await normalized.locator('.agent-work').evaluate(node=>node.open),false,"normalized messages retain completed-task folding");
@@ -346,8 +360,8 @@ try {
   await liveFold.click();
   assert.equal(await liveFold.getAttribute('aria-expanded'),"false");
   await page.evaluate(()=>{
-    add("agent.message",{task_id:"simple",step_id:"step-400",item_id:"simple-answer",message_kind:"final",preview:"Test received.",text_bytes:14});
-    add("agent.task.finished",{task_id:"simple",status:"completed",exit_code:0});
+    add("agent.message",{task_id:"simple",step_id:"step-400",item_id:"simple-answer",message_kind:"final",text:"Test received."});
+    add("agent.task.finished",{task_id:"simple",status:"completed"});
     view.render();
     view.root.hidden=true; document.querySelector('#detail').hidden=true;
     Object.assign(view.chat.style,{width:"100%",maxWidth:"none"});
@@ -381,12 +395,12 @@ try {
   await page.evaluate(() => {
     const prefix = "文".repeat(4096), message = prefix + " end";
     add("agent.message.delta",{task_id:"recovered",step_id:"step-500",item_id:"long",delta:message});
-    add("agent.message",{task_id:"recovered",step_id:"step-500",item_id:"long",message_kind:"final",preview:prefix,text_bytes:new TextEncoder().encode(message).length,payload:{status:"unavailable"}});
+    add("agent.message",{task_id:"recovered",step_id:"step-500",item_id:"long",message_kind:"final",preview:prefix,payload:{status:"unavailable",error:"budget exhausted"}});
     view.load = async () => { throw new Error("Recording unavailable"); };
-    add("agent.message",{task_id:"recovered",step_id:"step-501",item_id:"partial",message_kind:"intermediate",preview:prefix,text_bytes:20000,payload:{offset:999,status:"complete"}});
+    add("agent.message",{task_id:"recovered",step_id:"step-501",item_id:"partial",message_kind:"intermediate",preview:prefix,payload:{offset:999,status:"complete",captured_bytes:20000,encoding:"json"}});
   });
   assert.match(await recovered.locator('[data-entry-id="long"] .agent-message-text').innerText(),/ end$/);
-  assert.equal(await recovered.locator('[data-entry-id="long"] .agent-answer-note').isVisible(),false);
+  await recovered.locator('[data-entry-id="long"]').getByText(/Partial answer · budget exhausted/).waitFor();
   await recovered.locator(".agent-final-answers .agent-copy").click();
   assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),"文".repeat(4096) + " end");
   await recovered.locator('[data-entry-id="partial"]').getByText(/Partial answer · Recording unavailable/).waitFor();
@@ -398,8 +412,8 @@ try {
     const reads = [];
     view.load = async ref => { reads.push(ref.offset); return "Full shortened answer"; };
     const preview = "你好 ✓";
-    add("agent.message", {task_id:"recovered", step_id:"step-501", item_id:"short", message_kind:"intermediate", preview, text_bytes:new TextEncoder().encode(preview).length, payload:{status:"complete", offset:101}});
-    add("agent.message", {task_id:"recovered", step_id:"step-501", item_id:"truncated", message_kind:"intermediate", preview:"Truncated prefix", text_bytes:2048, payload:{status:"complete", offset:102}});
+    add("agent.message", {task_id:"recovered", step_id:"step-501", item_id:"short", message_kind:"intermediate", preview, payload:{status:"inline", value:preview}});
+    add("agent.message", {task_id:"recovered", step_id:"step-501", item_id:"truncated", message_kind:"intermediate", preview:"Truncated prefix", payload:{status:"complete", offset:102, captured_bytes:2048, encoding:"json"}});
     await new Promise(requestAnimationFrame);
     await new Promise(requestAnimationFrame);
     observer.disconnect();
@@ -418,6 +432,28 @@ try {
     return {reused, filtered, added:view.render().resources - before};
   });
   assert.deepEqual(projection, {reused:true, filtered:0, added:1});
+  await page.evaluate(async () => {
+    add("agent.task.diagnostic", {task_id:"recovered",phase:"finished",context_reset:true});
+    add("agent.task.finished", {task_id:"recovered",status:"cancelled"});
+    add("agent.task.started", {task_id:"fresh",prompt:"New prompt"});
+    add("agent.task.diagnostic", {task_id:"fresh",phase:"started",context_reset:true,conversation_id:"fresh"});
+    const {loadAgentPayload} = await import("/agent-payload.mjs");
+    view.load = (ref, signal, download) => loadAgentPayload(new URL("/fixture-payload", location.href), "fixture", ref, signal, download);
+    add("agent.message", {task_id:"fresh",item_id:"large",message_kind:"final",preview:"Preview",
+      payload:{status:"complete",offset:0,captured_bytes:33554433,encoding:"json"}});
+  });
+  await recovered.getByText(/Next prompt starts a new conversation/).waitFor();
+  const fresh = page.locator('[data-task-id="fresh"]');
+  await fresh.getByText(/Running in a new conversation/).waitFor();
+  await fresh.getByText(/32 MiB display limit/).waitFor();
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    fresh.getByRole("button", {name:"Download full JSON"}).click(),
+  ]);
+  assert.equal(download.suggestedFilename(), "agent-payload-0.json");
+  let bytes = 0;
+  for await (const chunk of await download.createReadStream()) bytes += chunk.length;
+  assert.equal(bytes, 33554433);
   assert.deepEqual(errors,[]);
   console.log(JSON.stringify({passed:true,ordering:true,stableNodes:true,textSelection:true,toolDetails:true,scrollFollowing:true,stopFeedback:true,draftPreserved:true,completedHierarchy:true,sanitizedMarkdown:true,answerCopyFeedback:true,narrowLayout:true,normalizedMessages:true,genericModelLabels:true}));
 } finally {

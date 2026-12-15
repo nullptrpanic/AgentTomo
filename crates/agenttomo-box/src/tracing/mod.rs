@@ -50,6 +50,7 @@ pub struct Launch {
     pub reports: Option<crate::collectors::file::report::Watch>,
     pub command: OsString,
     pub with_terminal: bool,
+    pub sandbox_session: Option<String>,
     pub capture_files: bool,
     pub clear_proxy_environment: bool,
     pub trust_overlay: Option<(Option<std::path::PathBuf>, String)>,
@@ -84,6 +85,7 @@ fn run(
         reports,
         command,
         with_terminal,
+        sandbox_session,
         capture_files,
         clear_proxy_environment,
         trust_overlay,
@@ -103,6 +105,9 @@ fn run(
     }
     if root_session {
         launch.arg("--root-session");
+    }
+    if let Some(id) = sandbox_session {
+        launch.arg("--sandbox-session").arg(id);
     }
     if let Some((path, _)) = &trust_overlay {
         launch.arg("--trust-ca");

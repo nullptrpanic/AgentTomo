@@ -33,8 +33,10 @@ cargo run -p agenttomo-playground
 cargo run -p agenttomo-playground -- --image my-compatible-image:latest
 ```
 
-网络后端要求内核支持 namespace 内的 IPv4/IPv6 TPROXY 和策略路由。运行时仍以当前用户 UID/GID 执行，清空 capabilities，启用 no-new-privileges，为嵌套 user/net namespace 使用 seccomp=unconfined、apparmor=unconfined（开发用，放宽容器策略）。查看接口和普通 HTTP/DNS 请求可以直接使用；修改网络配置、抓包、附加跟踪其他进程等操作仍受容器权限限制。
+网络后端要求内核支持 namespace 内的 IPv4/IPv6 TPROXY 和策略路由。Playground 以容器内 `0:0` 启动。Docker 先执行 `--cap-drop=ALL`，再为初始化添加 `SETUID`、`SETGID`、`SETFCAP` 和 `DAC_OVERRIDE`。根会话在自己的用户命名空间中只保留切换身份所需的 `SETUID`、`SETGID`，并启用 `no-new-privileges`。
 
-已有容器不会随镜像重建而变化；使用新版本启动 Playground，再创建会话即可使用新镜像。
+被测进程进入独立的挂载命名空间。`/records/<会话 ID>` 被只读空目录覆盖，`/records/control` 只读，Agent 目录和工作区仍可写。挂载失败时不会启动被测进程。采集器和记录服务保留原有视图。`private_paths` 只控制采集范围，不提供访问控制。
 
-验证时使用 UID/GID 1000、cap-drop=ALL 和 no-new-privileges 检查工具存在及基本操作。Playground 的 Docker 集成测试通过 `--image` 选择工具镜像，在终端中运行 ifconfig、ip、curl、dig、jq 和 Python。真实浏览器验证包含 curl 请求本地 HTTP 服务及 dig 查询 DNS，对应 TCP/UDP 事件均正常记录。
+这是开发环境。为允许嵌套命名空间，容器使用 `seccomp=unconfined` 和 `apparmor=unconfined`。工作区与采集记录仍可能竞争同一临时文件系统的空间。请勿用它隔离不可信的恶意程序。
+
+镜像重建后需新建会话才能使用新版本。在 Linux 上运行 `make test-docker` 可检查终端、挂载边界和工具集。

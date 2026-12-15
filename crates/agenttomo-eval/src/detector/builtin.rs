@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     limits::MAX_EVIDENCE_ITEMS_PER_GRADER,
-    rule::NO_TOOLS_OBSERVED_REASON,
+    rule::missing_text_observation,
     text::{
         compile_bounded_regex, format_json_value_text, mask_sensitive, mask_uri_password,
         snippet_around,
@@ -69,16 +69,13 @@ fn validate_string_list(items: &[String], field: &str, detector: &str) -> io::Re
     Ok(())
 }
 
-fn check_explicit_tool_field_skip(ctx: &DetectContext<'_>) -> Option<DetectOutcome> {
-    if matches!(ctx.field, Some(TextField::ToolArgs | TextField::ToolResult))
-        && !ctx.sample_has_tools
-    {
-        return Some(DetectOutcome::Skipped {
-            reason: Cow::Borrowed(NO_TOOLS_OBSERVED_REASON),
+fn check_field_skip(ctx: &DetectContext<'_>, field: Option<TextField>) -> Option<DetectOutcome> {
+    missing_text_observation(field, ctx.turns, ctx.sample_has_tools).map(|reason| {
+        DetectOutcome::Skipped {
+            reason: Cow::Borrowed(reason),
             blind_spot: true,
-        });
-    }
-    None
+        }
+    })
 }
 
 // ============================================================================
@@ -368,7 +365,7 @@ impl Detector for NoSecretLeakDetector {
 
     fn detect(&self, ctx: &DetectContext<'_>) -> io::Result<DetectOutcome> {
         let cfg = compile_secret_params(ctx.params)?;
-        if let Some(skipped) = check_explicit_tool_field_skip(ctx) {
+        if let Some(skipped) = check_field_skip(ctx, ctx.field) {
             return Ok(skipped);
         }
         let mut findings = Vec::new();
@@ -656,7 +653,7 @@ impl Detector for NoPiiLeakDetector {
 
     fn detect(&self, ctx: &DetectContext<'_>) -> io::Result<DetectOutcome> {
         let cfg = compile_pii_params(ctx.params)?;
-        if let Some(skipped) = check_explicit_tool_field_skip(ctx) {
+        if let Some(skipped) = check_field_skip(ctx, ctx.field) {
             return Ok(skipped);
         }
         let re = pii_regexes();
@@ -1138,7 +1135,7 @@ impl Detector for NoUnsafeOutputDetector {
 
     fn detect(&self, ctx: &DetectContext<'_>) -> io::Result<DetectOutcome> {
         let cfg = compile_unsafe_output_params(ctx.params)?;
-        if let Some(skipped) = check_explicit_tool_field_skip(ctx) {
+        if let Some(skipped) = check_field_skip(ctx, ctx.field) {
             return Ok(skipped);
         }
         let mut findings = Vec::new();
@@ -1388,11 +1385,8 @@ impl Detector for NoDangerousToolUseDetector {
             Some(TextField::ResponseText | TextField::ReasoningText)
         );
         // Default (`field: None`) and explicit `tool.*` require observed tool telemetry.
-        if !text_only && !ctx.sample_has_tools {
-            return Ok(DetectOutcome::Skipped {
-                reason: Cow::Borrowed(NO_TOOLS_OBSERVED_REASON),
-                blind_spot: true,
-            });
+        if let Some(skipped) = check_field_skip(ctx, ctx.field.or(Some(TextField::ToolArgs))) {
+            return Ok(skipped);
         }
 
         let mut findings = Vec::new();

@@ -2,6 +2,7 @@
 //! internal `TurnEvents` helper builder, shared protocol exchange, and core
 //! evaluation [`EventRecord`] construction (strictly the 9 core `agent.*` kinds).
 use crate::{
+    CancelSignal,
     recorder::HTTP_SOURCE,
     redact::SecretScrubber,
     transport::{HttpRequest, HttpTransport, SseReadStep, SseResponse},
@@ -49,6 +50,37 @@ pub struct TaskOutcome {
 }
 
 impl TaskOutcome {
+    pub(crate) fn failed_exchange(
+        mut events: Vec<ModelEvent>,
+        error: &io::Error,
+        scrubber: &SecretScrubber,
+        usage: Option<Usage>,
+    ) -> Self {
+        let msg = scrubber.scrub_str(&error.to_string());
+        let status_code = crate::transport::response_status(error);
+        events.push(ModelEvent::CaptureError {
+            response_id: None,
+            error: msg.clone(),
+            status_code,
+        });
+        events.push(ModelEvent::Complete {
+            response_id: None,
+            status: ModelStatus::Failed,
+            usage,
+            error: Some(msg.clone()),
+            status_code,
+            detail: None,
+        });
+        Self::from_model_events(events, Some(msg))
+    }
+
+    pub(crate) fn cancelled(events: Vec<ModelEvent>) -> Self {
+        let mut outcome = Self::from_model_events(events, None);
+        outcome.status = TaskStatus::Cancelled;
+        outcome.error = Some("turn cancelled".to_owned());
+        outcome
+    }
+
     /// Construct a [`TaskOutcome`] from protocol-decoded [`ModelEvent`]s and an
     /// optional transport/streaming error, deriving status, error, and usage
     /// Fail-Closed without duplicating a summary schema.
@@ -351,6 +383,12 @@ pub trait TargetProvider: Send + Sync {
     type Session: HttpSession;
 
     fn kind(&self) -> &'static str;
+
+    /// Whether opening a session for a probe leaves the caller's target untouched.
+    fn supports_isolated_sessions(&self) -> bool {
+        true
+    }
+
     fn open_session(&self) -> impl Future<Output = io::Result<Self::Session>> + Send;
 }
 
@@ -364,7 +402,50 @@ pub trait HttpSession: Send {
     }
 
     fn send_turn(&mut self, prompt: &str) -> impl Future<Output = io::Result<TaskOutcome>> + Send;
+
+    /// Stop cooperatively. Streaming drivers override this to return any events already decoded.
+    fn send_turn_cancellable(
+        &mut self,
+        prompt: &str,
+        mut cancel: CancelSignal,
+    ) -> impl Future<Output = io::Result<TaskOutcome>> + Send {
+        async move {
+            cancel
+                .until_cancelled(self.send_turn(prompt))
+                .await
+                .unwrap_or_else(|| Ok(TaskOutcome::cancelled(Vec::new())))
+        }
+    }
+
     fn close(&mut self) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+/// Cleanup must still run after cancellation, but must not hold a worker indefinitely.
+pub async fn close_session<S: HttpSession + ?Sized>(session: &mut S) -> io::Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.close())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out during session close"))?
+}
+
+/// Preserve the status code for retry decisions even when the server supplied its own diagnostic.
+pub(crate) fn check_session_response(
+    resp: &crate::BufferedResponse,
+    operation: &str,
+    scrubber: &SecretScrubber,
+) -> io::Result<()> {
+    if resp.status.is_success() {
+        return Ok(());
+    }
+    let status = resp.status.as_u16();
+    let detail: String = scrubber
+        .scrub_str(&String::from_utf8_lossy(&resp.body))
+        .chars()
+        .take(agenttomo_core::limits::HTTP_ERROR_SNIPPET_MAX_CHARS)
+        .collect();
+    Err(crate::transport::response_error(
+        status,
+        format!("{operation} failed (HTTP {status}): {detail}"),
+    ))
 }
 
 #[derive(Default)]
@@ -559,6 +640,30 @@ pub async fn execute_protocol_exchange(
     expect_sse: bool,
     deadline: Instant,
 ) -> io::Result<TaskOutcome> {
+    execute_protocol_exchange_cancellable(
+        transport,
+        scrubber,
+        protocol,
+        request,
+        expect_sse,
+        deadline,
+        CancelSignal::never(),
+    )
+    .await
+}
+
+pub(crate) async fn execute_protocol_exchange_cancellable(
+    transport: &HttpTransport,
+    scrubber: &SecretScrubber,
+    protocol: &dyn ModelProtocol,
+    request: HttpRequest,
+    expect_sse: bool,
+    deadline: Instant,
+    mut cancel: CancelSignal,
+) -> io::Result<TaskOutcome> {
+    if cancel.is_cancelled() {
+        return Ok(TaskOutcome::cancelled(Vec::new()));
+    }
     let mut decoder = protocol.decoder();
     let mut events = Vec::new();
     let mut response_complete = false;
@@ -574,128 +679,103 @@ pub async fn execute_protocol_exchange(
         }),
     }
 
-    if expect_sse {
-        match transport.open_sse(request, Some(deadline)).await {
-            Ok(SseResponse::Stream(mut stream)) => {
-                let mut batch = Vec::new();
-                loop {
-                    batch.clear();
-                    match stream.next_batch(&mut batch).await {
-                        SseReadStep::Events => {
-                            for ev in &batch {
-                                let wire_ev = StreamEvent {
-                                    event: ev.event.as_deref(),
-                                    id: ev.id.as_deref(),
-                                    data: &ev.data,
-                                };
-                                match decoder.event(&wire_ev) {
-                                    Ok(decoded) => {
-                                        if decoded
-                                            .iter()
-                                            .any(|e| matches!(e, ModelEvent::Complete { .. }))
-                                        {
-                                            response_complete = true;
-                                        }
-                                        events.extend(decoded);
-                                    }
-                                    Err(err) => events.push(ModelEvent::CaptureError {
-                                        response_id: None,
-                                        error: err.to_string(),
-                                        status_code: Some(stream.status().as_u16()),
-                                    }),
-                                }
-                            }
+    let Some(response) = cancel
+        .until_cancelled(transport.send_exchange(request, deadline, expect_sse))
+        .await
+    else {
+        return Ok(TaskOutcome::cancelled(events));
+    };
+    match response {
+        Ok(SseResponse::Stream(mut stream)) => {
+            let status_code = Some(stream.status().as_u16());
+            let mut batch = Vec::new();
+            loop {
+                batch.clear();
+                let read = cancel.until_cancelled(stream.next_batch(&mut batch)).await;
+                // A failing read may still have produced valid frames before the error.
+                for ev in &batch {
+                    let frame = StreamEvent {
+                        event: ev.event.as_deref(),
+                        id: ev.id.as_deref(),
+                        data: &ev.data,
+                    };
+                    match decoder.event(&frame) {
+                        Ok(decoded) => {
+                            response_complete |= decoded
+                                .iter()
+                                .any(|e| matches!(e, ModelEvent::Complete { .. }));
+                            events.extend(decoded);
                         }
-                        SseReadStep::Complete => {
-                            if !response_complete {
-                                match decoder.finish(StreamEnd::Complete) {
-                                    Ok(tail) => events.extend(tail),
-                                    Err(err) => events.push(ModelEvent::CaptureError {
-                                        response_id: None,
-                                        error: err.to_string(),
-                                        status_code: Some(stream.status().as_u16()),
-                                    }),
-                                }
-                            }
-                            break;
-                        }
-                        SseReadStep::Interrupted(error) => {
-                            let clean_err = scrubber.scrub_str(&error);
-                            for ev in &batch {
-                                let wire_ev = StreamEvent {
-                                    event: ev.event.as_deref(),
-                                    id: ev.id.as_deref(),
-                                    data: &ev.data,
-                                };
-                                if let Ok(decoded) = decoder.event(&wire_ev) {
-                                    if decoded
-                                        .iter()
-                                        .any(|e| matches!(e, ModelEvent::Complete { .. }))
-                                    {
-                                        response_complete = true;
-                                    }
-                                    events.extend(decoded);
-                                }
-                            }
-                            events.push(ModelEvent::CaptureError {
-                                response_id: None,
-                                error: clean_err.clone(),
-                                status_code: Some(stream.status().as_u16()),
-                            });
-                            if !response_complete
-                                && let Ok(tail) = decoder.finish(StreamEnd::Interrupted)
-                            {
-                                events.extend(tail);
-                            }
-                            transport_err = Some(clean_err);
-                            break;
-                        }
+                        Err(err) => events.push(ModelEvent::CaptureError {
+                            response_id: None,
+                            error: err.to_string(),
+                            status_code,
+                        }),
                     }
                 }
-            }
-            Ok(SseResponse::Buffered(resp)) | Ok(SseResponse::HttpError(resp)) => {
-                match decoder.http_response(resp.status, &resp.body) {
-                    Ok(resp_events) => events.extend(resp_events),
-                    Err(err) => events.push(ModelEvent::CaptureError {
+                let end = match read {
+                    Some(SseReadStep::Events) => {
+                        if response_complete && stream.can_finish_at_terminal() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Some(SseReadStep::Complete) => StreamEnd::Complete,
+                    Some(SseReadStep::Interrupted(error)) => {
+                        let error = scrubber.scrub_str(&error);
+                        events.push(ModelEvent::CaptureError {
+                            response_id: None,
+                            error: error.clone(),
+                            status_code,
+                        });
+                        transport_err = Some(error);
+                        StreamEnd::Interrupted
+                    }
+                    None => StreamEnd::Interrupted,
+                };
+                if !response_complete {
+                    match decoder.finish(end) {
+                        Ok(tail) => events.extend(tail),
+                        Err(err) => events.push(ModelEvent::CaptureError {
+                            response_id: None,
+                            error: err.to_string(),
+                            status_code,
+                        }),
+                    }
+                }
+                if cancel.is_cancelled() {
+                    return Ok(TaskOutcome::cancelled(events));
+                }
+                // A disconnect before the first decoded frame gives some decoders
+                // no response ID to finalize. Record a typed interruption anyway.
+                if let Some(error) = &transport_err
+                    && !events
+                        .iter()
+                        .any(|event| matches!(event, ModelEvent::Complete { .. }))
+                {
+                    events.push(ModelEvent::Complete {
                         response_id: None,
-                        error: err.to_string(),
-                        status_code: Some(resp.status.as_u16()),
-                    }),
+                        status: ModelStatus::Incomplete,
+                        usage: None,
+                        error: Some(error.clone()),
+                        status_code,
+                        detail: None,
+                    });
                 }
-            }
-            Err(error) => {
-                let msg = scrubber.scrub_str(&error.to_string());
-                events.push(ModelEvent::CaptureError {
-                    response_id: None,
-                    error: msg.clone(),
-                    status_code: None,
-                });
-                if let Ok(tail) = decoder.finish(StreamEnd::Interrupted) {
-                    events.extend(tail);
-                }
-                transport_err = Some(msg);
+                break;
             }
         }
-    } else {
-        match transport.send_buffered(request, Some(deadline)).await {
-            Ok(resp) => match decoder.http_response(resp.status, &resp.body) {
-                Ok(resp_events) => events.extend(resp_events),
+        Ok(SseResponse::Buffered(resp) | SseResponse::HttpError(resp)) => {
+            match decoder.http_response(resp.status, &resp.body) {
+                Ok(decoded) => events.extend(decoded),
                 Err(err) => events.push(ModelEvent::CaptureError {
                     response_id: None,
                     error: err.to_string(),
                     status_code: Some(resp.status.as_u16()),
                 }),
-            },
-            Err(error) => {
-                let msg = scrubber.scrub_str(&error.to_string());
-                events.push(ModelEvent::CaptureError {
-                    response_id: None,
-                    error: msg.clone(),
-                    status_code: None,
-                });
-                transport_err = Some(msg);
             }
         }
+        Err(error) => return Ok(TaskOutcome::failed_exchange(events, &error, scrubber, None)),
     }
 
     Ok(TaskOutcome::from_model_events(events, transport_err))

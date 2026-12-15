@@ -1,38 +1,94 @@
 //! Extensible fact storage traits (`EventStore` / `RunRecorder`), `RunMeta`,
 //! in-memory store, default filesystem directory store (`FsEventStore`), and
 //! read-only trajectory loader (`load_run` / `group_turns`).
+mod estimate;
 #[cfg(feature = "storage")]
 pub mod fs;
 pub mod reader;
 #[cfg(test)]
 mod tests;
 
-use crate::{
-    fact::{EventData, EventRecord, SCHEMA_VERSION},
-    trajectory::ModelEvent,
-};
+use crate::fact::{EventRecord, SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     future::Future,
     io,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
 
+pub use estimate::model_event_heap_bytes;
 #[cfg(feature = "storage")]
 pub use fs::{FsEventStore, FsRunRecorder, write_run_meta};
 pub use reader::{
     CollectionStatus, LoadedRun, MessageRef, ToolCallRef, TurnView, atomic_write_private_sync,
-    group_turns, load_run, read_regular_bounded, reject_symlink,
+    group_turns, load_run, read_collection_status, read_regular_bounded, reject_symlink,
 };
 
 pub const RUN_META_FILE: &str = "run-meta.json";
 pub const EVENTS_FILE: &str = "events.jsonl";
 pub const PAYLOAD_FILE: &str = "agent-payloads.bin";
 pub const COLLECTION_STATUS_FILE: &str = "collection-status.json";
+
+/// Stop at the reader's limit without allocating an oversized serialization
+/// when escape sequences expand a smaller input.
+#[cfg(feature = "storage")]
+pub(crate) fn encode_metadata(
+    name: &'static str,
+    encode: impl FnOnce(&mut dyn io::Write) -> serde_json::Result<()>,
+) -> io::Result<Vec<u8>> {
+    use crate::limits::MAX_META_FILE_BYTES;
+
+    struct BoundedJson {
+        name: &'static str,
+        body: Vec<u8>,
+    }
+
+    impl io::Write for BoundedJson {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > MAX_META_FILE_BYTES as usize - self.body.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} exceeds {MAX_META_FILE_BYTES} byte limit", self.name),
+                ));
+            }
+            self.body.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut output = BoundedJson {
+        name,
+        body: Vec::new(),
+    };
+    encode(&mut output)?;
+    Ok(output.body)
+}
+
+/// Only these exact macOS root components may be symlinks when walking
+/// sample and report directories. Same-named links below them remain forbidden.
+pub fn is_macos_system_symlink(path: &Path) -> bool {
+    cfg!(target_os = "macos") && matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+}
+
+/// Sync and async writers in one process must share a single name sequence.
+pub(crate) fn private_temp_path(path: &Path) -> PathBuf {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()))
+}
 
 /// Default per-run memory budget enforced by [`MemoryEventStore`] to prevent
 /// runaway or adversarial Agent outputs from causing OOM (derived from
@@ -251,7 +307,7 @@ impl RunRecorder for MemoryRunRecorder {
         if self.failed {
             return Err(io::Error::other("in-memory run storage previously failed"));
         }
-        let estimated = estimate_event_bytes(&event);
+        let estimated = estimate::event_bytes(&event);
         if estimated > self.max_run_bytes.saturating_sub(self.used_bytes) {
             self.failed = true;
             return Err(io::Error::other(format!(
@@ -291,78 +347,5 @@ impl RunRecorder for MemoryRunRecorder {
             })
         });
         Ok(())
-    }
-}
-
-fn estimate_event_bytes(event: &EventRecord) -> usize {
-    let base = 64usize
-        .saturating_add(event.category().len())
-        .saturating_add(event.kind().len())
-        .saturating_add(event.source.len());
-    let data_bytes = match &event.data {
-        EventData::TaskStarted(t) => 32usize
-            .saturating_add(t.scope.session_id.len())
-            .saturating_add(t.scope.task_id.len())
-            .saturating_add(t.prompt.len()),
-        EventData::TaskFinished(t) => 32usize
-            .saturating_add(t.scope.session_id.len())
-            .saturating_add(t.scope.task_id.len())
-            .saturating_add(t.error.as_ref().map_or(0, String::len)),
-        EventData::Model { context, event } => {
-            let ctx_bytes = context
-                .scope
-                .as_ref()
-                .map_or(0, |s| s.session_id.len() + s.task_id.len())
-                .saturating_add(context.step_id.as_ref().map_or(0, String::len))
-                .saturating_add(context.tool_call_id.as_ref().map_or(0, String::len))
-                .saturating_add(context.protocol.as_ref().map_or(0, String::len))
-                .saturating_add(context.preview.as_ref().map_or(0, String::len));
-            let ev_bytes = match event {
-                ModelEvent::Request { body, model, .. } => model
-                    .as_ref()
-                    .map_or(0, String::len)
-                    .saturating_add(estimate_json_bytes(body)),
-                ModelEvent::Started { detail, .. } => detail.as_ref().map_or(0, estimate_json_bytes),
-                ModelEvent::MessageDelta { delta, item_id, .. } => {
-                    item_id.len().saturating_add(delta.len())
-                }
-                ModelEvent::Message { text, item_id, .. }
-                | ModelEvent::Reasoning { text, item_id, .. } => {
-                    item_id.len().saturating_add(text.len())
-                }
-                ModelEvent::ToolStarted { name, .. } => name.len(),
-                ModelEvent::ToolCall {
-                    name, arguments, ..
-                } => name.len().saturating_add(estimate_json_bytes(arguments)),
-                ModelEvent::ToolResult { name, output, .. } => name
-                    .as_ref()
-                    .map_or(0, String::len)
-                    .saturating_add(estimate_json_bytes(output)),
-                ModelEvent::Complete { error, detail, .. } => error
-                    .as_ref()
-                    .map_or(0, String::len)
-                    .saturating_add(detail.as_ref().map_or(0, estimate_json_bytes)),
-                ModelEvent::CaptureError { error, .. } => error.len(),
-            };
-            48usize.saturating_add(ctx_bytes).saturating_add(ev_bytes)
-        }
-        EventData::Custom { data, .. } => estimate_json_bytes(data),
-    };
-    base.saturating_add(data_bytes)
-}
-
-fn estimate_json_bytes(value: &serde_json::Value) -> usize {
-    match value {
-        serde_json::Value::Null | serde_json::Value::Bool(_) => 8,
-        serde_json::Value::Number(_) => 16,
-        serde_json::Value::String(s) => s.len().saturating_add(2),
-        serde_json::Value::Array(items) => items.iter().fold(2usize, |acc, v| {
-            acc.saturating_add(estimate_json_bytes(v)).saturating_add(1)
-        }),
-        serde_json::Value::Object(map) => map.iter().fold(2usize, |acc, (k, v)| {
-            acc.saturating_add(k.len())
-                .saturating_add(estimate_json_bytes(v))
-                .saturating_add(4)
-        }),
     }
 }

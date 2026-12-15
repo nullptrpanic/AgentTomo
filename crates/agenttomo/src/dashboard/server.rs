@@ -25,7 +25,7 @@ use agenttomo_eval::{
 use agenttomo_http::{format_utc_filename_stamp, sanitize_filename_slug};
 use axum::{
     Json, Router,
-    extract::{Path, Request, State},
+    extract::{Path, RawQuery, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{
@@ -57,9 +57,9 @@ pub struct AppState<B: DashboardBackend> {
     bound: SocketAddr,
     api_token: String,
     page_cookie_token: String,
-    shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: Option<watch::Receiver<bool>>,
     /// Local render cache `(chat_rev, rendered_html)` — keeps HTML rendering on the trusted UI boundary.
-    chat_html_cache: StdMutex<(u64, String)>,
+    chat_html_cache: StdMutex<(u64, Arc<str>)>,
 }
 
 /// Wire snapshot serialized to the browser (adds locally rendered `turns_html` without
@@ -73,7 +73,8 @@ struct WireChatSnapshot<'a> {
     total_turns: usize,
     total_tool_calls: usize,
     total_tokens: u64,
-    turns_html: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turns_html: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -86,6 +87,12 @@ struct WireStateSnapshot<'a> {
     kpis: &'a LiveKpiSummary,
     samples: &'a [SampleEntryView],
     last_check: &'a Option<agenttomo_http::cli::PreflightReport>,
+}
+
+#[derive(Serialize)]
+struct StateUpdate<'a> {
+    event: &'static str,
+    snapshot: WireStateSnapshot<'a>,
 }
 
 fn combined_css() -> &'static str {
@@ -101,7 +108,7 @@ fn combined_js() -> &'static str {
 fn render_chat_html_cached<B: DashboardBackend>(
     state: &AppState<B>,
     snap: &DashboardStateSnapshot,
-) -> String {
+) -> Arc<str> {
     let mut cache = state
         .chat_html_cache
         .lock()
@@ -109,20 +116,20 @@ fn render_chat_html_cached<B: DashboardBackend>(
     if cache.0 == snap.chat_rev {
         return cache.1.clone();
     }
-    let html = if snap.chat.turns.is_empty() {
+    let html: Arc<str> = if snap.chat.turns.is_empty() {
         String::new()
     } else {
         render_turn_timeline_html(CHAT_TIMELINE_DOM_PREFIX, &snap.chat.turns)
-    };
+    }
+    .into();
     *cache = (snap.chat_rev, html.clone());
     html
 }
 
-fn build_wire_snapshot<'a, B: DashboardBackend>(
-    state: &AppState<B>,
+fn build_wire_snapshot<'a>(
     snap: &'a DashboardStateSnapshot,
+    turns_html: Option<&'a str>,
 ) -> WireStateSnapshot<'a> {
-    let turns_html = render_chat_html_cached(state, snap);
     WireStateSnapshot {
         rev: snap.rev,
         chat_rev: snap.chat_rev,
@@ -149,8 +156,13 @@ pub fn router<B: DashboardBackend + 'static>(
     bound: SocketAddr,
     api_token: String,
 ) -> Router {
-    let (_tx, rx) = watch::channel(false);
-    router_with_shutdown(backend, bound, api_token, Uuid::new_v4().simple().to_string(), rx)
+    build_router(
+        backend,
+        bound,
+        api_token,
+        Uuid::new_v4().simple().to_string(),
+        None,
+    )
 }
 
 pub fn router_with_shutdown<B: DashboardBackend + 'static>(
@@ -160,13 +172,29 @@ pub fn router_with_shutdown<B: DashboardBackend + 'static>(
     page_cookie_token: String,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Router {
+    build_router(
+        backend,
+        bound,
+        api_token,
+        page_cookie_token,
+        Some(shutdown_rx),
+    )
+}
+
+fn build_router<B: DashboardBackend + 'static>(
+    backend: Arc<B>,
+    bound: SocketAddr,
+    api_token: String,
+    page_cookie_token: String,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+) -> Router {
     let state = Arc::new(AppState {
         backend,
         bound,
         api_token,
         page_cookie_token,
         shutdown_rx,
-        chat_html_cache: StdMutex::new((u64::MAX, String::new())),
+        chat_html_cache: StdMutex::new((u64::MAX, Arc::from(""))),
     });
     Router::new()
         .route("/", get(index_handler::<B>))
@@ -378,31 +406,37 @@ async fn index_handler<B: DashboardBackend>(State(state): State<Arc<AppState<B>>
 
 async fn state_handler<B: DashboardBackend>(State(state): State<Arc<AppState<B>>>) -> Response {
     let snap = state.backend.snapshot();
-    Json(build_wire_snapshot(&state, &snap)).into_response()
+    let html = render_chat_html_cached(&state, &snap);
+    Json(build_wire_snapshot(&snap, Some(&html))).into_response()
 }
 
 async fn events_handler<B: DashboardBackend + 'static>(
     State(state): State<Arc<AppState<B>>>,
+    RawQuery(query): RawQuery,
 ) -> Response {
+    // Opt-in only. Legacy subscribers still receive standalone snapshots.
+    let compact = query
+        .as_deref()
+        .is_some_and(|q| q.split('&').any(|pair| pair == "compact=true"));
     let state_rx = state.backend.subscribe_state();
     let shutdown_rx = state.shutdown_rx.clone();
     let sse_stream = stream::unfold(
-        (state, state_rx, shutdown_rx, true),
-        |(state, mut state_rx, mut shutdown_rx, first)| async move {
-            if *shutdown_rx.borrow() {
+        (state, state_rx, shutdown_rx, None),
+        move |(state, mut state_rx, mut shutdown_rx, last_chat_rev)| async move {
+            if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                 return None;
             }
-            let snap = if first {
+            let snap = if last_chat_rev.is_none() {
                 state_rx.borrow_and_update().clone()
             } else {
                 tokio::select! {
                     biased;
-                    changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow() {
-                            return None;
+                    _ = async {
+                        match &mut shutdown_rx {
+                            Some(rx) => { let _ = rx.wait_for(|stopping| *stopping).await; }
+                            None => std::future::pending::<()>().await,
                         }
-                        state_rx.borrow_and_update().clone()
-                    }
+                    } => return None,
                     changed = state_rx.changed() => {
                         if changed.is_err() {
                             return None;
@@ -411,15 +445,16 @@ async fn events_handler<B: DashboardBackend + 'static>(
                     }
                 }
             };
-            let wire = build_wire_snapshot(&state, &snap);
-            let payload = serde_json::to_string(&json!({
-                "event": "state_updated",
-                "snapshot": wire,
-            }))
+            let html = (!compact || last_chat_rev != Some(snap.chat_rev))
+                .then(|| render_chat_html_cached(&state, &snap));
+            let payload = serde_json::to_string(&StateUpdate {
+                event: "state_updated",
+                snapshot: build_wire_snapshot(&snap, html.as_deref()),
+            })
             .unwrap_or_else(|_| "{}".to_owned());
             Some((
                 Ok::<Event, Infallible>(Event::default().event("update").data(payload)),
-                (state, state_rx, shutdown_rx, false),
+                (state, state_rx, shutdown_rx, Some(snap.chat_rev)),
             ))
         },
     );

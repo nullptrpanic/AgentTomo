@@ -447,7 +447,7 @@ fn resolve_safe_path(
             }
             if let Ok(meta) = fs::symlink_metadata(&cur)
                 && meta.file_type().is_symlink()
-                && !is_macos_system_symlink(&cur)
+                && !crate::store::is_macos_system_symlink(&cur)
             {
                 return Err(LoadError::Security {
                     path: cur,
@@ -504,14 +504,6 @@ fn resolve_safe_path(
         });
     }
     Ok(resolved)
-}
-
-fn is_macos_system_symlink(path: &Path) -> bool {
-    cfg!(target_os = "macos")
-        && matches!(
-            path.to_str(),
-            Some("/tmp") | Some("/var") | Some("/etc")
-        )
 }
 
 fn reject_symlink(path: &Path) -> Result<(), LoadError> {

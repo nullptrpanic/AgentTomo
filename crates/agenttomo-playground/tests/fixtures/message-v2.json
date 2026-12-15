@@ -1,0 +1,63 @@
+[
+  {
+    "schema_version": 2,
+    "sequence": 1,
+    "category": "agent",
+    "kind": "agent.message.delta",
+    "source": "box",
+    "timestamp": 1,
+    "data": {
+      "delta": "文",
+      "delta_truncated": false,
+      "item_id": "m",
+      "role": "assistant",
+      "session_id": "session",
+      "step_id": "step-1",
+      "task_id": "t"
+    }
+  },
+  {
+    "schema_version": 2,
+    "sequence": 2,
+    "category": "agent",
+    "kind": "agent.message",
+    "source": "box",
+    "timestamp": 2,
+    "data": {
+      "item_id": "m",
+      "message_kind": "final",
+      "payload": {
+        "error": "budget exhausted",
+        "status": "unavailable"
+      },
+      "preview": "文",
+      "role": "assistant",
+      "session_id": "session",
+      "step_id": "step-1",
+      "task_id": "t"
+    }
+  },
+  {
+    "schema_version": 2,
+    "sequence": 3,
+    "category": "agent",
+    "kind": "agent.message",
+    "source": "box",
+    "timestamp": 3,
+    "data": {
+      "item_id": "m",
+      "message_kind": "final",
+      "payload": {
+        "captured_bytes": 15,
+        "encoding": "json",
+        "offset": 30,
+        "status": "complete"
+      },
+      "preview": "文",
+      "role": "assistant",
+      "session_id": "session",
+      "step_id": "step-1",
+      "task_id": "t"
+    }
+  }
+]

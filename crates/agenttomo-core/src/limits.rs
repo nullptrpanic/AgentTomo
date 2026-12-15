@@ -13,13 +13,15 @@ pub const MAX_SSE_STREAM_BYTES: usize = MAX_CONTENT * 2;
 /// Maximum bytes produced while decompressing a single SSE chunk (8 MiB).
 pub const MAX_DECOMPRESS_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
-/// Default per-run total payload/memory budget in MiB (shared by memory and file stores).
+/// Default per-run memory and raw capture budget in MiB.
 pub const DEFAULT_RUN_BUDGET_MIB: usize = 1024;
 /// Default per-run total payload/memory budget in bytes ([`DEFAULT_RUN_BUDGET_MIB`] MiB).
 pub const DEFAULT_RUN_BUDGET_BYTES: usize = DEFAULT_RUN_BUDGET_MIB * 1024 * 1024;
-/// Cumulative resolved payload memory cap when loading a single run from disk (256 MiB).
+/// Per-run semantic payload budget shared by disk recording and replay.
+pub const MAX_RUN_RESOLVED_PAYLOAD_MIB: usize = 256;
+/// Cumulative resolved payload cap when saving or loading a single run from disk.
 /// Prevents OOM amplification when many `events.jsonl` lines point to overlapping offsets.
-pub const MAX_RUN_RESOLVED_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_RUN_RESOLVED_PAYLOAD_BYTES: usize = MAX_RUN_RESOLVED_PAYLOAD_MIB * 1024 * 1024;
 
 /// Maximum JSON file size allowed when loading `pack.json` or `<sample_id>.json` (1 MiB).
 pub const MAX_SAMPLE_FILE_BYTES: u64 = 1024 * 1024;

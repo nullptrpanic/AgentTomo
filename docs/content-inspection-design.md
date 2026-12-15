@@ -161,6 +161,18 @@ formatting requires complete, losslessly parsed text. HTML is displayed as text.
   certificates, HTTP/1.1 negotiation, proxy timing); this is not a sandbox
   security guarantee or byte-for-byte preservation of HTTP wire formatting.
 
+## Semantic event delivery
+
+The HTTP, SSE and WebSocket observers share one ordered writer per inspection.
+At most 1,024 regular batches can wait while another batch is being written.
+Their combined estimated size is limited to 256 MiB, including the active batch.
+This limit applies to queued data and does not bound total process memory.
+
+On overload the observer stops accepting semantic events. A reserved slot lets
+the writer append one `agent.capture.error` after the accepted batches. Flushing
+reports failure even when the error marker reaches disk. If storage has already
+failed, the marker itself may be unavailable.
+
 ## SSE and WebSocket messages
 
 With `--capture-http`, SSE responses and validated HTTP/1.1 WebSocket upgrades

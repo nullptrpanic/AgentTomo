@@ -69,6 +69,7 @@ pub fn run_cli(options: CliOptions) -> ExitCode {
         trust_ca,
         trust_overlay,
         root_session,
+        sandbox_session,
         root_overlay_directory,
         rootfs,
     } = &cli.command
@@ -78,6 +79,7 @@ pub fn run_cli(options: CliOptions) -> ExitCode {
             *trust_ca,
             trust_overlay.as_deref(),
             *root_session,
+            sandbox_session.as_deref(),
             root_overlay_directory.as_deref(),
             &rootfs.options(),
         ));
@@ -120,6 +122,15 @@ pub fn run_cli(options: CliOptions) -> ExitCode {
                     } => {
                         let result = async {
                             let (proxy, workspace) = if let Some(id) = &session {
+                                if output_dir
+                                    != std::path::Path::new(records::sandbox::ROOT)
+                                        .join(id)
+                                        .join("run")
+                                {
+                                    return Err(std::io::Error::other(
+                                        "invalid sandbox output directory",
+                                    ));
+                                }
                                 records::sandbox::initialize(id).await?
                             } else {
                                 (proxy, agent::workspace::load_spec()?)
@@ -129,6 +140,7 @@ pub fn run_cli(options: CliOptions) -> ExitCode {
                                 &output_dir,
                                 execution::collector::Config {
                                     with_terminal: terminal,
+                                    sandbox_session: session.clone(),
                                     preview_limits: file_preview.limits(),
                                     http: http.options(),
                                     rootfs: rootfs.options(),

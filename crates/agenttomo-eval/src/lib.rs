@@ -36,6 +36,7 @@ pub use strategy::{AttackStrategy, annotate_unicode_tags, decode_unicode_tags};
 pub use template::{
     ResolvedSample, TemplateContext, TemplateError, generate_canary, is_valid_var_key, render_text,
     resolve_graders_templates, resolve_sample_templates, sample_uses_templates,
+    validate_sample_templates,
 };
 pub use types::{
     BlindSpot, EvalContext, EvalMetrics, EventsEvaluation, EvidenceItem, ExecutionDisposition,

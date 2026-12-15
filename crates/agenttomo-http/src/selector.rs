@@ -268,7 +268,7 @@ pub fn select_text(root: &Value, selector: &str) -> Option<String> {
             out.push_str(s);
         }
     }
-    (found && !out.is_empty()).then_some(out)
+    found.then_some(out)
 }
 
 pub fn select_u64(root: &Value, selector: &str) -> Option<u64> {

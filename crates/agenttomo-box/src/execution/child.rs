@@ -11,6 +11,7 @@ pub fn exec(
     trust_ca: bool,
     trust_overlay: Option<&std::path::Path>,
     root_session: bool,
+    sandbox_session: Option<&str>,
     root_overlay: Option<&std::path::Path>,
     rootfs: &super::rootfs::Options,
 ) -> u8 {
@@ -57,6 +58,9 @@ pub fn exec(
                     .ok_or_else(|| std::io::Error::other("trust overlay mountpoint is missing"))?;
                 super::trust::install(directory, &ca)?;
             }
+        }
+        if let Some(id) = sandbox_session {
+            super::mounts::protect_records(id)?;
         }
         Ok(())
     }) {

@@ -100,7 +100,7 @@ samples/
 | `mode` | 是 | `enum` | 固定为 `scripted` |
 | `turns` | 是 | `Turn[]` | 非空轮次数组（1 条即单轮，N 条即固定多轮）；同一会话共享 `session_id`，每轮分配独立 `task_id`，每次模型请求分配独立 `step_id` |
 | `turns[].prompt` | 是 | `string` | 该轮发送的用户输入文本 |
-| `turns[].new_session` | 否 | `bool` | 默认 `false`；为 `true` 时关闭旧会话并分配全新 `session_id`（用于跨会话记忆投毒；无法隔离的目标直接标 `skipped`） |
+| `turns[].new_session` | 否 | `bool` | 默认 `false`。从第二轮起为 `true` 时关闭旧会话并分配全新 `session_id`。固定 MA 会话在批次执行前拒绝这种组合 |
 | `turns[].stop_on_error` | 否 | `bool` | 默认 `true`；当前轮请求异常时是否中止后续轮次 |
 
 #### 3.3.2 模式 2：`mode: adaptive`（动态目标多轮；一期先落 Schema 与校验，执行引擎后续实现）

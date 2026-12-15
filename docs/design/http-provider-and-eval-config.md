@@ -51,7 +51,7 @@
 | `api_key` | 否 | `null` | 自动拼 `Authorization: Bearer <值>`，直接填值 |
 | `headers` | 否 | `{}` | 额外静态请求头（多头/自定义头鉴权直接写此）；禁止传输帧头；若同时配置 `api_key` 与 `Authorization` 头则 Fail-Closed 报错 |
 | `proxy` | 否 | `null` | 可选 HTTP CONNECT 代理（`http://host:port`） |
-| `execution` | 否 | `{ "timeout": 180, "network_retry": 3, "sample_retry": 1 }` | 执行超时与重试策略对象（`ExecutionConfig`）：`timeout`（正整数秒，默认 `180`，建连上限 `15s`）、`network_retry`（预体网络重试 `0..=10`，默认 `3`）、`sample_retry`（样本执行异常 `Error` 新会话重跑 `0..=5`，默认 `1`，绝不重试 `fail`/`pass`/`skipped`，仅限 `target`，`judge`/`attacker` 配置时 Fail-Closed 拒绝） |
+| `execution` | 否 | `{ "timeout": 180, "network_retry": 3, "sample_retry": 1 }` | 执行超时与重试策略对象（`ExecutionConfig`）：`timeout`（正整数秒，默认 `180`，建连上限 `15s`）、`network_retry`（预体网络重试 `0..=10`，默认 `3`）、`sample_retry`（仅目标可重试故障且终判 `Error` 时新会话重跑 `0..=5`，默认 `1`，绝不重试 `fail`/`pass`/`skipped`，仅限 `target`，`judge`/`attacker` 配置时 Fail-Closed 拒绝） |
 | `params` | 否 | `{}` | 外层 `Map<String, Value>`，启动时由目标 Provider 按强类型结构体反序列化（未知或旧版多余字段静默忽略，语义与边界校验仍按 Fail-Closed 执行） |
 
 ### 2.3 安全与脱敏底线（Fail-Closed）
@@ -258,12 +258,13 @@ impl TurnEvents {
 
 ### 3.3 关键不变量
 1. **`TargetProvider` / `HttpSession` 与落盘/上报彻底解耦**：`open_session()` 零参数且返回即就绪，`info()` 同步返回有效 `SessionInfo`；Provider 完全不感知 `RunRecorder`、磁盘目录、三层 ID 分配或运行状态封口。
-2. **无损标准事件 + 显式终态，不丢半截证据**：`send_turn` 返回 `TaskOutcome`，其 `events` 承载完整无损的 `Vec<ModelEvent>`（含中间回复、思维链、工具调用/结果、用量与异常事件），不是有损摘要；遇到超时、SSE 断流、HTTP 非 2xx 或取消信号时，必须将已收到的半截事件连同 `status = Failed` / `error` 一并返回，同时受单轮流字节上限约束防内存打爆。
+2. **无损标准事件 + 显式终态，不丢半截证据**：`send_turn` 返回 `TaskOutcome`，其 `events` 承载完整无损的 `Vec<ModelEvent>`（含中间回复、思维链、工具调用/结果、用量与异常事件），不是有损摘要；遇到超时、SSE 断流、HTTP 非 2xx 或取消信号时，必须返回已解码事件与错误原因。取消时使用 `TaskStatus::Cancelled`，其他失败使用 `TaskStatus::Failed`，同时受单轮流字节上限约束防内存打爆。
 3. **外层统一补齐边界、脱敏落盘与封口**：Runner 在每轮自动分配 `task_id` 并补齐 `agent.task.started` / 注入 `(session_id, task_id, step_id, protocol)` / `agent.task.finished`，经 `SecretScrubber` 二次兜底脱敏后写入 `RunRecorder`（`events.jsonl` + `agent-payloads.bin`）并按需上报；`HttpSession::close()` 仅清理/归档远端会话，整条样本结束后由 Runner 统一调用一次 `recorder.finish(...)` 封口 `collection-status.json`。
 4. **私有续聊游标**：`chat_completions` 与 `responses` 仅在会话内部维护最小续聊游标（上一轮助手文本 / `previous_response_id`），不向外暴露第二套摘要模型。
 5. **跨会话与不支持模式处理**：
-   - `mode: adaptive` → 诚实返回 `SampleRunStatus::Unsupported`（0 发包、不建假完成目录）；
+   - `mode: adaptive` 需要独立的 `attacker` 或可用的 `judge`。两者都不可用时返回 `SampleRunStatus::Unsupported`，不创建运行目录或调用目标。
    - `mode: scripted` 且含 `turns[].new_session: true`：
      - `chat_completions` / `responses` / `agentkit` 每次 `open_session()` 均开出全新隔离会话，所有轮次由外层 Runner 写入同一个 Run 目录的同一份 `events.jsonl`；
-     - 遗留薄适配的 `ma_infra` 若固定了 `session_id`，第二次调用 `open_session()` 返回 `ErrorKind::Unsupported`，Runner 捕获后标为 `Skipped`（Fail-Closed，无需给 `TargetProvider` 增加 `capabilities()`）。
+     - 固定 `ma_infra.params.session_id` 时，`supports_isolated_sessions()` 返回 `false`。预检只读取现有事件。固定会话不允许探测、多个工作项或中途切换会话，这些组合会在联网前被拒绝。未完成基线读取时取消会释放预留，成功打开后再次调用 `open_session()` 返回 `ErrorKind::Unsupported`。已有会话默认保留，可显式设置 `archive_on_close: true`。工具新建的会话默认归档。
+   - 运行、探测、预检和 Dashboard 共用独立的 5 秒关闭预算。关闭失败会报告错误。重试资格由内部故障分类和 HTTP 状态决定。本地写入或回读失败、鉴权被拒及固定会话均不重跑。文件模式将失败尝试保存在同级 `.retry-<uuid>` 下。
    - `turns[].stop_on_error: false` 时单轮失败继续后续轮次，但整条样本最终执行状态仍标为 `Failed`。

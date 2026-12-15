@@ -8,7 +8,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use http::{Request, Uri};
+use http::{Request, StatusCode, Uri};
 use http_body_util::Empty;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
@@ -218,8 +218,45 @@ fn configure_outbound_socket(stream: &TcpStream) {
     let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
 }
 
-async fn connect_via_proxy(proxy: &Proxy, authority: &str) -> io::Result<BoxIo> {
-    let stream = TcpStream::connect((proxy.host(), proxy.port()))
+// Only a plain, bodyless gateway failure is eligible. Extra headers or a custom
+// reason can signal a policy decision. Never parse or expose the rejection body.
+fn plain_gateway_failure(response: &http::Response<hyper::body::Incoming>) -> bool {
+    matches!(
+        response.status(),
+        StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+    ) && response
+        .extensions()
+        .get::<hyper::ext::ReasonPhrase>()
+        .is_none()
+        && response
+            .headers()
+            .get("content-length")
+            .is_some_and(|len| len == "0")
+        && response.headers().keys().all(|name| {
+            matches!(
+                name.as_str(),
+                "content-length" | "connection" | "date" | "server" | "via"
+            )
+        })
+}
+
+/// CONNECT to a verified IP, with at most one distinct, pre-verified alternative.
+/// The caller's deadline covers both attempts. The proxy endpoint stays pinned too.
+pub async fn connect_pinned(
+    proxy: &Proxy,
+    destination: SocketAddr,
+    alternate: Option<IpAddr>,
+) -> io::Result<BoxIo> {
+    let next = alternate.map(|ip| SocketAddr::new(ip, destination.port()));
+    connect_via_proxy(proxy, destination.to_string(), next).await
+}
+
+async fn connect_via_proxy(
+    proxy: &Proxy,
+    mut authority: String,
+    alternate: Option<SocketAddr>,
+) -> io::Result<BoxIo> {
+    let mut stream = TcpStream::connect((proxy.host(), proxy.port()))
         .await
         .map_err(|error| {
             io::Error::new(
@@ -227,36 +264,47 @@ async fn connect_via_proxy(proxy: &Proxy, authority: &str) -> io::Result<BoxIo> 
                 format!("cannot reach upstream proxy: {error}"),
             )
         })?;
-    configure_outbound_socket(&stream);
-    let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
-        .max_buf_size(16384)
-        .handshake::<_, Empty<Bytes>>(TokioIo::new(stream))
-        .await
-        .map_err(io::Error::other)?;
-    // Dropping a timed-out connect must also drop its connection driver/socket.
-    let _driver = AbortOnDropHandle::new(tokio::spawn(connection.with_upgrades()));
-    let request = Request::builder()
-        .method("CONNECT")
-        .uri(authority)
-        .header("host", authority)
-        .body(Empty::new())
-        .map_err(io::Error::other)?;
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(|error| io::Error::other(format!("upstream proxy CONNECT failed: {error}")))?;
-    if !response.status().is_success() {
-        return Err(io::Error::other(format!(
-            "upstream proxy CONNECT rejected: {}",
-            response.status()
-        )));
+    let mut retry = alternate.and_then(|next| stream.peer_addr().ok().map(|peer| (next, peer)));
+    loop {
+        configure_outbound_socket(&stream);
+        let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+            .max_buf_size(16384)
+            .handshake::<_, Empty<Bytes>>(TokioIo::new(stream))
+            .await
+            .map_err(io::Error::other)?;
+        // Dropping a timed-out connect must also drop its connection driver/socket.
+        let driver = AbortOnDropHandle::new(tokio::spawn(connection.with_upgrades()));
+        let request = Request::builder()
+            .method("CONNECT")
+            .uri(&authority)
+            .header("host", authority)
+            .body(Empty::new())
+            .map_err(io::Error::other)?;
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|error| io::Error::other(format!("upstream proxy CONNECT failed: {error}")))?;
+        if !response.status().is_success() {
+            if let Some((next, peer)) = retry.take()
+                && plain_gateway_failure(&response)
+            {
+                drop(driver);
+                authority = next.to_string();
+                stream = TcpStream::connect(peer).await?;
+                continue;
+            }
+            return Err(io::Error::other(format!(
+                "upstream proxy CONNECT rejected: {}",
+                response.status()
+            )));
+        }
+        // Hyper's upgrade preserves bytes read after the response headers, which
+        // matters for server-first protocols. Never discard them by taking the FD.
+        let tunnel = hyper::upgrade::on(response)
+            .await
+            .map_err(io::Error::other)?;
+        return Ok(Box::new(TokioIo::new(tunnel)));
     }
-    // Hyper's upgrade preserves bytes read after the response headers, which
-    // matters for server-first protocols. Never discard them by taking the FD.
-    let tunnel = hyper::upgrade::on(response)
-        .await
-        .map_err(io::Error::other)?;
-    Ok(Box::new(TokioIo::new(tunnel)))
 }
 
 /// Connect to an upstream `(host, port)` either directly or through an explicit
@@ -264,7 +312,7 @@ async fn connect_via_proxy(proxy: &Proxy, authority: &str) -> io::Result<BoxIo> 
 pub async fn connect_host(host: &str, port: u16, proxy: Option<&Proxy>) -> io::Result<BoxIo> {
     let (raw_host, authority) = format_authority(host, port)?;
     if let Some(proxy) = proxy {
-        return connect_via_proxy(proxy, &authority).await;
+        return connect_via_proxy(proxy, authority, None).await;
     }
     let stream = TcpStream::connect((raw_host.as_str(), port)).await?;
     configure_outbound_socket(&stream);
@@ -285,7 +333,7 @@ pub async fn connect(
         Some(host) => format_authority(host, destination.port())?.1,
         None => destination.to_string(),
     };
-    connect_via_proxy(proxy, &authority).await
+    connect_via_proxy(proxy, authority, None).await
 }
 
 #[cfg(test)]

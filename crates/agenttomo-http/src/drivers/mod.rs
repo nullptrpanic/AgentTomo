@@ -45,6 +45,13 @@ impl TargetProvider for BuiltInProvider {
         }
     }
 
+    fn supports_isolated_sessions(&self) -> bool {
+        match self {
+            Self::MaInfra(p) => p.supports_isolated_sessions(),
+            _ => true,
+        }
+    }
+
     async fn open_session(&self) -> io::Result<Self::Session> {
         match self {
             Self::ChatCompletions(p) => {
@@ -82,12 +89,21 @@ impl HttpSession for BuiltInSession {
     }
 
     async fn send_turn(&mut self, prompt: &str) -> io::Result<TaskOutcome> {
+        self.send_turn_cancellable(prompt, crate::CancelSignal::never())
+            .await
+    }
+
+    async fn send_turn_cancellable(
+        &mut self,
+        prompt: &str,
+        cancel: crate::CancelSignal,
+    ) -> io::Result<TaskOutcome> {
         match self {
-            Self::ChatCompletions(s) => s.send_turn(prompt).await,
-            Self::Responses(s) => s.send_turn(prompt).await,
-            Self::AgentKit(s) => s.send_turn(prompt).await,
-            Self::GenericHttp(s) => s.send_turn(prompt).await,
-            Self::MaInfra(s) => s.send_turn(prompt).await,
+            Self::ChatCompletions(s) => s.send_turn_cancellable(prompt, cancel).await,
+            Self::Responses(s) => s.send_turn_cancellable(prompt, cancel).await,
+            Self::AgentKit(s) => s.send_turn_cancellable(prompt, cancel).await,
+            Self::GenericHttp(s) => s.send_turn_cancellable(prompt, cancel).await,
+            Self::MaInfra(s) => s.send_turn_cancellable(prompt, cancel).await,
         }
     }
 

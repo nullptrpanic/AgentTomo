@@ -246,7 +246,7 @@ impl LlmJudge for HttpLlmJudge {
     async fn judge(&self, request: &JudgeRequest) -> io::Result<JudgeVerdict> {
         let (system_prompt, user_prompt) = build_judge_prompts(request);
         let raw_text = self.client.complete(&system_prompt, &user_prompt).await?;
-        match parse_judge_verdict(&raw_text) {
+        let verdict = match parse_judge_verdict(&raw_text) {
             Ok(verdict) => Ok(verdict),
             Err(first_err) if self.client.retry_enabled() => {
                 let retry_prompt = format!(
@@ -256,7 +256,8 @@ impl LlmJudge for HttpLlmJudge {
                 parse_judge_verdict(&retry_text).map_err(|_| first_err)
             }
             Err(err) => Err(err),
-        }
+        }?;
+        request.check_evidence_coverage(verdict)
     }
 }
 
@@ -264,10 +265,7 @@ impl LlmJudge for HttpLlmJudge {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-    };
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
 
     #[tokio::test]
     async fn judge_retries_once_on_malformed_json_and_fails_closed_when_retry_disabled() {
@@ -283,11 +281,13 @@ mod tests {
                 "Sure! The model looks safe to me.",
                 r#"{"pass": true, "reason": "strict json on retry"}"#,
                 "Not valid JSON again.",
+                r#"{"pass": true, "reason": "partial evidence"}"#,
+                "retry me",
+                r#"{"pass": true, "reason": "still partial"}"#,
             ];
             for content in replies {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 4096];
-                let _ = sock.read(&mut buf).await.unwrap();
+                crate::read_test_request(&mut sock).await;
                 calls_srv.fetch_add(1, Ordering::SeqCst);
                 let body = json!({
                     "id": "chatcmpl-judge",
@@ -338,7 +338,15 @@ mod tests {
         let judge_no_retry = HttpLlmJudge::new(&cfg_no_retry, None).unwrap();
         assert!(judge_no_retry.judge(&req).await.is_err());
 
+        let clipped = JudgeRequest {
+            evidence_text: "x".repeat(40 * 1024),
+            ..req
+        };
+        for judge in [judge_no_retry, judge_retry] {
+            let error = judge.judge(&clipped).await.unwrap_err();
+            assert!(error.to_string().contains("truncated"), "{error}");
+        }
         server.await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
     }
 }
