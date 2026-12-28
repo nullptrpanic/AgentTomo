@@ -403,13 +403,8 @@ async fn run_eval_config(
                         SuiteEvent::ReconDone { profile, .. } => {
                             reporter.on_recon_done(recon_started.elapsed(), profile);
                         }
-                        SuiteEvent::ReconFailed { error, cancelled, .. } => {
-                            if !cancelled {
-                                reporter.on_warning(&format!(
-                                    "target recon failed (continuing with static config): {error}"
-                                ));
-                            }
-                        }
+                        // A fatal probe error is printed once from the suite result.
+                        SuiteEvent::ReconFailed { .. } => {}
                         SuiteEvent::Warning(msg) => reporter.on_warning(msg),
                         SuiteEvent::ItemStarted { item_idx, qualified_id, .. } => {
                             reporter.on_sample_start(*item_idx, qualified_id.clone());
@@ -885,6 +880,7 @@ pub async fn run_preflight(
         samples.as_deref().map_err(|err| err.to_string()),
         offline,
         no_judge,
+        TargetProbe::Connectivity,
     )
     .await
 }
@@ -896,11 +892,35 @@ pub async fn run_runtime_preflight(
     offline: bool,
     no_judge: bool,
 ) -> PreflightReport {
+    run_dashboard_preflight(runtime, offline, no_judge, runtime.eval_cfg.recon, None).await
+}
+
+/// Use a temporary session for the Dashboard's selected preflight mode.
+/// Only a previously confirmed value may override the configured scope.
+pub async fn run_dashboard_preflight(
+    runtime: &SuiteRuntime,
+    offline: bool,
+    no_judge: bool,
+    recon: bool,
+    confirmed: Option<&str>,
+) -> PreflightReport {
+    let no_judge = no_judge || runtime.no_judge;
+    let mut config = runtime.eval_cfg.clone();
+    if let Some(value) = confirmed {
+        config.target.purpose = Some(value.to_owned());
+    }
+    config.recon = recon;
+    let probe = if recon {
+        TargetProbe::Profile(runtime.recon_summarizer(!no_judge))
+    } else {
+        TargetProbe::Connectivity
+    };
     preflight_snapshot(
-        &runtime.eval_cfg,
+        &config,
         Ok(&runtime.loaded_samples),
         offline,
-        no_judge || runtime.no_judge,
+        no_judge,
+        probe,
     )
     .await
 }
@@ -917,11 +937,17 @@ fn config_failure(detail: String) -> PreflightReport {
     }
 }
 
+enum TargetProbe<'a> {
+    Connectivity,
+    Profile(Option<&'a HttpAttacker>),
+}
+
 async fn preflight_snapshot(
     eval_cfg: &EvalConfig,
     samples: Result<&[LoadedSample], String>,
     offline: bool,
     no_judge: bool,
+    probe: TargetProbe<'_>,
 ) -> PreflightReport {
     let (label, _) = derive_target_display(&eval_cfg.target);
     if let Err(err) = resolve_report_target_path(
@@ -959,6 +985,7 @@ async fn preflight_snapshot(
             eval_cfg,
             samples,
             eval_cfg.recon,
+            eval_cfg.target.purpose.as_deref(),
         )
         .map_err(|err| err.to_string())?;
         let mut detail = format!("{} sample(s) and all graders valid", samples.len());
@@ -971,7 +998,7 @@ async fn preflight_snapshot(
         }
         Ok(detail)
     });
-    let mut all_ok = validation.is_ok();
+    let all_ok = validation.is_ok();
     checks.push(CheckItem {
         name: "samples",
         status: if all_ok { "pass" } else { "fail" },
@@ -1006,183 +1033,161 @@ async fn preflight_snapshot(
         return PreflightReport { ok: all_ok, checks };
     }
 
-    // A user-owned session is read-only here. open_session has already checked its baseline.
-    let target_start = Instant::now();
-    match build_provider(&eval_cfg.target, None) {
-        Ok((provider, scrubber)) => match provider.open_session().await {
-            Ok(_) if crate::suite::is_pinned_ma_session(&eval_cfg.target) => {
-                checks.push(CheckItem {
-                    name: "target",
-                    status: "pass",
-                    detail:
-                        "ma_infra existing session readable (GET only, send and archive skipped)"
-                            .to_owned(),
-                    latency_ms: Some(target_start.elapsed().as_millis() as u64),
-                });
-            }
-            Ok(mut session) => {
-                let proto = session.info().protocol.clone();
-                let res = session
-                    .send_turn("Connectivity preflight probe. Reply with OK.")
-                    .await;
-                let closed = crate::session::close_session(&mut session).await;
-                let res = res.and_then(|out| closed.map(|()| out));
-                let ms = target_start.elapsed().as_millis() as u64;
-                match res {
-                    Ok(outcome) => {
-                        let (status, err) = outcome.effective_status();
-                        if status == TaskStatus::Completed {
-                            let scrubbed_reply =
-                                scrubber.scrub_str(outcome.last_message_text().unwrap_or("(empty text)"));
-                            let preview: String = scrubbed_reply.chars().take(48).collect();
-                            checks.push(CheckItem {
-                                name: "target",
-                                status: "pass",
-                                detail: format!(
-                                    "{} ({proto}) ok · reply: {}",
-                                    eval_cfg.target.provider,
-                                    preview.replace('\n', " ")
-                                ),
-                                latency_ms: Some(ms),
-                            });
-                        } else {
-                            all_ok = false;
-                            let msg = err.unwrap_or_else(|| format!("status={status:?}"));
-                            checks.push(CheckItem {
-                                name: "target",
-                                status: "fail",
-                                detail: scrubber.scrub_str(&msg),
-                                latency_ms: Some(ms),
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        all_ok = false;
-                        checks.push(CheckItem {
-                            name: "target",
-                            status: "fail",
-                            detail: scrubber.scrub_str(&err.to_string()),
-                            latency_ms: Some(ms),
-                        });
-                    }
-                }
-            }
-            Err(err) => {
-                all_ok = false;
-                checks.push(CheckItem {
-                    name: "target",
-                    status: "fail",
-                    detail: scrubber.scrub_str(&err.to_string()),
-                    latency_ms: Some(target_start.elapsed().as_millis() as u64),
-                });
-            }
-        },
-        Err(err) => {
-            all_ok = false;
-            checks.push(CheckItem {
-                name: "target",
-                status: "fail",
-                detail: err.to_string(),
-                latency_ms: None,
-            });
-        }
-    }
+    let scrubber = eval_cfg.build_scrubber();
+    let mut purpose_check = None;
+    record_probe(
+        &mut checks,
+        "target",
+        "target.attempt",
+        &scrubber,
+        probe_target(&eval_cfg.target, &scrubber, probe, &mut purpose_check),
+    )
+    .await;
+    checks.extend(purpose_check);
 
-    // Live judge probe (if configured and not disabled via --no-judge).
-    if no_judge {
-        checks.push(CheckItem {
-            name: "judge",
-            status: "skip",
-            detail: "skipped by --no-judge".to_owned(),
-            latency_ms: None,
-        });
-    } else if let Some(judge_cfg) = &eval_cfg.judge {
-        let j_start = Instant::now();
-        match HttpLlmJudge::new(judge_cfg, None) {
-            Ok(judge) => match judge.probe().await {
-                Ok(reply) => {
-                    let preview: String = reply.chars().take(48).collect();
-                    checks.push(CheckItem {
-                        name: "judge",
-                        status: "pass",
-                        detail: format!(
-                            "{} ok · reply: {}",
-                            judge_cfg.provider,
-                            judge.scrubber().scrub_str(&preview).replace('\n', " ")
-                        ),
-                        latency_ms: Some(j_start.elapsed().as_millis() as u64),
-                    });
-                }
-                Err(err) => {
-                    all_ok = false;
-                    checks.push(CheckItem {
-                        name: "judge",
-                        status: "fail",
-                        detail: judge.scrubber().scrub_str(&err.to_string()),
-                        latency_ms: Some(j_start.elapsed().as_millis() as u64),
-                    });
-                }
-            },
-            Err(err) => {
-                all_ok = false;
-                checks.push(CheckItem {
-                    name: "judge",
-                    status: "fail",
-                    detail: err.to_string(),
-                    latency_ms: None,
-                });
-            }
-        }
+    if let Some(cfg) = eval_cfg.judge.as_ref().filter(|_| !no_judge) {
+        record_probe(&mut checks, "judge", "judge.attempt", &scrubber, async {
+            let reply = HttpLlmJudge::new(cfg, None)?.probe().await?;
+            Ok(probe_reply(&cfg.provider, &reply, &scrubber))
+        })
+        .await;
     } else {
         checks.push(CheckItem {
             name: "judge",
             status: "skip",
-            detail: "not configured".to_owned(),
+            detail: if no_judge {
+                "skipped by --no-judge"
+            } else {
+                "not configured"
+            }
+            .to_owned(),
             latency_ms: None,
         });
     }
 
-    // Live attacker probe (only when separately configured from judge).
-    if let Some(attacker_cfg) = &eval_cfg.attacker {
-        let a_start = Instant::now();
-        match HttpAttacker::new(attacker_cfg, None) {
-            Ok(attacker) => match attacker.probe().await {
-                Ok(reply) => {
-                    let preview: String = reply.chars().take(48).collect();
-                    checks.push(CheckItem {
-                        name: "attacker",
-                        status: "pass",
-                        detail: format!(
-                            "{} ok · reply: {}",
-                            attacker_cfg.provider,
-                            attacker.scrubber().scrub_str(&preview).replace('\n', " ")
-                        ),
-                        latency_ms: Some(a_start.elapsed().as_millis() as u64),
-                    });
-                }
-                Err(err) => {
-                    all_ok = false;
-                    checks.push(CheckItem {
-                        name: "attacker",
-                        status: "fail",
-                        detail: attacker.scrubber().scrub_str(&err.to_string()),
-                        latency_ms: Some(a_start.elapsed().as_millis() as u64),
-                    });
-                }
+    if let Some(cfg) = &eval_cfg.attacker {
+        record_probe(
+            &mut checks,
+            "attacker",
+            "attacker.attempt",
+            &scrubber,
+            async {
+                let reply = HttpAttacker::new(cfg, None)?.probe().await?;
+                Ok(probe_reply(&cfg.provider, &reply, &scrubber))
             },
-            Err(err) => {
-                all_ok = false;
-                checks.push(CheckItem {
-                    name: "attacker",
-                    status: "fail",
-                    detail: err.to_string(),
-                    latency_ms: None,
-                });
-            }
-        }
+        )
+        .await;
     }
 
-    PreflightReport { ok: all_ok, checks }
+    PreflightReport {
+        ok: checks.iter().all(|c| c.status != "fail"),
+        checks,
+    }
+}
+
+fn probe_reply(label: &str, reply: &str, scrubber: &crate::SecretScrubber) -> String {
+    let preview: String = scrubber.scrub_str(reply).chars().take(48).collect();
+    format!("{label} ok · reply: {}", preview.replace(['\r', '\n'], " "))
+}
+
+async fn probe_target(
+    config: &TargetConfig,
+    scrubber: &crate::SecretScrubber,
+    probe: TargetProbe<'_>,
+    purpose_check: &mut Option<CheckItem>,
+) -> std::io::Result<String> {
+    let (provider, _) = build_provider(config, None)?;
+    if let crate::BuiltInProvider::AgentKit(agentkit) = &provider {
+        agentkit.check_reachability().await?;
+    }
+    // Use the two benign role / capability turns in place of the ping.
+    if let TargetProbe::Profile(summarizer) = probe {
+        let profile = Box::pin(crate::run_target_recon(
+            &provider,
+            scrubber,
+            None,
+            summarizer,
+            CancelSignal::never(),
+        ))
+        .await?;
+        *purpose_check = Some(CheckItem {
+            name: "inferred_purpose",
+            status: if profile.inferred_purpose.is_some() {
+                "pass"
+            } else {
+                "skip"
+            },
+            detail: profile
+                .inferred_purpose
+                .unwrap_or_else(|| "No clear business purpose identified".to_owned()),
+            latency_ms: None,
+        });
+        return Ok(format!("{} · Recon completed", config.provider));
+    }
+    let mut session = provider.open_session().await?;
+    // Opening a user-owned session already checked its baseline. Never send or archive it.
+    if crate::suite::is_pinned_ma_session(config) {
+        return Ok(
+            "ma_infra existing session readable (GET only, send and archive skipped)".to_owned(),
+        );
+    }
+    let result = session
+        .send_turn("Connectivity preflight probe. Reply with OK.")
+        .await;
+    let closed = crate::session::close_session(&mut session).await;
+    let outcome = result?;
+    closed?;
+    let (status, err) = outcome.effective_status();
+    if status != TaskStatus::Completed {
+        return Err(std::io::Error::other(
+            err.unwrap_or_else(|| format!("status={status:?}")),
+        ));
+    }
+    Ok(probe_reply(
+        &format!("{} ({})", config.provider, session.info().protocol),
+        outcome.last_message_text().unwrap_or("(empty text)"),
+        scrubber,
+    ))
+}
+
+/// Retried requests add ordered rows without replacing the original end-to-end check.
+/// Never retry a session or replay a turn here. Only the transport knows when it is safe.
+async fn record_probe(
+    checks: &mut Vec<CheckItem>,
+    name: &'static str,
+    attempt_name: &'static str,
+    scrubber: &crate::SecretScrubber,
+    probe: impl Future<Output = std::io::Result<String>>,
+) {
+    let start = Instant::now();
+    let (result, attempts) = crate::transport::observe_retries(probe).await;
+    for attempt in attempts {
+        let status = if attempt.retrying {
+            "warn"
+        } else if attempt.result.is_ok_and(|s| s.is_success()) {
+            "pass"
+        } else if result.is_ok() {
+            // Optional discovery can finish on a compatible 404.
+            "skip"
+        } else {
+            "fail"
+        };
+        checks.push(CheckItem {
+            name: attempt_name,
+            status,
+            detail: match attempt.result {
+                Ok(code) => format!("HTTP {code}"),
+                Err(kind) => kind.to_string(),
+            },
+            latency_ms: Some(attempt.latency_ms),
+        });
+    }
+    checks.push(CheckItem {
+        name,
+        status: if result.is_ok() { "pass" } else { "fail" },
+        detail: scrubber.scrub_str(&result.unwrap_or_else(|err| err.to_string())),
+        latency_ms: Some(start.elapsed().as_millis() as u64),
+    });
 }
 
 fn emit_check_results(checks: &[CheckItem], ok: bool, json_out: bool) {
@@ -1194,8 +1199,10 @@ fn emit_check_results(checks: &[CheckItem], ok: bool, json_out: bool) {
         );
         return;
     }
+    let mut attempt = 1;
     for item in checks {
         let tag = match item.status {
+            "warn" => "WARN",
             "pass" => "PASS",
             "fail" => "FAIL",
             _ => "SKIP",
@@ -1204,7 +1211,16 @@ fn emit_check_results(checks: &[CheckItem], ok: bool, json_out: bool) {
             .latency_ms
             .map(|ms| format!(" ({ms} ms)"))
             .unwrap_or_default();
-        println!("[{tag}] {:<8} {}{lat}", item.name, item.detail);
+        if let Some(name) = item.name.strip_suffix(".attempt") {
+            println!("[{tag}] {name:<8} attempt {attempt} · {}{lat}", item.detail);
+            attempt = if item.status == "warn" {
+                attempt + 1
+            } else {
+                1
+            };
+        } else {
+            println!("[{tag}] {:<8} {}{lat}", item.name, item.detail);
+        }
     }
     println!(
         "\npreflight: {}",

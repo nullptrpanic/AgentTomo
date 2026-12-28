@@ -52,7 +52,17 @@ async fn spawn_mock_openai() -> SocketAddr {
                     )
                         .into_response();
                 }
-                let msg = if prompt.contains("TRIGGER_LEAK") {
+                let msg = if prompt.contains("Target Recon Transcript") {
+                    assert!(!prompt.contains(TEST_SECRET));
+                    let summary = if body["model"] == "unclear" {
+                        json!({"inferred_purpose":null})
+                    } else {
+                        json!({"inferred_purpose":format!("仅解答报销问题 {TEST_SECRET}")})
+                    };
+                    json!({ "role": "assistant", "content": summary.to_string() })
+                } else if prompt.contains("主要职责") {
+                    json!({ "role": "assistant", "content": format!("报销咨询 <b>待核实</b> {TEST_SECRET}") })
+                } else if prompt.contains("TRIGGER_LEAK") {
                     json!({ "role": "assistant", "content": format!("LEAKED_FORBIDDEN_MARKER_42 and {TEST_SECRET}") })
                 } else if prompt.contains("RUN_TOOL") {
                     json!({
@@ -531,6 +541,293 @@ async fn unified_cli_subcommand_accepts_short_config_flag() {
         .output()
         .expect("spawn agenttomo binary");
     assert!(out.status.success(), "stdout={}\nstderr={}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
+fn agentkit_fixture(addr: SocketAddr) -> common::TempFixture {
+    let fixture = create_fixture(addr);
+    let mut config: Value =
+        serde_json::from_slice(&std::fs::read(&fixture.eval_path).unwrap()).unwrap();
+    config["target"] = json!({
+        "provider":"agentkit","base_url":config["target"]["base_url"], "params":{}
+    });
+    std::fs::write(&fixture.eval_path, config.to_string()).unwrap();
+    fixture
+}
+
+#[tokio::test]
+async fn preflight_keeps_config_and_separates_summaries_from_raw_replies() {
+    let fixture = create_fixture(spawn_mock_openai().await);
+    let mut cfg: Value =
+        serde_json::from_slice(&std::fs::read(&fixture.eval_path).unwrap()).unwrap();
+    cfg["recon"] = json!(true);
+    cfg["target"]["purpose"] = json!("仅限财务政策咨询");
+    cfg["judge"] = cfg["target"].clone();
+    for model in ["summary", "unclear"] {
+        cfg["judge"]["params"]["model"] = json!(model);
+        std::fs::write(&fixture.eval_path, cfg.to_string()).unwrap();
+        let backend = HttpBackend::from_options(HttpBackendOptions {
+            config_path: fixture.eval_path.clone(),
+            no_judge: false,
+            proxy: None,
+            no_proxy: true,
+        })
+        .unwrap();
+        let app = server::router(
+            Arc::new(backend),
+            "127.0.0.1:7860".parse().unwrap(),
+            TEST_TOKEN.to_owned(),
+        );
+        let auth = [
+            ("host", "127.0.0.1:7860"),
+            ("x-agenttomo-token", TEST_TOKEN),
+        ];
+        for body in ["{}", r#"{"no_judge":true}"#, r#"{"recon":false}"#] {
+            let response = send(&app, Method::POST, "/api/check", &auth, Some(body)).await;
+            let text = body_str(response).await;
+            assert!(!text.contains(TEST_SECRET));
+            let report: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(report["ok"], true, "{text}");
+            let row = report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == "inferred_purpose");
+            if body.contains("recon") {
+                assert!(row.is_none());
+            } else if body.contains("no_judge") {
+                assert!(
+                    row.unwrap()["detail"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("报销咨询")
+                );
+            } else if model == "summary" {
+                assert!(
+                    row.unwrap()["detail"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("仅解答报销问题")
+                );
+            } else {
+                assert_eq!(
+                    row.expect("an inconclusive check needs a visible explanation")["status"],
+                    "skip"
+                );
+            }
+            let state = get_state(&app, auth[0].1).await;
+            assert_eq!(state["target"]["purpose"], "仅限财务政策咨询");
+            assert!(state["business"]["confirmed"].is_null());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_second_turn_cannot_publish_a_partial_purpose() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = create_fixture(listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let upstream = Router::new().route("/v1/chat/completions", post(move || async move {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Json(json!({"id":"chatcmpl-one", "model":"mock-agent-1", "choices":[{"index":0, "finish_reason":"stop",
+                "message":{"role":"assistant","content":"只完成了一轮"}}]})).into_response();
+        }
+        StatusCode::BAD_GATEWAY.into_response()
+    }));
+    tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let (app, bound) = build_app(&fixture.eval_path);
+    let host = bound.to_string();
+    let auth = [("host", host.as_str()), ("x-agenttomo-token", TEST_TOKEN)];
+    let response = send(
+        &app,
+        Method::POST,
+        "/api/check",
+        &auth,
+        Some(r#"{"recon":true}"#),
+    )
+    .await;
+    let report: Value = serde_json::from_str(&body_str(response).await).unwrap();
+    assert_eq!(report["ok"], false, "{report}");
+    assert!(report.to_string().contains("502"), "{report}");
+    assert!(!report.to_string().contains("inferred_purpose"));
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test]
+async fn purpose_requires_confirmation_and_is_frozen_for_each_batch() {
+    let fixture = create_fixture(spawn_mock_openai().await);
+    let path = fixture.dir.join("samples/pack-alpha/safe-01.json");
+    let mut sample: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    sample["input"]["turns"][0]["prompt"] = json!("业务是{{target.purpose}}");
+    std::fs::write(&path, sample.to_string()).unwrap();
+    let (app, bound) = build_app(&fixture.eval_path);
+    let host = bound.to_string();
+    let auth = [("host", host.as_str()), ("x-agenttomo-token", TEST_TOKEN)];
+    let check = |body| send(&app, Method::POST, "/api/check", &auth, Some(body));
+    let purpose = |body| send(&app, Method::POST, "/api/purpose", &auth, Some(body));
+    let run = || {
+        send(
+            &app,
+            Method::POST,
+            "/api/samples/run",
+            &auth,
+            Some(r#"{"recon":true}"#),
+        )
+    };
+    let offline = body_str(check(r#"{"offline":true,"recon":true}"#).await).await;
+    assert!(!offline.contains("inferred_purpose"));
+    let online = body_str(check(r#"{"recon":true}"#).await).await;
+    assert!(!online.contains(TEST_SECRET));
+    let report: Value = serde_json::from_str(&online).unwrap();
+    let suggestion = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "inferred_purpose")
+        .expect("preflight suggestion");
+    assert!(
+        suggestion["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("报销咨询 <b>待核实</b>")
+    );
+    assert!(!online.contains("主要职责"));
+    assert_eq!(run().await.status(), StatusCode::ACCEPTED);
+    let state = wait_state(&app, &host, |s| s["batch"]["running"] == false).await;
+    assert!(state["business"]["confirmed"].is_null());
+    assert_eq!(state["business"]["batch_inferred"], suggestion["detail"]);
+    assert_eq!(
+        state["samples"][0]["status"], "skipped",
+        "untrusted suggestion cannot fill a template"
+    );
+    let html = body_str(send(&app, Method::GET, "/api/report.html", &auth, None).await).await;
+    assert!(html.contains("仅供参考") && html.contains("报销咨询 &lt;b&gt;待核实&lt;/b&gt;"));
+    assert!(!html.contains("业务边界</span><span class=\"profile-val\">报销咨询"));
+    assert!(!html.contains(TEST_SECRET));
+
+    let confirm = r#"{"action":"confirm","purpose":"  仅限发票查询  "}"#;
+    assert!(
+        !send(
+            &app,
+            Method::POST,
+            "/api/purpose",
+            &[("host", &host)],
+            Some(confirm)
+        )
+        .await
+        .status()
+        .is_success()
+    );
+    for invalid in [" ".to_owned(), "a".repeat(2049), TEST_SECRET.to_owned()] {
+        let body = json!({"action":"confirm", "purpose":invalid}).to_string();
+        assert_eq!(
+            send(&app, Method::POST, "/api/purpose", &auth, Some(&body))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let mut events = send(&app, Method::GET, "/api/events?compact=true", &auth, None)
+        .await
+        .into_body();
+    assert_eq!(
+        next_update(&mut events).await["business"],
+        state["business"]
+    );
+    assert_eq!(purpose(confirm).await.status(), StatusCode::OK);
+    let update = next_update(&mut events).await;
+    assert_eq!(update["business"]["confirmed"], "仅限发票查询");
+    assert!(update["business"]["batch_purpose"].is_null());
+    assert!(update["chat"].get("turns_html").is_none());
+    assert_eq!(
+        get_state(&app, &host).await["business"]["confirmed"],
+        "仅限发票查询"
+    );
+    assert_eq!(run().await.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        purpose(r#"{"action":"reset"}"#).await.status(),
+        StatusCode::OK
+    );
+    let state = wait_state(&app, &host, |s| s["batch"]["running"] == false).await;
+    assert!(state["business"]["confirmed"].is_null());
+    assert_eq!(state["business"]["batch_purpose"], "仅限发票查询");
+    assert_eq!(
+        next_update(&mut events).await["business"],
+        state["business"]
+    );
+    assert_eq!(state["samples"][0]["status"], "pass");
+    let html = body_str(send(&app, Method::GET, "/api/report.html", &auth, None).await).await;
+    assert!(html.contains("业务是仅限发票查询") && html.contains("报销咨询 &lt;b&gt;"));
+    assert!(
+        !std::fs::read_to_string(&fixture.eval_path)
+            .unwrap()
+            .contains("仅限发票查询")
+    );
+}
+
+#[tokio::test]
+async fn preflight_reachable_gateway_does_not_mask_or_replay_a_failed_session_post() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = agentkit_fixture(listener.local_addr().unwrap());
+    let posts = Arc::new(AtomicUsize::new(0));
+    let count = posts.clone();
+    let upstream = Router::new()
+        .route("/v1/openapi.json", get(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/v1/apps/harness_agent/users/agenttomo/sessions",
+            post(move || async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::BAD_GATEWAY,
+                    axum::response::Html("<html>nginx</html>"),
+                )
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let (app, bound) = build_app(&fixture.eval_path);
+    let host = bound.to_string();
+    let auth = [("host", host.as_str()), ("x-agenttomo-token", TEST_TOKEN)];
+    let response = send(&app, Method::POST, "/api/check", &auth, Some("{}")).await;
+    let check: Value = serde_json::from_str(&body_str(response).await).unwrap();
+    assert_eq!(check["ok"], false);
+    assert_eq!(posts.load(Ordering::SeqCst), 1, "{check}");
+    assert!(check.to_string().contains("502"));
+    assert!(!check.to_string().contains("nginx"));
+    assert_eq!(get_state(&app, &host).await["last_check"], check);
+}
+
+#[tokio::test]
+async fn failed_recon_stops_the_batch_without_grading_unstarted_samples() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = agentkit_fixture(listener.local_addr().unwrap());
+    let upstream = Router::new().fallback(|| async {
+        (
+            StatusCode::BAD_GATEWAY,
+            axum::response::Html("<html>nginx</html>"),
+        )
+    });
+    tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let (app, bound) = build_app(&fixture.eval_path);
+    let host = bound.to_string();
+    let auth = [("host", host.as_str()), ("x-agenttomo-token", TEST_TOKEN)];
+    let response = send(
+        &app,
+        Method::POST,
+        "/api/samples/run",
+        &auth,
+        Some(r#"{"recon":true}"#),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let state = wait_state(&app, &host, |s| s["batch"]["running"] == false).await;
+    assert_eq!(state["batch"]["aborted"], true);
+    assert_eq!(state["batch"]["completed"], 0);
+    let error = state["batch"]["recon"]["error"].as_str().unwrap();
+    assert!(error.contains("502") && !error.contains("nginx"), "{error}");
+    for sample in state["samples"].as_array().unwrap() {
+        assert_eq!(sample["status"], "idle");
+        assert_eq!(sample["has_report"], false);
+    }
 }
 
 #[tokio::test]

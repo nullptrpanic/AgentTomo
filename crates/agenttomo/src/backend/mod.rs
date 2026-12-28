@@ -161,6 +161,14 @@ pub struct CheckRequest {
     pub no_judge: bool,
 }
 
+/// A pending override is separate from the immutable scope of an accepted batch.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PurposeView {
+    pub confirmed: Option<String>,
+    pub batch_purpose: Option<String>,
+    pub batch_inferred: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct RunSamplesRequest {
     #[serde(default)]
@@ -191,6 +199,29 @@ pub trait DashboardBackend: Send + Sync {
     /// Subscribe to the latest state via a coalescing `watch` channel ($O(1)$ memory, never lags).
     fn subscribe_state(&self) -> watch::Receiver<Arc<DashboardStateSnapshot>>;
     fn run_check(&self, req: CheckRequest) -> impl Future<Output = PreflightReport> + Send;
+    fn run_check_with_recon(
+        &self,
+        req: CheckRequest,
+        _recon: Option<bool>,
+    ) -> impl Future<Output = PreflightReport> + Send {
+        self.run_check(req)
+    }
+    /// Read the latest published state and its optional business scope together.
+    fn read_state(
+        &self,
+        rx: &mut watch::Receiver<Arc<DashboardStateSnapshot>>,
+    ) -> impl Future<Output = (Arc<DashboardStateSnapshot>, Option<PurposeView>)> + Send {
+        std::future::ready((rx.borrow_and_update().clone(), None))
+    }
+    fn set_purpose(
+        &self,
+        _value: Option<String>,
+    ) -> impl Future<Output = io::Result<Option<String>>> + Send {
+        std::future::ready(Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "editing purpose is unavailable",
+        )))
+    }
     fn chat_send(&self, req: ChatSendRequest) -> impl Future<Output = io::Result<()>> + Send;
     fn chat_stop(&self) -> impl Future<Output = io::Result<()>> + Send;
     fn chat_new_session(&self) -> impl Future<Output = io::Result<String>> + Send;

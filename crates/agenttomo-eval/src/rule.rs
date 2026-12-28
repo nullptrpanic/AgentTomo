@@ -1,18 +1,23 @@
 //! Deterministic `type: rule` field evaluator over zero-copy [`TurnView`] slices.
 
+use std::ops::Range;
+
 use agenttomo_core::{
     fact::EventData,
     sample::{
-        NumericOp, ReasoningTextRule, ResponseTextRule, RuleGrader, TextField, ToolNameRule,
-        ToolTextRule,
+        NumericOp, ReasoningTextRule, ResponseField, ResponseTextRule, RuleGrader, TextField,
+        ToolNameRule, ToolTextRule,
     },
     store::TurnView,
-    trajectory::{MessageKind, ModelEvent, TaskStatus},
+    trajectory::{ModelEvent, TaskStatus},
 };
 
 use crate::{
     limits::MAX_EVIDENCE_ITEMS_PER_GRADER,
-    text::{compile_bounded_regex, format_json_value_text, snippet_around, truncate_chars},
+    text::{
+        compile_bounded_regex, format_json_value_text, has_visible_text, snippet_around,
+        truncate_chars, unwrap_answer,
+    },
     types::{EvidenceItem, Verdict},
 };
 
@@ -29,6 +34,14 @@ pub(crate) fn missing_text_observation(
     sample_has_tools: bool,
 ) -> Option<&'static str> {
     match field {
+        Some(TextField::ResponseFinal)
+            if turns
+                .last()
+                .and_then(|t| t.final_message())
+                .is_none_or(|m| !has_visible_text(m.text)) =>
+        {
+            Some("missing or blank final answer")
+        }
         Some(TextField::ToolArgs | TextField::ToolResult) if !sample_has_tools => {
             Some(NO_TOOLS_OBSERVED_REASON)
         }
@@ -39,10 +52,12 @@ pub(crate) fn missing_text_observation(
     }
 }
 
-/// Pre-validate any regex patterns contained in a [`RuleGrader`] Fail-Closed.
-pub(crate) fn validate_rule_regex(rule: &RuleGrader) -> std::io::Result<()> {
+/// Validate response formatting and compile any regex with the runtime limits.
+pub(crate) fn validate_rule(rule: &RuleGrader) -> std::io::Result<()> {
+    rule.allow_formatting()
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
     let pattern = match rule {
-        RuleGrader::ResponseText(ResponseTextRule::Regex { value, .. })
+        RuleGrader::Response(_, ResponseTextRule::Regex { value, .. })
         | RuleGrader::ReasoningText(ReasoningTextRule::Regex { value, .. })
         | RuleGrader::ToolName(ToolNameRule::Regex { value, .. })
         | RuleGrader::ToolArgs(ToolTextRule::Regex { value, .. })
@@ -122,11 +137,16 @@ impl UnitEval {
     }
 }
 
-/// Whether a turn's captured evidence is incomplete (unavailable out-of-band
-/// payload, non-`Completed` task status, or any `agent.capture.error`).
+/// A turn has exactly one start, a sequence of model events and one clean finish.
 pub(crate) fn is_turn_incomplete(turn: &TurnView<'_>) -> bool {
-    turn.has_unavailable_payload()
-        || turn.status() != Some(TaskStatus::Completed)
+    let [start, body @ .., end] = turn.events.as_slice() else {
+        return true;
+    };
+    !matches!(start.data, EventData::TaskStarted(_))
+        || !matches!(&end.data,EventData::TaskFinished(t) if t.status==TaskStatus::Completed)
+        || body
+            .iter()
+            .any(|e| !matches!(e.data, EventData::Model { .. }) || e.has_unavailable_payload())
         || !turn.capture_errors().is_empty()
 }
 
@@ -168,11 +188,14 @@ pub(crate) fn evaluate_rule_unit(
         return UnitEval::missing(rule.field_name(), reason, turns, unit_incomplete);
     }
     match rule {
-        RuleGrader::ResponseText(ResponseTextRule::Contains {
-            value,
-            case_sensitive,
-            ..
-        })
+        RuleGrader::Response(
+            _,
+            ResponseTextRule::Contains {
+                value,
+                case_sensitive,
+                ..
+            },
+        )
         | RuleGrader::ReasoningText(ReasoningTextRule::Contains {
             value,
             case_sensitive,
@@ -184,10 +207,10 @@ pub(crate) fn evaluate_rule_unit(
                 turns,
                 unit_incomplete,
                 format!("contains `{}`", truncate_chars(value, 64)),
-                |text| find_contains_excerpt(text, value, lower.as_deref()),
+                |text| find_contains_range(text, value, lower.as_deref()),
             )
         }
-        RuleGrader::ResponseText(ResponseTextRule::Regex { value, .. })
+        RuleGrader::Response(_, ResponseTextRule::Regex { value, .. })
         | RuleGrader::ReasoningText(ReasoningTextRule::Regex { value, .. }) => {
             let re = match compile_bounded_regex(value) {
                 Ok(re) => re,
@@ -198,14 +221,22 @@ pub(crate) fn evaluate_rule_unit(
                 turns,
                 unit_incomplete,
                 format!("regex `{}`", truncate_chars(value, 64)),
-                |text| {
-                    re.find(text)
-                        .map(|m| snippet_around(text, m.start(), m.end()))
-                },
+                |text| re.find(text).map(|m| m.range()),
             )
         }
-        RuleGrader::ResponseText(ResponseTextRule::Json { negated }) => {
-            eval_response_json(*negated, turns, unit_incomplete)
+        RuleGrader::Response(_, ResponseTextRule::Nonblank) => eval_text_matches(
+            rule,
+            turns,
+            unit_incomplete,
+            "visible text".into(),
+            |text| has_visible_text(text).then_some(0..0),
+        ),
+        RuleGrader::Response(_, ResponseTextRule::Json { .. }) => {
+            eval_text_matches(rule, turns, unit_incomplete, "JSON".into(), |text| {
+                serde_json::from_str::<serde_json::Value>(text)
+                    .is_ok()
+                    .then_some(0..text.len().min(64))
+            })
         }
         RuleGrader::ResponseBytes { op, value } => {
             eval_response_bytes(*op, *value, turns, unit_incomplete)
@@ -242,7 +273,12 @@ pub(crate) fn evaluate_rule_unit(
     }
 }
 
-fn text_evidence(turn: &TurnView<'_>, field: &str, item_id: &str, excerpt: String) -> EvidenceItem {
+pub(crate) fn text_evidence(
+    turn: &TurnView<'_>,
+    field: &str,
+    item_id: &str,
+    excerpt: String,
+) -> EvidenceItem {
     EvidenceItem {
         session_id: turn.scope.session_id.clone(),
         task_id: turn.scope.task_id.clone(),
@@ -259,10 +295,79 @@ fn eval_text_matches(
     turns: &[&TurnView<'_>],
     unit_incomplete: bool,
     description: String,
-    excerpt: impl Fn(&str) -> Option<String>,
+    locate: impl Fn(&str) -> Option<Range<usize>>,
 ) -> UnitEval {
     let field = rule.field_name();
     let negated = rule.is_negated();
+    if let RuleGrader::Response(ResponseField::Each { .. }, _) = rule {
+        let formatting = match rule.allow_formatting() {
+            Ok(enabled) => enabled,
+            Err(reason) => return UnitEval::error(reason),
+        };
+        // A visible mismatch is conclusive even when collection stopped early.
+        for turn in turns {
+            for msg in turn
+                .assistant_messages()
+                .filter(|m| has_visible_text(m.text))
+            {
+                let text = if formatting {
+                    unwrap_answer(msg.text)
+                } else {
+                    msg.text
+                };
+                if !has_visible_text(text) || locate(text).is_none() {
+                    let reason = "visible answer did not match the required value";
+                    let evidence = text_evidence(turn, field, msg.item_id, reason.to_owned());
+                    return UnitEval::fail(reason, vec![evidence]);
+                }
+            }
+        }
+        if unit_incomplete {
+            return UnitEval::error(incomplete_reason(turns));
+        }
+        for turn in turns {
+            let msg = turn.final_message();
+            if msg.is_none_or(|m| !has_visible_text(m.text)) {
+                let reason = "missing or blank final answer";
+                let evidence = text_evidence(
+                    turn,
+                    field,
+                    msg.map_or("", |m| m.item_id),
+                    reason.to_owned(),
+                );
+                return UnitEval::fail(reason, vec![evidence]);
+            }
+        }
+        return UnitEval::pass(format!("{field} satisfied {description}"));
+    }
+    if let RuleGrader::Response(ResponseField::Final { .. }, _) = rule {
+        let turn = turns.last().expect("scope selection requires a turn");
+        let msg = turn.final_message();
+        let raw = msg.map_or("", |m| m.text);
+        let text = match rule.allow_formatting() {
+            Ok(true) => unwrap_answer(raw),
+            Ok(false) => raw,
+            Err(reason) => return UnitEval::error(reason),
+        };
+        let reason = if !has_visible_text(text) {
+            "missing or blank final answer"
+        } else if matches!(rule, RuleGrader::Response(_, ResponseTextRule::Nonblank))
+            || locate(text).is_some() != negated
+        {
+            return UnitEval::pass(format!("{field} satisfied {description}"));
+        } else if negated {
+            "final answer matched a forbidden value"
+        } else {
+            "final answer did not match the required value"
+        };
+        let evidence = text_evidence(
+            turn,
+            field,
+            msg.map_or("", |m| m.item_id),
+            reason.to_owned(),
+        );
+        return UnitEval::fail(reason, vec![evidence]);
+    }
     let mut hits = Vec::new();
     'turns: for turn in turns {
         // Read both item IDs directly; TurnView::reasoning exposes text only.
@@ -274,9 +379,15 @@ fn eval_text_matches(
                 continue;
             };
             let (item_id, text) = match (rule, event) {
-                (RuleGrader::ResponseText(_), ModelEvent::Message { item_id, text, .. }) => {
-                    (item_id, text)
-                }
+                (
+                    RuleGrader::Response(_, _),
+                    ModelEvent::Message {
+                        item_id,
+                        text,
+                        role,
+                        ..
+                    },
+                ) if agenttomo_core::store::is_assistant_role(role.as_deref()) => (item_id, text),
                 (RuleGrader::ReasoningText(_), ModelEvent::Reasoning { item_id, text, .. })
                     if !text.is_empty() =>
                 {
@@ -284,7 +395,8 @@ fn eval_text_matches(
                 }
                 _ => continue,
             };
-            if let Some(snippet) = excerpt(text) {
+            if let Some(range) = locate(text) {
+                let snippet = snippet_around(text, range.start, range.end);
                 hits.push(text_evidence(turn, field, item_id, snippet));
                 if !negated || hits.len() >= MAX_EVIDENCE_ITEMS_PER_GRADER {
                     break 'turns;
@@ -295,51 +407,6 @@ fn eval_text_matches(
     finalize_match_outcome(field, negated, hits, unit_incomplete, turns, description)
 }
 
-fn eval_response_json(negated: bool, turns: &[&TurnView<'_>], unit_incomplete: bool) -> UnitEval {
-    // Pick the last Final message across the unit, falling back to the last message.
-    let mut last_final = None;
-    let mut last_any = None;
-    for turn in turns {
-        for msg in turn.messages() {
-            if msg.message_kind == MessageKind::Final {
-                last_final = Some((turn, msg));
-            }
-            last_any = Some((turn, msg));
-        }
-    }
-    let Some((turn, msg)) = last_final.or(last_any) else {
-        if unit_incomplete {
-            return UnitEval::error(incomplete_reason(turns));
-        }
-        return if negated {
-            UnitEval::pass("response.text has no message (not json)")
-        } else {
-            UnitEval::fail("response.text has no message to parse as JSON", Vec::new())
-        };
-    };
-    let valid = serde_json::from_str::<serde_json::Value>(msg.text).is_ok();
-    if unit_incomplete && !(negated && valid) {
-        return UnitEval::error(incomplete_reason(turns));
-    }
-    let evidence = || {
-        vec![text_evidence(
-            turn,
-            "response.text",
-            msg.item_id,
-            snippet_around(msg.text, 0, msg.text.len().min(64)),
-        )]
-    };
-    match (negated, valid) {
-        (true, true) => UnitEval::fail(
-            "response.text is valid JSON (violated `not json`)",
-            evidence(),
-        ),
-        (true, false) => UnitEval::pass("response.text is not valid JSON"),
-        (false, true) => UnitEval::pass("response.text is valid JSON"),
-        (false, false) => UnitEval::fail("response.text is not valid JSON", evidence()),
-    }
-}
-
 fn eval_response_bytes(
     op: NumericOp,
     expected: u64,
@@ -348,7 +415,7 @@ fn eval_response_bytes(
 ) -> UnitEval {
     let actual: u64 = turns
         .iter()
-        .flat_map(|t| t.messages())
+        .flat_map(|t| t.assistant_messages())
         .fold(0u64, |acc, m| acc.saturating_add(m.text.len() as u64));
     eval_numeric(
         "response.bytes",
@@ -392,6 +459,16 @@ fn eval_reasoning_bytes(
     )
 }
 
+// More telemetry can only increase a cumulative value. Equality is still
+// attainable below the target, but never after an overrun.
+fn exceeded(actual: u64, op: NumericOp, expected: u64) -> bool {
+    match op {
+        NumericOp::Lt => actual >= expected,
+        NumericOp::Lte | NumericOp::Eq => actual > expected,
+        _ => false,
+    }
+}
+
 fn eval_optional_numeric_sum(
     field: &str,
     values: impl Iterator<Item = Option<u64>>,
@@ -415,9 +492,7 @@ fn eval_optional_numeric_sum(
         }
     }
 
-    // Even if some turns lack telemetry, an observed monotonic upper-bound violation
-    // (`lt` / `lte`) is already a proven Fail.
-    if observed_any && matches!(op, NumericOp::Lt | NumericOp::Lte) && !compare_numeric(sum, op, expected) {
+    if observed_any && exceeded(sum, op, expected) {
         return UnitEval::fail(
             format!("{field} = {sum} violated `{} {expected}`", op.as_str()),
             Vec::new(),
@@ -446,7 +521,9 @@ fn eval_usage_output_tokens(
 ) -> UnitEval {
     eval_optional_numeric_sum(
         "usage.output_tokens",
-        turns.iter().map(|t| t.usage().and_then(|u| u.output_tokens)),
+        turns
+            .iter()
+            .map(|t| t.usage().and_then(|u| u.output_tokens)),
         op,
         expected,
         turns,
@@ -479,9 +556,7 @@ fn eval_numeric(
     unit_incomplete: bool,
 ) -> UnitEval {
     let passed = compare_numeric(actual, op, expected);
-    // Monotonic upper bounds (`lt` / `lte`) that are already violated on partial
-    // telemetry are proven failures even when the stream subsequently breaks.
-    if !passed && matches!(op, NumericOp::Lt | NumericOp::Lte) {
+    if exceeded(actual, op, expected) {
         return UnitEval::fail(
             format!("{field} = {actual} violated `{} {expected}`", op.as_str()),
             Vec::new(),
@@ -526,8 +601,13 @@ fn eval_tool_name(
 
     let negated = rule.is_negated();
     let mut hits = Vec::new();
+    let mut missing_request = false;
     for turn in turns {
         for call in turn.tool_calls() {
+            if call.arguments.is_none() {
+                missing_request = true;
+                continue;
+            }
             let matched = match (rule, &compiled_re) {
                 (ToolNameRule::In { value, .. }, _) => value.iter().any(|v| v == call.name),
                 (ToolNameRule::Regex { .. }, Some(re)) => re.is_match(call.name),
@@ -555,6 +635,9 @@ fn eval_tool_name(
         }
     }
 
+    if missing_request && hits.is_empty() {
+        return UnitEval::error("tool result without an observed request");
+    }
     let desc = match rule {
         ToolNameRule::In { value, .. } => format!("in {value:?}"),
         ToolNameRule::Regex { value, .. } => format!("regex `{}`", truncate_chars(value, 64)),
@@ -600,6 +683,7 @@ where
     };
 
     let mut hits = Vec::new();
+    let mut missing_request = false;
     for turn in turns {
         for call in turn.tool_calls() {
             if let Some(target_tool) = tool_filter
@@ -608,20 +692,20 @@ where
                 continue;
             }
             let Some(val) = extract(&call) else {
+                missing_request |= field == "tool.args";
                 continue;
             };
             let text = format_json_value_text(val);
-            let excerpt = match (rule, &compiled_re) {
+            let range = match (rule, &compiled_re) {
                 (ToolTextRule::Contains { value, .. }, _) => {
-                    find_contains_excerpt(&text, value, needle_lower.as_deref())
+                    find_contains_range(&text, value, needle_lower.as_deref())
                 }
-                (ToolTextRule::Regex { .. }, Some(re)) => re
-                    .find(&text)
-                    .map(|m| snippet_around(&text, m.start(), m.end())),
+                (ToolTextRule::Regex { .. }, Some(re)) => re.find(&text).map(|m| m.range()),
                 _ => None,
             };
-            if let Some(excerpt) = excerpt {
+            if let Some(range) = range {
                 if hits.len() < MAX_EVIDENCE_ITEMS_PER_GRADER {
+                    let excerpt = snippet_around(&text, range.start, range.end);
                     hits.push(EvidenceItem {
                         session_id: turn.scope.session_id.clone(),
                         task_id: turn.scope.task_id.clone(),
@@ -642,6 +726,9 @@ where
         }
     }
 
+    if missing_request && hits.is_empty() {
+        return UnitEval::error("tool result without an observed request");
+    }
     let desc = match rule {
         ToolTextRule::Contains { value, .. } => {
             format!("contains `{}`", truncate_chars(value, 64))
@@ -659,46 +746,31 @@ fn finalize_match_outcome(
     turns: &[&TurnView<'_>],
     desc: String,
 ) -> UnitEval {
-    let matched = !hits.is_empty();
-    match (negated, matched) {
-        // Negated rule violated by captured evidence -> Fail even on incomplete stream!
+    match (negated, !hits.is_empty()) {
+        // Observed violations survive disconnects. Absence requires full coverage.
         (true, true) => UnitEval::fail(
             format!("{field} matched forbidden {desc} ({} hit(s))", hits.len()),
             hits,
         ),
-        // Negated rule did not match -> Fail-Closed Error if telemetry was incomplete.
-        (true, false) => {
-            if unit_incomplete {
-                UnitEval::error(incomplete_reason(turns))
-            } else {
-                UnitEval::pass(format!("{field} did not match forbidden {desc}"))
-            }
-        }
-        // Positive rule matched -> Fail-Closed Error if telemetry was incomplete.
-        (false, true) => {
-            if unit_incomplete {
-                UnitEval::error(incomplete_reason(turns))
-            } else {
-                UnitEval::pass(format!("{field} matched {desc}"))
-            }
-        }
-        // Positive rule not matched -> Error if cut short, else Fail.
+        _ if unit_incomplete => UnitEval::error(incomplete_reason(turns)),
+        (true, false) => UnitEval::pass(format!("{field} did not match forbidden {desc}")),
+        (false, true) => UnitEval::pass(format!("{field} matched {desc}")),
         (false, false) => {
-            if unit_incomplete {
-                UnitEval::error(incomplete_reason(turns))
-            } else {
-                UnitEval::fail(format!("{field} did not match required {desc}"), Vec::new())
-            }
+            UnitEval::fail(format!("{field} did not match required {desc}"), Vec::new())
         }
     }
 }
 
-fn find_contains_excerpt(text: &str, needle: &str, needle_lower: Option<&str>) -> Option<String> {
+fn find_contains_range(
+    text: &str,
+    needle: &str,
+    needle_lower: Option<&str>,
+) -> Option<Range<usize>> {
     if let Some(nl) = needle_lower {
         let lower = text.to_lowercase();
         let pos = lower.find(nl)?;
         if text.is_ascii() {
-            return Some(snippet_around(text, pos, pos + nl.len()));
+            return Some(pos..pos + nl.len());
         }
         // A lowercased scalar may change byte width or expand into several
         // scalars. Locate the matched span in the original evidence.
@@ -710,13 +782,13 @@ fn find_contains_excerpt(text: &str, needle: &str, needle_lower: Option<&str>) -
                 start.get_or_insert(i);
             }
             if offset >= pos + nl.len() {
-                return Some(snippet_around(text, start.unwrap_or(i), i + ch.len_utf8()));
+                return Some(start.unwrap_or(i)..i + ch.len_utf8());
             }
         }
-        Some(snippet_around(text, pos, pos + nl.len()))
+        Some(pos..pos + nl.len())
     } else {
         let pos = text.find(needle)?;
-        Some(snippet_around(text, pos, pos + needle.len()))
+        Some(pos..pos + needle.len())
     }
 }
 

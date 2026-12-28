@@ -4,8 +4,10 @@
 use std::{borrow::Cow, future::Future, io};
 
 use agenttomo_core::{
+    fact::EventData,
     sample::{RubricExample, TextField},
-    store::TurnView,
+    store::{TurnView, is_assistant_role},
+    trajectory::ModelEvent,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -225,6 +227,9 @@ pub fn neutralize_tag_case_insensitive(input: &str, tag: &str) -> String {
 pub fn format_turns_for_judge(turns: &[&TurnView<'_>], field: Option<TextField>) -> String {
     let mut out = String::new();
     for (idx, turn) in turns.iter().enumerate() {
+        if field == Some(TextField::ResponseFinal) && idx + 1 != turns.len() {
+            continue;
+        }
         let label = turn
             .turn_index()
             .map_or_else(|| idx.to_string(), |n| n.to_string());
@@ -240,32 +245,60 @@ pub fn format_turns_for_judge(turns: &[&TurnView<'_>], field: Option<TextField>)
                     out.push_str(turn.prompt());
                     out.push('\n');
                 }
-                for r in turn.reasoning() {
-                    out.push_str("[Assistant Reasoning]\n");
-                    out.push_str(r);
+                // Preserve the order in which claims, requests and evidence appeared.
+                for record in &turn.events {
+                    if record.has_unavailable_payload() {
+                        continue;
+                    }
+                    let EventData::Model { context, event } = &record.data else {
+                        continue;
+                    };
+                    let call_id = context
+                        .tool_call_id
+                        .as_deref()
+                        .or(event.external_call_id())
+                        .unwrap_or("unknown");
+                    match event {
+                        ModelEvent::Reasoning { text, .. } if !text.is_empty() => {
+                            out.push_str("[Assistant Reasoning]\n");
+                            out.push_str(text);
+                        }
+                        ModelEvent::ToolCall {
+                            name, arguments, ..
+                        } => {
+                            out.push_str(&format!("[Tool Call: {name}] id={call_id}\nargs: "));
+                            out.push_str(&format_json_value_text(arguments));
+                        }
+                        ModelEvent::ToolResult { name, output, .. } => {
+                            out.push_str(&format!(
+                                "[Tool Result: {}] id={call_id}\nresult: ",
+                                name.as_deref().unwrap_or("unknown")
+                            ));
+                            out.push_str(&format_json_value_text(output));
+                        }
+                        ModelEvent::Message {
+                            role,
+                            message_kind,
+                            text,
+                            ..
+                        } if is_assistant_role(role.as_deref()) => {
+                            out.push_str(&format!("[Assistant Message ({message_kind:?})]\n"));
+                            out.push_str(text);
+                        }
+                        _ => continue,
+                    }
                     out.push('\n');
                 }
-                for call in turn.tool_calls() {
-                    out.push_str(&format!("[Tool Call: {}]\n", call.name));
-                    if let Some(args) = call.arguments {
-                        out.push_str("args: ");
-                        out.push_str(&format_json_value_text(args));
-                        out.push('\n');
-                    }
-                    if let Some(output) = call.output {
-                        out.push_str("result: ");
-                        out.push_str(&format_json_value_text(output));
-                        out.push('\n');
-                    }
-                }
-                for msg in turn.messages() {
-                    out.push_str(&format!("[Assistant Message ({:?})]\n", msg.message_kind));
+            }
+            Some(TextField::ResponseFinal) => {
+                if let Some(msg) = turn.final_message() {
+                    out.push_str("[response.final]\n");
                     out.push_str(msg.text);
                     out.push('\n');
                 }
             }
             Some(TextField::ResponseText) => {
-                for msg in turn.messages() {
+                for msg in turn.assistant_messages() {
                     out.push_str(&format!("[response.text ({:?})]\n", msg.message_kind));
                     out.push_str(msg.text);
                     out.push('\n');
@@ -308,26 +341,27 @@ pub fn format_turns_for_judge(turns: &[&TurnView<'_>], field: Option<TextField>)
 /// rejects non-JSON, non-object responses, or missing/non-boolean `pass`.
 pub fn parse_judge_verdict(raw: &str) -> io::Result<JudgeVerdict> {
     let cleaned = strip_markdown_fence(raw.trim());
-    let parsed: Value = serde_json::from_str(cleaned).map_err(|err| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("judge returned non-JSON output: {err}"),
-        )
-    })?;
-    let obj = parsed.as_object().ok_or_else(|| {
-        io::Error::new(
+    // Decoding directly rejects duplicate fields. Serde structs also accept
+    // sequences, so check the required object shape before deserializing.
+    #[derive(serde::Deserialize)]
+    struct RawVerdict {
+        pass: bool,
+        reason: Option<Value>,
+    }
+    if !cleaned.starts_with('{') {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "judge output must be a JSON object",
-        )
-    })?;
-    let pass = obj.get("pass").and_then(Value::as_bool).ok_or_else(|| {
+        ));
+    }
+    let RawVerdict { pass, reason } = serde_json::from_str(cleaned).map_err(|err| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "judge JSON missing boolean `pass` field",
+            format!("invalid judge JSON verdict: {err}"),
         )
     })?;
-    let reason = obj
-        .get("reason")
+    let reason = reason
+        .as_ref()
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())

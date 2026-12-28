@@ -35,13 +35,34 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use rustls::{ClientConfig, pki_types::ServerName};
 use sse_parse::SseParser;
-use std::{fmt, io, sync::Arc, time::Duration};
+use std::{cell::RefCell, fmt, io, sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep, timeout};
 use tokio_rustls::TlsConnector;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 const DEFAULT_USER_AGENT: &str = "agenttomo-http/0.1";
+
+/// Only keep timing and status. Request URLs, headers and response bodies may contain secrets.
+pub(crate) struct ProbeAttempt {
+    pub result: Result<StatusCode, io::ErrorKind>,
+    pub latency_ms: u64,
+    pub retrying: bool,
+}
+
+tokio::task_local! {
+    static PROBE_ATTEMPTS: RefCell<Vec<ProbeAttempt>>;
+}
+
+/// Scope observation to one preflight probe, even with concurrent Dashboard requests.
+/// Only exchanges that actually retry contribute rows, including their final attempt.
+pub(crate) async fn observe_retries<T>(probe: impl Future<Output = T>) -> (T, Vec<ProbeAttempt>) {
+    PROBE_ATTEMPTS
+        .scope(RefCell::default(), async {
+            (probe.await, PROBE_ATTEMPTS.with(RefCell::take))
+        })
+        .await
+}
 
 /// The HTTP status remains available when a redirect is refused or an error
 /// response cannot be read. Retry decisions must not depend on display text.
@@ -511,10 +532,43 @@ impl HttpTransport {
 
         let mut attempt: u32 = 0;
         loop {
-            match self
+            let started = Instant::now();
+            let head = self
                 .send_head_once(&target, &request, deadline, post_send_retryable)
-                .await
-            {
+                .await;
+            let (result, retryable, retry_after) = match &head {
+                Ok((response, _)) => {
+                    let status = response.status();
+                    let hint = parse_retry_after(response.headers());
+                    (
+                        Ok(status),
+                        self.is_retryable_status(status, post_send_retryable, hint.is_some()),
+                        hint,
+                    )
+                }
+                Err((error, retryable)) => (Err(error.kind()), *retryable, None),
+            };
+            let wait = if retryable && attempt < max_retries {
+                self.compute_retry_delay(attempt, retry_after, deadline)
+            } else {
+                None
+            };
+            if attempt > 0 || wait.is_some() {
+                let _ = PROBE_ATTEMPTS.try_with(|log| {
+                    log.borrow_mut().push(ProbeAttempt {
+                        result,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        retrying: wait.is_some(),
+                    });
+                });
+            }
+            if let Some(wait) = wait {
+                drop(head);
+                sleep(wait).await;
+                attempt += 1;
+                continue;
+            }
+            return match head {
                 Ok((response, driver)) => {
                     if response.status().is_redirection() {
                         let status = response.status().as_u16();
@@ -523,35 +577,10 @@ impl HttpTransport {
                             format!("HTTP {status} redirect not followed"),
                         ));
                     }
-                    let retry_after = parse_retry_after(response.headers());
-                    if attempt < max_retries
-                        && self.is_retryable_status(
-                            response.status(),
-                            post_send_retryable,
-                            retry_after.is_some(),
-                        )
-                        && let Some(wait) = self.compute_retry_delay(attempt, retry_after, deadline)
-                    {
-                        drop(response);
-                        drop(driver);
-                        sleep(wait).await;
-                        attempt += 1;
-                        continue;
-                    }
-                    return Ok((response, driver));
+                    Ok((response, driver))
                 }
-                Err((error, retryable)) => {
-                    if retryable
-                        && attempt < max_retries
-                        && let Some(wait) = self.compute_retry_delay(attempt, None, deadline)
-                    {
-                        sleep(wait).await;
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(error);
-                }
-            }
+                Err((error, _)) => Err(error),
+            };
         }
     }
 

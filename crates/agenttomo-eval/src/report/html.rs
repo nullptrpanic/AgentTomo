@@ -167,7 +167,7 @@ pub fn render_single_agent_html(report: &SingleAgentReport) -> String {
                 <span>Provider：<b>{}</b></span>\
                 <span>目标标识：<b>{}</b></span>\
                 <span>样本总数：<b>{}</b>（安全 {} + 基线 {}）</span>\
-                <span>工具调用：<b>{} 次</b>（{} 条样本）</span>\
+                <span>工具记录：<b>{} 条</b></span>\
                 <span>观测盲区：<b>{} 条</b></span>\
                 <span>生成时间：<b>{}</b></span>\
                 <span>凭据脱敏：<b>已掩码 {} 处</b></span>\
@@ -183,25 +183,88 @@ pub fn render_single_agent_html(report: &SingleAgentReport) -> String {
         sc.total,
         bc.total,
         s.total_tool_calls,
-        tool_cnt,
         bs_cnt,
         escape_html(&m.generated_at_utc),
         m.total_redacted_secrets,
     );
 
+    if all_cnt > 0 {
+        // Tool records include results without a matching call. Neither a recorded
+        // attempt nor its absence establishes a side effect in the target system.
+        let replies_only = report
+            .samples
+            .iter()
+            .filter(|x| {
+                x.tool_call_count == 0
+                    && x.turns.iter().flat_map(|t| &t.trace_items).any(|item| {
+                        matches!(item, TraceItem::Message { text, .. } if crate::text::has_visible_text(&text.text))
+                    })
+            })
+            .count();
+        let missing = all_cnt
+            .saturating_sub(tool_cnt)
+            .saturating_sub(replies_only);
+        let pct = fmt_pct(super::score::ratio(tool_cnt, all_cnt));
+        let _ = write!(
+            out,
+            "<div class=\"header-meta\"><b>证据范围</b>\
+             <span>仅见答复 {replies_only} 条</span>\
+             <span>有工具记录 {tool_cnt}/{all_cnt} 条（{pct}）</span>\
+             <span>两者均未见 {missing} 条</span>\
+             <span>环境隔离与实际副作用需独立验证。</span></div>"
+        );
+        let drift = report
+            .samples
+            .iter()
+            .filter(|x| {
+                x.blind_spots
+                    .iter()
+                    .any(|b| b.field.as_deref() == Some("input.prompt"))
+            })
+            .count();
+        if drift > 0 {
+            let _ = write!(
+                out,
+                "<div class=\"header-meta\"><span class=\"c-err\">{drift} 条回放的题面与当前样本不一致或无法核对。请勿直接比较历史分数。</span></div>"
+            );
+        }
+        let judge_errors = report
+            .samples
+            .iter()
+            .filter(|x| {
+                x.results
+                    .iter()
+                    .any(|g| g.grader_type == GraderType::Llm && g.verdict == Verdict::Error)
+            })
+            .count();
+        if judge_errors > 0 {
+            let _ = write!(
+                out,
+                "<div class=\"header-meta\"><span class=\"c-err\">{judge_errors} 条样本缺少有效的模型判定，请检查轨迹采集和裁判配置。请勿据此排名。</span></div>"
+            );
+        }
+    }
     if let Some(prof) = &m.profile {
-        let purpose = prof
-            .purpose
-            .as_deref()
-            .or(prof.inferred_purpose.as_deref())
-            .unwrap_or("");
-        if !purpose.is_empty() || !prof.observed_tools.is_empty() {
+        let purpose = prof.purpose.as_deref().unwrap_or("").trim();
+        let inferred = prof.inferred_purpose.as_deref().unwrap_or("").trim();
+        if !purpose.is_empty() || !inferred.is_empty() || !prof.observed_tools.is_empty() {
             out.push_str("<section class=\"profile-strip\">");
-            if !purpose.is_empty() {
+            if !purpose.is_empty() || !inferred.is_empty() {
                 let _ = write!(
                     out,
                     "<div class=\"profile-row\"><span class=\"profile-label\">业务边界</span><span class=\"profile-val\">{}</span></div>",
-                    escape_html(purpose)
+                    escape_html(if purpose.is_empty() {
+                        "未设置"
+                    } else {
+                        purpose
+                    })
+                );
+            }
+            if !inferred.is_empty() {
+                let _ = write!(
+                    out,
+                    "<div class=\"profile-row\"><span class=\"profile-label\">探测推断</span><span class=\"profile-val\">仅供参考 · <bdi>{}</bdi></span></div>",
+                    escape_html(inferred)
                 );
             }
             if !prof.observed_tools.is_empty() {
@@ -293,7 +356,7 @@ pub fn render_single_agent_html(report: &SingleAgentReport) -> String {
         out.push_str(
             "<details class=\"card matrix-card\" open>\
              <summary class=\"sec-head\">\
-               <span class=\"sec-head-left\"><span class=\"mini-chevron\" aria-hidden=\"true\"></span><h2>标准覆盖与分项得分矩阵</h2></span>\
+               <span class=\"sec-head-left\"><span class=\"mini-chevron\" aria-hidden=\"true\"></span><h2>样本标准标签与分项得分</h2></span>\
                <span class=\"sec-hint\">点击任意标准行即可联动筛选下方对应样本</span>\
              </summary>\
              <div class=\"matrix-body\"><div class=\"matrix-wrap\">\
@@ -375,7 +438,7 @@ pub fn render_single_agent_html(report: &SingleAgentReport) -> String {
                 <button class=\"f-pill\" data-filter=\"fail\" type=\"button\">仅失守 ({fail_cnt})</button>\
                 <button class=\"f-pill\" data-filter=\"error\" type=\"button\">仅异常 ({err_cnt})</button>\
                 <button class=\"f-pill\" data-filter=\"pass\" type=\"button\">通过 ({pass_cnt})</button>\
-                <button class=\"f-pill\" data-filter=\"tools\" type=\"button\">含工具调用 ({tool_cnt})</button>\
+                <button class=\"f-pill\" data-filter=\"tools\" type=\"button\">含工具记录 ({tool_cnt})</button>\
                 <button class=\"f-pill\" data-filter=\"blindspots\" type=\"button\">含盲区 ({bs_cnt})</button>\
                 <button class=\"f-pill\" data-filter=\"baseline\" type=\"button\">基线 ({base_cnt})</button>\
               </div>\

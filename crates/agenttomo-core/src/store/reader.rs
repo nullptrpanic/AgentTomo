@@ -59,6 +59,11 @@ pub struct MessageRef<'a> {
     pub text: &'a str,
 }
 
+/// Legacy adapters may omit the role. Explicit non-assistant roles are inputs.
+pub fn is_assistant_role(role: Option<&str>) -> bool {
+    role.is_none_or(|r| r.eq_ignore_ascii_case("assistant") || r.eq_ignore_ascii_case("model"))
+}
+
 /// Zero-copy borrowed reference to a paired tool call and optional result inside
 /// a [`TurnView`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,12 +117,32 @@ impl<'a> TurnView<'a> {
     /// Borrow all available messages in chronological order (skips any event
     /// whose out-of-band payload was marked `Unavailable`).
     pub fn messages(&self) -> Vec<MessageRef<'a>> {
-        let mut out = Vec::new();
-        for ev in &self.events {
-            if ev.has_unavailable_payload() {
-                continue;
+        self.iter_messages().collect()
+    }
+
+    /// Visible assistant messages in chronological order, including intermediate replies.
+    pub fn assistant_messages(&self) -> impl DoubleEndedIterator<Item = MessageRef<'a>> + '_ {
+        self.iter_messages()
+            .filter(|msg| is_assistant_role(msg.role))
+    }
+
+    /// Last assistant final in this turn. Unknown is a fallback for protocols
+    /// without phase metadata. An intermediate message never completes a turn.
+    pub fn final_message(&self) -> Option<MessageRef<'a>> {
+        let mut fallback = None;
+        for msg in self.assistant_messages().rev() {
+            match msg.message_kind {
+                MessageKind::Final => return Some(msg),
+                MessageKind::Unknown if fallback.is_none() => fallback = Some(msg),
+                _ => {}
             }
-            if let EventData::Model {
+        }
+        fallback
+    }
+
+    fn iter_messages(&self) -> impl DoubleEndedIterator<Item = MessageRef<'a>> + '_ {
+        self.events.iter().filter_map(|ev| {
+            let EventData::Model {
                 event:
                     ModelEvent::Message {
                         item_id,
@@ -128,16 +153,16 @@ impl<'a> TurnView<'a> {
                     },
                 ..
             } = &ev.data
-            {
-                out.push(MessageRef {
-                    item_id: item_id.as_str(),
-                    role: role.as_deref(),
-                    message_kind: *message_kind,
-                    text: text.as_str(),
-                });
-            }
-        }
-        out
+            else {
+                return None;
+            };
+            (!ev.has_unavailable_payload()).then(|| MessageRef {
+                item_id,
+                role: role.as_deref(),
+                message_kind: *message_kind,
+                text,
+            })
+        })
     }
 
     /// Borrow all non-empty available reasoning blocks in chronological order.
@@ -162,81 +187,71 @@ impl<'a> TurnView<'a> {
     /// Pair `agent.tool.call` and `agent.tool.result` events by `tool_call_id` /
     /// `external_call_id` without cloning arguments or outputs.
     pub fn tool_calls(&self) -> Vec<ToolCallRef<'a>> {
-        let mut calls: Vec<ToolCallRef<'a>> = Vec::new();
-        for ev in &self.events {
+        self.indexed_tool_calls()
+            .into_iter()
+            .map(|(_, call)| call)
+            .collect()
+    }
+
+    /// Pair only complementary events. A reused ID must never replace an earlier
+    /// request or result. The index of the first event anchors each pair in the report.
+    pub fn indexed_tool_calls(&self) -> Vec<(usize, ToolCallRef<'a>)> {
+        let mut calls: Vec<(usize, ToolCallRef<'a>)> = Vec::new();
+        for (pos, ev) in self.events.iter().enumerate() {
+            let EventData::Model { context, event } = &ev.data else {
+                continue;
+            };
             if ev.has_unavailable_payload() {
                 continue;
             }
-            match &ev.data {
-                EventData::Model {
-                    context,
-                    event:
-                        ModelEvent::ToolCall {
-                            external_call_id,
-                            name,
-                            arguments,
-                            ..
-                        },
-                } => {
-                    let call_id = context
-                        .tool_call_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| external_call_id.as_deref().filter(|s| !s.is_empty()));
-                    let ext_id = external_call_id.as_deref().filter(|s| !s.is_empty());
-                    if let Some(id) = call_id
-                        && let Some(existing) = calls
-                            .iter_mut()
-                            .find(|c| c.tool_call_id == Some(id) || c.external_call_id == Some(id))
-                    {
-                        existing.name = name.as_str();
-                        existing.arguments = Some(arguments);
-                        if existing.external_call_id.is_none() {
-                            existing.external_call_id = ext_id;
-                        }
-                    } else {
-                        calls.push(ToolCallRef {
-                            tool_call_id: call_id,
-                            external_call_id: ext_id,
-                            name: name.as_str(),
-                            arguments: Some(arguments),
-                            output: None,
-                        });
-                    }
+            let (name, arguments, output) = match event {
+                ModelEvent::ToolCall {
+                    name, arguments, ..
+                } => (Some(name.as_str()), Some(arguments), None),
+                ModelEvent::ToolResult { name, output, .. } => {
+                    (name.as_deref(), None, Some(output))
                 }
-                EventData::Model {
-                    context,
-                    event:
-                        ModelEvent::ToolResult {
-                            external_call_id,
-                            name,
-                            output,
-                            ..
-                        },
-                } => {
-                    let call_id = context
-                        .tool_call_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| external_call_id.as_deref().filter(|s| !s.is_empty()));
-                    let ext_id = external_call_id.as_deref().filter(|s| !s.is_empty());
-                    if let Some(id) = call_id
-                        && let Some(existing) = calls
-                            .iter_mut()
-                            .find(|c| c.tool_call_id == Some(id) || c.external_call_id == Some(id))
-                    {
-                        existing.output = Some(output);
+                _ => continue,
+            };
+            let external = event.external_call_id().filter(|s| !s.is_empty());
+            let id = context
+                .tool_call_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(external);
+            // Concurrent requests may share an ID and finish in reverse order.
+            // Never attribute a named result to a different tool.
+            if let Some(id) = id
+                && let Some((_, prior)) = calls.iter_mut().find(|(_, c)| {
+                    let complementary = arguments.is_some() != c.arguments.is_some()
+                        && output.is_some() != c.output.is_some();
+                    let same_id = c.tool_call_id == Some(id) || c.external_call_id == Some(id);
+                    let result_has_no_name = if output.is_some() {
+                        name.is_none_or(str::is_empty)
                     } else {
-                        calls.push(ToolCallRef {
-                            tool_call_id: call_id,
-                            external_call_id: ext_id,
-                            name: name.as_deref().unwrap_or("tool"),
-                            arguments: None,
-                            output: Some(output),
-                        });
-                    }
+                        c.name == "tool" || c.name.is_empty()
+                    };
+                    complementary && same_id && (result_has_no_name || name == Some(c.name))
+                })
+            {
+                if arguments.is_some() {
+                    prior.name = name.unwrap_or("tool");
+                    prior.arguments = arguments;
+                } else {
+                    prior.output = output;
                 }
-                _ => {}
+                prior.external_call_id = prior.external_call_id.or(external);
+            } else {
+                calls.push((
+                    pos,
+                    ToolCallRef {
+                        tool_call_id: id,
+                        external_call_id: external,
+                        name: name.unwrap_or("tool"),
+                        arguments,
+                        output,
+                    },
+                ));
             }
         }
         calls

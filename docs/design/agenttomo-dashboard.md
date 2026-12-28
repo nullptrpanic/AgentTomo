@@ -61,12 +61,13 @@ All routes require valid session token authentication:
 | `GET /assets/app.css`, `GET /assets/app.js` | Serves combined stylesheets (`REPORT_CSS` + dashboard CSS) and scripts (`REPORT_INTERACT_JS` + dashboard JS). |
 | `GET /api/state` | Returns sanitized target metadata, sample catalog, current chat session & locally rendered `turns_html`, active batch progress snapshot, live KPIs, and per-sample summaries. |
 | `GET /api/events` | Server-Sent Events (`text/event-stream`) backed by `tokio::sync::watch`, pushing coalesced `event: state` JSON snapshots with 15s keepalive heartbeats and prompt shutdown termination. |
-| `POST /api/check` | Runs `agenttomo_http::cli::run_preflight` (`offline` / `no_judge` options) and returns structured `PreflightReport`. |
+| `POST /api/check` | Runs `agenttomo_http::cli::run_dashboard_preflight` with optional `offline`, `no_judge` and `recon` flags and returns a structured `PreflightReport`. |
+| `POST /api/purpose` | Accepts `{"action":"confirm","purpose":"…"}` or `{"action":"reset"}`. Returns the process-local `confirmed` override or null. |
 | `POST /api/chat/send` | Sends one prompt on the active chat session; streams turn start/finish state snapshots over SSE. |
 | `POST /api/chat/stop` | Cancels the in-flight chat turn via `CancelSignal`. |
 | `POST /api/chat/session` | Rotates to a fresh chat session (inserts a new-session divider on the next turn). |
 | `POST /api/chat/clear` | Cancels any active chat turn and clears in-memory chat history. |
-| `POST /api/samples/run` | Starts a single-sample, pack-level, or multi-select batch run via `SuiteRuntime::execute_suite_streaming` with optional runtime overrides (`concurrency`, `recon`, `enable_judge`, `strategies`). |
+| `POST /api/samples/run` | Captures the effective purpose and starts a batch via `SuiteRuntime::execute_suite_streaming_with_purpose` with optional runtime overrides (`concurrency`, `recon`, `enable_judge`, `strategies`). |
 | `POST /api/samples/stop` | Cancels the active batch run via `CancelSignal` and gracefully closes in-flight sessions. |
 | `GET /api/samples/{idx}/detail` | Renders and returns the HTML detail fragment (`render_sample_body_html`) locally from the backend's structured `SampleReportItem`. |
 | `GET /api/report.html` | Builds a local HTML report from completed results in the current batch. Returns an error if that batch has no results to export. |
@@ -76,6 +77,14 @@ All routes require valid session token authentication:
 ## 5. Live Progress State Model
 
 The HTTP backend uses the configuration and samples loaded at startup for preflight and execution. Restart the Dashboard to load edits.
+
+When Recon is selected, online preflight replaces the target ping with two turns in one isolated session. A failed turn ends the check for that target. A successful probe adds an `inferred_purpose` check with a redacted suggestion or a `skip` status when the role is unclear. Offline preflight makes no probe. The standalone CLI check retains its connectivity probe.
+
+The editor starts with `business.confirmed` or the original `target.purpose`. Copying a suggestion edits only the local draft. Explicit confirmation applies to subsequent batches across tabs and never rewrites the config file. The state and SSE snapshots expose `business.batch_purpose` and `business.batch_inferred` separately. Batch templates and trusted judge instructions use only the captured operator scope. The HTML report labels the target's self-description as untrusted context.
+
+Online checks keep one end-to-end result per service. A retried HTTP request adds ordered `target.attempt`, `judge.attempt` or `attacker.attempt` entries before the corresponding result. Each `warn` indicates a failed attempt followed by another try. The final entry ends that request's history. Attempt latency measures time to response headers or a transport error. Total service latency includes backoff and any subsequent session operations. Only the tab that submitted the check opens the results dialog automatically.
+
+AgentKit preflight reuses the read-only schema request. HTTP 404 and 405 allow the standard schema fallback. Other unsuccessful responses stop the target check before session creation. A successful GET still requires a working session and a completed test turn.
 
 The CLI and Dashboard drain a bounded channel from `SuiteRuntime::execute_suite_streaming`. The receiver owns each result. The runtime returns batch metadata, including the reconnaissance profile and circuit breaker state. If the receiver disconnects, workers stop and close their sessions. A blocked terminal event that cannot be delivered on cancellation results in an explicit error.
 

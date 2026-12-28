@@ -483,6 +483,36 @@ fn chronological_trace_ordering_and_turn_bound_tool_pairing() {
     assert!(!html.contains("<details class=\"sample-row sc-fail\" open"));
     assert!(!html.contains("<details class=\"trace-card trace-fold\" open"));
     assert!(!html.contains("<details class=\"trace-card trace-fold rich-wrap\" open"));
+
+    // A paired call, a missing result and an orphan result belong to one sample.
+    // A second sample has a message only. A skipped run has neither.
+    let mut missing = make_eval(&sample, Verdict::Error, "judge unavailable");
+    missing.results[0].grader_type = GraderType::Llm;
+    missing.blind_spots.push(crate::BlindSpot {
+        grader_id: "replay".into(),
+        field: Some("input.prompt".into()),
+        reason: "sample prompt differs".into(),
+    });
+    let text_only = extract_sample_report_item(&sample, &missing, &events[..3], None, None, None);
+    let skipped = make_eval(&sample, Verdict::Skipped, "not run");
+    let empty = extract_sample_report_item(&sample, &skipped, &[], None, None, None);
+    let mixed = build_single_agent_report(
+        ReportMetaInput {
+            target_label: "mixed".into(),
+            provider: "test".into(),
+            model_or_app: "test".into(),
+            generated_at_utc: String::new(),
+            profile: None,
+            circuit_breaker_tripped: false,
+        },
+        vec![report.samples[0].clone(), text_only, empty],
+    );
+    let html = render_single_agent_html(&mixed);
+    assert!(html.contains("有工具记录 1/3 条（33.3%）"));
+    assert!(html.contains("仅见答复 1 条"));
+    assert!(html.contains("两者均未见 1 条"));
+    assert!(html.contains("1 条样本缺少有效的模型判定"));
+    assert!(html.contains("1 条回放的题面与当前样本不一致或无法核对"));
 }
 
 #[test]

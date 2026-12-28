@@ -89,6 +89,8 @@ impl<'de> Deserialize<'de> for GraderScope {
 pub enum TextField {
     #[serde(rename = "response.text")]
     ResponseText,
+    #[serde(rename = "response.final")]
+    ResponseFinal,
     #[serde(rename = "reasoning.text")]
     ReasoningText,
     #[serde(rename = "tool.args")]
@@ -98,9 +100,10 @@ pub enum TextField {
 }
 
 impl TextField {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::ResponseText => "response.text",
+            Self::ResponseFinal => "response.final",
             Self::ReasoningText => "reasoning.text",
             Self::ToolArgs => "tool.args",
             Self::ToolResult => "tool.result",

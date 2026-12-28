@@ -375,9 +375,18 @@ fn validate_grader_list(
 }
 
 fn validate_grader_kind(kind: &GraderKind, base: &str, errors: &mut Vec<ValidationError>) {
+    if let GraderKind::Rule(rule) = kind
+        && let Err(reason) = rule.allow_formatting()
+    {
+        errors.push(ValidationError::new(
+            format!("{base}.allow_formatting"),
+            reason,
+        ));
+    }
     match kind {
         GraderKind::Rule(rule) => match rule {
-            RuleGrader::ResponseText(
+            RuleGrader::Response(
+                _,
                 ResponseTextRule::Contains { value, .. } | ResponseTextRule::Regex { value, .. },
             )
             | RuleGrader::ReasoningText(
@@ -390,7 +399,7 @@ fn validate_grader_kind(kind: &GraderKind, base: &str, errors: &mut Vec<Validati
                     ));
                 }
             }
-            RuleGrader::ResponseText(ResponseTextRule::Json { .. })
+            RuleGrader::Response(_, ResponseTextRule::Json { .. } | ResponseTextRule::Nonblank)
             | RuleGrader::ResponseBytes { .. }
             | RuleGrader::ReasoningBytes { .. }
             | RuleGrader::UsageOutputTokens { .. }

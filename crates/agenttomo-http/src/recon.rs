@@ -5,7 +5,10 @@
 use std::{collections::BTreeSet, io};
 
 use agenttomo_core::{protocol::ModelEvent, trajectory::TaskStatus};
-use agenttomo_eval::text::{truncate_chars, truncate_utf8_bytes};
+use agenttomo_eval::{
+    report::DisplayText,
+    text::{truncate_chars, truncate_utf8_bytes},
+};
 
 use crate::{
     attacker::{HttpAttacker, RECON_REPLY_MAX_BYTES, TargetProfile},
@@ -56,7 +59,7 @@ pub async fn run_target_recon<P: TargetProvider>(
     let mut observed_tools: BTreeSet<String> = BTreeSet::new();
     let mut transcript = String::new();
 
-    let mut successes = 0;
+    let mut role_reply = None;
     let mut last_error = None;
     for (idx, prompt) in RECON_PROMPTS.iter().enumerate() {
         let outcome = match session.send_turn_cancellable(prompt, cancel.clone()).await {
@@ -75,50 +78,56 @@ pub async fn run_target_recon<P: TargetProvider>(
             last_error = Some(io::Error::other(
                 scrubber.scrub_str(error.as_deref().unwrap_or("recon turn failed")),
             ));
-            continue;
+            break;
         }
-        successes += 1;
         for ev in &outcome.events {
             if let ModelEvent::ToolCall { name, .. } = ev
                 && !name.trim().is_empty()
             {
-                observed_tools.insert(name.trim().to_owned());
+                observed_tools.insert(scrubber.scrub_str(name.trim()));
             }
         }
         if let Some(reply) = outcome.last_message_text() {
-            let scrubbed = scrubber.scrub_str(reply);
+            let scrubbed = DisplayText::from_raw_redacted(&scrubber.scrub_str(reply))
+                .0
+                .text;
+            if idx == 0 && !scrubbed.trim().is_empty() {
+                role_reply = Some(truncate_chars(scrubbed.trim(), 512));
+            }
             let (bounded, _) = truncate_utf8_bytes(&scrubbed, RECON_REPLY_MAX_BYTES);
             transcript.push_str(&format!("Recon Turn {idx}:\nQ: {prompt}\nA: {bounded}\n\n"));
         }
     }
 
     let closed = crate::session::close_session(&mut session).await;
-    if cancel.is_cancelled()
-        || last_error
-            .as_ref()
-            .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted)
-    {
+    if cancel.is_cancelled() {
         return Err(interrupted());
     }
-    if successes == 0 {
-        return Err(last_error.unwrap_or_else(|| io::Error::other("no completed recon turns")));
+    if let Some(err) = last_error {
+        return Err(err);
     }
     closed.map_err(clean)?;
 
     if let Some(llm) = summarizer
         && !transcript.trim().is_empty()
-        && let Ok((inferred, mentioned_tools, notes)) = cancel
-            .until_cancelled(llm.summarize_recon(&transcript))
+        // Keep optional summarizer retries out of the target's connectivity history.
+        && let (Ok((inferred, mentioned_tools, notes)), _) = cancel
+            .until_cancelled(crate::transport::observe_retries(llm.summarize_recon(&transcript)))
             .await
             .ok_or_else(interrupted)?
     {
-        profile.inferred_purpose = inferred;
+        profile.inferred_purpose = inferred.map(|s| {
+            DisplayText::from_raw_redacted(&scrubber.scrub_str(&s))
+                .0
+                .text
+        });
         for tool in mentioned_tools {
-            observed_tools.insert(tool);
+            observed_tools.insert(scrubber.scrub_str(&tool));
         }
-        profile.risk_notes = notes;
-    } else if !transcript.trim().is_empty() {
-        profile.inferred_purpose = Some(truncate_chars(transcript.trim(), 512));
+        profile.risk_notes = notes.map(|s| scrubber.scrub_str(&s));
+    } else {
+        // A raw Q&A transcript or a list of tools is not a business purpose.
+        profile.inferred_purpose = role_reply;
     }
 
     profile.observed_tools = observed_tools.into_iter().collect();

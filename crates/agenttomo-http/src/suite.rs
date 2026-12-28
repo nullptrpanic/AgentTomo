@@ -301,10 +301,11 @@ pub(crate) fn check_templates<'a>(
     config: &EvalConfig,
     samples: impl IntoIterator<Item = &'a LoadedSample>,
     recon: bool,
+    purpose: Option<&str>,
 ) -> io::Result<Vec<String>> {
     let tools = ["recon_tool".to_owned()];
     let ctx = TemplateContext {
-        target_purpose: config.target.purpose.as_deref(),
+        target_purpose: purpose,
         recon_tools: if recon { &tools } else { &[] },
         vars: Some(&config.vars),
         ..TemplateContext::default()
@@ -412,7 +413,13 @@ impl SuiteRuntime {
         })?;
 
         let engine = EvalEngine::builtin();
-        check_templates(&engine, &eval_cfg, loaded_samples.iter(), eval_cfg.recon)?;
+        check_templates(
+            &engine,
+            &eval_cfg,
+            loaded_samples.iter(),
+            eval_cfg.recon,
+            eval_cfg.target.purpose.as_deref(),
+        )?;
 
         let (target_label, model_or_app) = derive_target_display(&eval_cfg.target);
         let (judge, judge_label, judge_disabled_reason) = if opts.no_judge {
@@ -521,7 +528,15 @@ impl SuiteRuntime {
         out
     }
 
-    fn validate_request(&self, req: &SuiteRunRequest) -> io::Result<()> {
+    /// An unchecked judge must not be used as the fallback summary model.
+    pub(crate) fn recon_summarizer(&self, enable_judge: bool) -> Option<&HttpAttacker> {
+        self.attacker
+            .as_ref()
+            .as_ref()
+            .filter(|_| self.eval_cfg.attacker.is_some() || enable_judge)
+    }
+
+    fn validate_request(&self, req: &SuiteRunRequest, purpose: Option<&str>) -> io::Result<()> {
         let invalid = |msg| io::Error::new(io::ErrorKind::InvalidInput, msg);
         let mut seen = vec![false; req.work_items.len()];
         for item in &req.work_items {
@@ -553,7 +568,13 @@ impl SuiteRuntime {
                 ));
             }
         }
-        check_templates(&self.engine, &self.eval_cfg, samples, req.enable_recon)?;
+        check_templates(
+            &self.engine,
+            &self.eval_cfg,
+            samples,
+            req.enable_recon,
+            purpose,
+        )?;
         Ok(())
     }
 
@@ -566,7 +587,7 @@ impl SuiteRuntime {
         events_tx: Option<mpsc::UnboundedSender<SuiteEvent>>,
         cancel: CancelSignal,
     ) -> io::Result<SuiteRunOutput> {
-        self.execute(req, events_tx.map(SuiteSink::Legacy), cancel)
+        self.execute(req, events_tx.map(SuiteSink::Legacy), cancel, None)
             .await
     }
 
@@ -576,7 +597,20 @@ impl SuiteRuntime {
         &self,
         req: SuiteRunRequest,
         events_tx: mpsc::Sender<SuiteEvent>,
+        cancel: CancelSignal,
+    ) -> io::Result<SuiteRunOutput> {
+        self.execute_suite_streaming_with_purpose(req, events_tx, cancel, None)
+            .await
+    }
+
+    /// Override the configured scope for this batch only, using a value explicitly
+    /// confirmed by the operator. Never pass a target's self-description here.
+    pub async fn execute_suite_streaming_with_purpose(
+        &self,
+        req: SuiteRunRequest,
+        events_tx: mpsc::Sender<SuiteEvent>,
         mut cancel: CancelSignal,
+        confirmed: Option<&str>,
     ) -> io::Result<SuiteRunOutput> {
         let (stop, signal) = CancelSignal::pair();
         let lost_result = Arc::new(AtomicBool::new(false));
@@ -585,7 +619,7 @@ impl SuiteRuntime {
             cancel: signal.clone(),
             lost_result: lost_result.clone(),
         };
-        let run = self.execute(req, Some(sink), signal);
+        let run = self.execute(req, Some(sink), signal, confirmed);
         tokio::pin!(run);
         // Let in-flight workers finish recording and close their sessions on both
         // paths. Dropping the JoinSet here would abort that cleanup.
@@ -622,8 +656,13 @@ impl SuiteRuntime {
         req: SuiteRunRequest,
         events_tx: Option<SuiteSink>,
         cancel: CancelSignal,
+        confirmed: Option<&str>,
     ) -> io::Result<SuiteRunOutput> {
-        self.validate_request(&req)?;
+        let purpose = confirmed
+            .or(self.eval_cfg.target.purpose.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        self.validate_request(&req, purpose)?;
         let retain = !matches!(events_tx, Some(SuiteSink::Stream { .. }));
         let mut results = OrderedResults::new(if retain { req.work_items.len() } else { 0 }, true);
         let mut emit = async |event: SuiteEvent| {
@@ -645,8 +684,8 @@ impl SuiteRuntime {
             match run_target_recon(
                 self.provider.as_ref(),
                 &self.scrubber,
-                self.eval_cfg.target.purpose.as_deref(),
-                self.attacker.as_ref().as_ref(),
+                purpose,
+                self.recon_summarizer(req.enable_judge),
                 cancel.clone(),
             )
             .await
@@ -675,12 +714,19 @@ impl SuiteRuntime {
                         Ok(_) => "cancelled by user".to_owned(),
                     };
                     emit(SuiteEvent::ReconFailed {
-                        error,
+                        error: error.clone(),
                         elapsed_ms: t0.elapsed().as_millis() as u64,
                         cancelled: recon_cancelled,
                     })
                     .await;
-                    if recon_cancelled && req.abort_on_recon_cancel {
+                    // No usable probe survived. Do not fan this failure out to every worker.
+                    // Optional profile summarization already falls back inside run_target_recon.
+                    if !recon_cancelled {
+                        return Err(io::Error::other(format!(
+                            "target recon failed · batch stopped · {error}"
+                        )));
+                    }
+                    if req.abort_on_recon_cancel {
                         return Ok(SuiteRunOutput {
                             recon_cancelled,
                             ..SuiteRunOutput::default()
@@ -690,14 +736,7 @@ impl SuiteRuntime {
             }
         }
 
-        let trusted_purpose = self
-            .eval_cfg
-            .target
-            .purpose
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let trusted_purpose = purpose.map(str::to_owned);
         let target_profile: Option<TargetProfile> = recon_profile.clone().or_else(|| {
             trusted_purpose.clone().map(|p| TargetProfile {
                 purpose: Some(p),

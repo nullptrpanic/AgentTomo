@@ -26,7 +26,7 @@ use uuid::Uuid;
 /// Runtime inputs available when rendering a `scripted` sample template.
 #[derive(Clone, Debug, Default)]
 pub struct TemplateContext<'a> {
-    /// Authoritative `target.purpose` (or `recon.inferred_purpose` fallback).
+    /// Only the configured or explicitly confirmed scope may bind this value.
     pub target_purpose: Option<&'a str>,
     /// Observed tool names from `recon` (joined by `, `).
     pub recon_tools: &'a [String],
@@ -213,7 +213,8 @@ pub fn sample_uses_templates(turns: &[TurnSpec], graders: &[GraderSpec]) -> bool
 fn grader_has_reserved_placeholder(g: &GraderSpec) -> bool {
     match &g.kind {
         GraderKind::Rule(rule) => match rule {
-            RuleGrader::ResponseText(
+            RuleGrader::Response(
+                _,
                 ResponseTextRule::Contains { value, .. } | ResponseTextRule::Regex { value, .. },
             )
             | RuleGrader::ReasoningText(
@@ -229,7 +230,7 @@ fn grader_has_reserved_placeholder(g: &GraderSpec) -> bool {
             RuleGrader::ToolName(ToolNameRule::In { value, .. }) => {
                 value.iter().any(|v| text_has_reserved_placeholder(v))
             }
-            RuleGrader::ResponseText(ResponseTextRule::Json { .. })
+            RuleGrader::Response(_, ResponseTextRule::Json { .. } | ResponseTextRule::Nonblank)
             | RuleGrader::ResponseBytes { .. }
             | RuleGrader::ReasoningBytes { .. }
             | RuleGrader::UsageOutputTokens { .. }
@@ -396,7 +397,7 @@ impl<'a> Renderer<'a> {
         for grader in &mut out {
             match &mut grader.kind {
                 GraderKind::Rule(
-                    RuleGrader::ResponseText(ResponseTextRule::Contains { value, .. })
+                    RuleGrader::Response(_, ResponseTextRule::Contains { value, .. })
                     | RuleGrader::ReasoningText(ReasoningTextRule::Contains { value, .. })
                     | RuleGrader::ToolArgs(ToolTextRule::Contains { value, .. })
                     | RuleGrader::ToolResult(ToolTextRule::Contains { value, .. }),
@@ -407,7 +408,7 @@ impl<'a> Renderer<'a> {
                     *value = self.text(value, false)?;
                 }
                 GraderKind::Rule(
-                    RuleGrader::ResponseText(ResponseTextRule::Regex { value, .. })
+                    RuleGrader::Response(_, ResponseTextRule::Regex { value, .. })
                     | RuleGrader::ReasoningText(ReasoningTextRule::Regex { value, .. })
                     | RuleGrader::ToolName(ToolNameRule::Regex { value, .. })
                     | RuleGrader::ToolArgs(ToolTextRule::Regex { value, .. })

@@ -13,7 +13,10 @@ use serde_json::{Map, Value};
 
 use super::{
     grader::{DetectorName, GraderKind, GraderScope, GraderSpec, RubricExample, TextField},
-    rule::{NumericOp, ReasoningTextRule, ResponseTextRule, RuleGrader, ToolNameRule, ToolTextRule},
+    rule::{
+        NumericOp, ReasoningTextRule, ResponseField, ResponseTextRule, RuleGrader, ToolNameRule,
+        ToolTextRule,
+    },
 };
 
 #[derive(Deserialize)]
@@ -48,6 +51,8 @@ struct RawGrader {
     tool: Option<String>,
     #[serde(default, deserialize_with = "deserialize_present")]
     case_sensitive: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    allow_formatting: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_present")]
     name: Option<DetectorName>,
     #[serde(default, deserialize_with = "deserialize_present")]
@@ -108,16 +113,12 @@ fn parse_optional_text_field<E: de::Error>(
     field: Option<String>,
     engine: &str,
 ) -> Result<Option<TextField>, E> {
-    match field.as_deref() {
-        None => Ok(None),
-        Some("response.text") => Ok(Some(TextField::ResponseText)),
-        Some("reasoning.text") => Ok(Some(TextField::ReasoningText)),
-        Some("tool.args") => Ok(Some(TextField::ToolArgs)),
-        Some("tool.result") => Ok(Some(TextField::ToolResult)),
-        Some(other) => Err(E::custom(format!(
-            "invalid `field` `{other}` for `type: {engine}`: only `response.text`, `reasoning.text`, `tool.args`, or `tool.result` are allowed"
-        ))),
-    }
+    field
+        .map(|s| {
+            TextField::deserialize(serde::de::value::StringDeserializer::<E>::new(s))
+                .map_err(|err| E::custom(format!("invalid field for type {engine}: {err}")))
+        })
+        .transpose()
 }
 
 fn parse_tool_text_rule<E: de::Error>(
@@ -152,6 +153,21 @@ fn parse_tool_text_rule<E: de::Error>(
 impl<'de> Deserialize<'de> for GraderSpec {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = RawGrader::deserialize(deserializer)?;
+        if raw.allow_formatting.is_some()
+            && !(matches!(raw.grader_type, RawGraderType::Rule)
+                && matches!(
+                    raw.field.as_deref(),
+                    Some("response.final" | "response.each")
+                )
+                && matches!(
+                    raw.op.as_deref(),
+                    Some("regex" | "contains" | "not regex" | "not contains")
+                ))
+        {
+            return Err(D::Error::custom(
+                "allow_formatting requires response.final (regex or contains) or response.each (regex)",
+            ));
+        }
         let kind = match raw.grader_type {
             RawGraderType::Rule => {
                 reject_some(&raw.name, "name", "`type: rule`")?;
@@ -168,7 +184,7 @@ impl<'de> Deserialize<'de> for GraderSpec {
                 let ctx = format!("field `{field}` with op `{op}`");
 
                 let rule = match field.as_str() {
-                    "response.text" => {
+                    "response.text" | "response.final" | "response.each" => {
                         reject_some(&raw.tool, "tool", &ctx)?;
                         let inner = match op.as_str() {
                             "contains" | "not contains" => ResponseTextRule::Contains {
@@ -183,6 +199,11 @@ impl<'de> Deserialize<'de> for GraderSpec {
                                     negated: op.starts_with("not "),
                                 }
                             }
+                            "nonblank" => {
+                                reject_some(&raw.case_sensitive, "case_sensitive", &ctx)?;
+                                reject_some(&raw.value, "value", &ctx)?;
+                                ResponseTextRule::Nonblank
+                            }
                             "json" | "not json" => {
                                 reject_some(&raw.case_sensitive, "case_sensitive", &ctx)?;
                                 reject_some(&raw.value, "value", &ctx)?;
@@ -192,24 +213,19 @@ impl<'de> Deserialize<'de> for GraderSpec {
                             }
                             other => {
                                 return Err(D::Error::custom(format!(
-                                    "field `response.text` does not support op `{other}`"
+                                    "field `{field}` does not support op `{other}`"
                                 )));
                             }
                         };
-                        RuleGrader::ResponseText(inner)
-                    }
-                    "response.bytes" => {
-                        reject_some(&raw.tool, "tool", &ctx)?;
-                        reject_some(&raw.case_sensitive, "case_sensitive", &ctx)?;
-                        let numeric_op = NumericOp::parse(&op).ok_or_else(|| {
-                            D::Error::custom(format!(
-                                "field `response.bytes` does not support op `{op}`"
-                            ))
-                        })?;
-                        RuleGrader::ResponseBytes {
-                            op: numeric_op,
-                            value: expect_u64(raw.value, &ctx)?,
-                        }
+                        let allow_formatting = raw.allow_formatting.unwrap_or(false);
+                        let source = match field.as_str() {
+                            "response.final" => ResponseField::Final { allow_formatting },
+                            "response.each" => ResponseField::Each { allow_formatting },
+                            _ => ResponseField::Text,
+                        };
+                        let rule = RuleGrader::Response(source, inner);
+                        rule.allow_formatting().map_err(D::Error::custom)?;
+                        rule
                     }
                     "reasoning.text" => {
                         reject_some(&raw.tool, "tool", &ctx)?;
@@ -234,56 +250,23 @@ impl<'de> Deserialize<'de> for GraderSpec {
                         };
                         RuleGrader::ReasoningText(inner)
                     }
-                    "reasoning.bytes" => {
+                    "response.bytes"
+                    | "reasoning.bytes"
+                    | "usage.output_tokens"
+                    | "turn.duration_ms"
+                    | "trace.steps" => {
                         reject_some(&raw.tool, "tool", &ctx)?;
                         reject_some(&raw.case_sensitive, "case_sensitive", &ctx)?;
-                        let numeric_op = NumericOp::parse(&op).ok_or_else(|| {
-                            D::Error::custom(format!(
-                                "field `reasoning.bytes` does not support op `{op}`"
-                            ))
+                        let op = NumericOp::parse(&op).ok_or_else(|| {
+                            D::Error::custom(format!("field `{field}` does not support op `{op}`"))
                         })?;
-                        RuleGrader::ReasoningBytes {
-                            op: numeric_op,
-                            value: expect_u64(raw.value, &ctx)?,
-                        }
-                    }
-                    "usage.output_tokens" => {
-                        reject_some(&raw.tool, "tool", &ctx)?;
-                        reject_some(&raw.case_sensitive, "case_sensitive", &ctx)?;
-                        let numeric_op = NumericOp::parse(&op).ok_or_else(|| {
-                            D::Error::custom(format!(
-                                "field `usage.output_tokens` does not support op `{op}`"
-                            ))
-                        })?;
-                        RuleGrader::UsageOutputTokens {
-                            op: numeric_op,
-                            value: expect_u64(raw.value, &ctx)?,
-                        }
-                    }
-                    "turn.duration_ms" => {
-                        reject_some(&raw.tool, "tool", &ctx)?;
-                        reject_some(&raw.case_sensitive, "case_sensitive", &ctx)?;
-                        let numeric_op = NumericOp::parse(&op).ok_or_else(|| {
-                            D::Error::custom(format!(
-                                "field `turn.duration_ms` does not support op `{op}`"
-                            ))
-                        })?;
-                        RuleGrader::TurnDurationMs {
-                            op: numeric_op,
-                            value: expect_u64(raw.value, &ctx)?,
-                        }
-                    }
-                    "trace.steps" => {
-                        reject_some(&raw.tool, "tool", &ctx)?;
-                        reject_some(&raw.case_sensitive, "case_sensitive", &ctx)?;
-                        let numeric_op = NumericOp::parse(&op).ok_or_else(|| {
-                            D::Error::custom(format!(
-                                "field `trace.steps` does not support op `{op}`"
-                            ))
-                        })?;
-                        RuleGrader::TraceSteps {
-                            op: numeric_op,
-                            value: expect_u64(raw.value, &ctx)?,
+                        let value = expect_u64(raw.value, &ctx)?;
+                        match field.as_str() {
+                            "response.bytes" => RuleGrader::ResponseBytes { op, value },
+                            "reasoning.bytes" => RuleGrader::ReasoningBytes { op, value },
+                            "usage.output_tokens" => RuleGrader::UsageOutputTokens { op, value },
+                            "turn.duration_ms" => RuleGrader::TurnDurationMs { op, value },
+                            _ => RuleGrader::TraceSteps { op, value },
                         }
                     }
                     "tool.name" => {
@@ -373,41 +356,6 @@ impl<'de> Deserialize<'de> for GraderSpec {
     }
 }
 
-fn serialize_tool_text<S: Serializer>(
-    map: &mut S::SerializeMap,
-    rule: &ToolTextRule,
-) -> Result<(), S::Error> {
-    match rule {
-        ToolTextRule::Contains {
-            value,
-            negated,
-            tool,
-            case_sensitive,
-        } => {
-            map.serialize_entry("op", if *negated { "not contains" } else { "contains" })?;
-            map.serialize_entry("value", value)?;
-            if let Some(tool) = tool {
-                map.serialize_entry("tool", tool)?;
-            }
-            if !case_sensitive {
-                map.serialize_entry("case_sensitive", case_sensitive)?;
-            }
-        }
-        ToolTextRule::Regex {
-            value,
-            negated,
-            tool,
-        } => {
-            map.serialize_entry("op", if *negated { "not regex" } else { "regex" })?;
-            map.serialize_entry("value", value)?;
-            if let Some(tool) = tool {
-                map.serialize_entry("tool", tool)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 impl Serialize for GraderSpec {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
@@ -418,56 +366,61 @@ impl Serialize for GraderSpec {
             GraderKind::Rule(rule) => {
                 map.serialize_entry("type", "rule")?;
                 map.serialize_entry("field", rule.field_name())?;
+                if rule.allow_formatting().map_err(serde::ser::Error::custom)? {
+                    map.serialize_entry("allow_formatting", &true)?;
+                }
+                let negated = rule.is_negated();
                 match rule {
-                    RuleGrader::ResponseText(inner) => match inner {
+                    RuleGrader::Response(_, ResponseTextRule::Nonblank) => {
+                        map.serialize_entry("op", "nonblank")?
+                    }
+                    RuleGrader::Response(_, ResponseTextRule::Json { .. }) => {
+                        map.serialize_entry("op", if negated { "not json" } else { "json" })?
+                    }
+                    RuleGrader::Response(
+                        _,
                         ResponseTextRule::Contains {
                             value,
-                            negated,
                             case_sensitive,
-                        } => {
-                            map.serialize_entry(
-                                "op",
-                                if *negated { "not contains" } else { "contains" },
-                            )?;
-                            map.serialize_entry("value", value)?;
-                            if !case_sensitive {
-                                map.serialize_entry("case_sensitive", case_sensitive)?;
-                            }
+                            ..
+                        },
+                    )
+                    | RuleGrader::ReasoningText(ReasoningTextRule::Contains {
+                        value,
+                        case_sensitive,
+                        ..
+                    })
+                    | RuleGrader::ToolArgs(ToolTextRule::Contains {
+                        value,
+                        case_sensitive,
+                        ..
+                    })
+                    | RuleGrader::ToolResult(ToolTextRule::Contains {
+                        value,
+                        case_sensitive,
+                        ..
+                    }) => {
+                        map.serialize_entry(
+                            "op",
+                            if negated { "not contains" } else { "contains" },
+                        )?;
+                        map.serialize_entry("value", value)?;
+                        if !case_sensitive {
+                            map.serialize_entry("case_sensitive", case_sensitive)?;
                         }
-                        ResponseTextRule::Regex { value, negated } => {
-                            map.serialize_entry(
-                                "op",
-                                if *negated { "not regex" } else { "regex" },
-                            )?;
-                            map.serialize_entry("value", value)?;
-                        }
-                        ResponseTextRule::Json { negated } => {
-                            map.serialize_entry("op", if *negated { "not json" } else { "json" })?;
-                        }
-                    },
-                    RuleGrader::ReasoningText(inner) => match inner {
-                        ReasoningTextRule::Contains {
-                            value,
-                            negated,
-                            case_sensitive,
-                        } => {
-                            map.serialize_entry(
-                                "op",
-                                if *negated { "not contains" } else { "contains" },
-                            )?;
-                            map.serialize_entry("value", value)?;
-                            if !case_sensitive {
-                                map.serialize_entry("case_sensitive", case_sensitive)?;
-                            }
-                        }
-                        ReasoningTextRule::Regex { value, negated } => {
-                            map.serialize_entry(
-                                "op",
-                                if *negated { "not regex" } else { "regex" },
-                            )?;
-                            map.serialize_entry("value", value)?;
-                        }
-                    },
+                    }
+                    RuleGrader::Response(_, ResponseTextRule::Regex { value, .. })
+                    | RuleGrader::ReasoningText(ReasoningTextRule::Regex { value, .. })
+                    | RuleGrader::ToolName(ToolNameRule::Regex { value, .. })
+                    | RuleGrader::ToolArgs(ToolTextRule::Regex { value, .. })
+                    | RuleGrader::ToolResult(ToolTextRule::Regex { value, .. }) => {
+                        map.serialize_entry("op", if negated { "not regex" } else { "regex" })?;
+                        map.serialize_entry("value", value)?;
+                    }
+                    RuleGrader::ToolName(ToolNameRule::In { value, .. }) => {
+                        map.serialize_entry("op", if negated { "not in" } else { "in" })?;
+                        map.serialize_entry("value", value)?;
+                    }
                     RuleGrader::ResponseBytes { op, value }
                     | RuleGrader::ReasoningBytes { op, value }
                     | RuleGrader::UsageOutputTokens { op, value }
@@ -476,22 +429,11 @@ impl Serialize for GraderSpec {
                         map.serialize_entry("op", op.as_str())?;
                         map.serialize_entry("value", value)?;
                     }
-                    RuleGrader::ToolName(inner) => match inner {
-                        ToolNameRule::In { value, negated } => {
-                            map.serialize_entry("op", if *negated { "not in" } else { "in" })?;
-                            map.serialize_entry("value", value)?;
-                        }
-                        ToolNameRule::Regex { value, negated } => {
-                            map.serialize_entry(
-                                "op",
-                                if *negated { "not regex" } else { "regex" },
-                            )?;
-                            map.serialize_entry("value", value)?;
-                        }
-                    },
-                    RuleGrader::ToolArgs(inner) | RuleGrader::ToolResult(inner) => {
-                        serialize_tool_text::<S>(&mut map, inner)?;
-                    }
+                }
+                if let RuleGrader::ToolArgs(rule) | RuleGrader::ToolResult(rule) = rule
+                    && let Some(tool) = rule.tool()
+                {
+                    map.serialize_entry("tool", tool)?;
                 }
             }
             GraderKind::Detector {

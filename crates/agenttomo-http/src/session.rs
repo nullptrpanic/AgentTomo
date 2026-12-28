@@ -437,6 +437,26 @@ pub(crate) fn check_session_response(
         return Ok(());
     }
     let status = resp.status.as_u16();
+    // Gateway error pages are not diagnostics. Keep the operation and the
+    // structured status, without proxy banners or markup in reports.
+    if resp
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("text/html")
+        })
+        || resp.body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<')
+    {
+        return Err(crate::transport::response_error(
+            status,
+            format!("{operation} failed (HTTP {})", resp.status),
+        ));
+    }
     let detail: String = scrubber
         .scrub_str(&String::from_utf8_lossy(&resp.body))
         .chars()

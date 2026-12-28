@@ -24,7 +24,8 @@ pub use loader::{
     load_sample_file, resolve_selectors,
 };
 pub use rule::{
-    NumericOp, ReasoningTextRule, ResponseTextRule, RuleGrader, ToolNameRule, ToolTextRule,
+    NumericOp, ReasoningTextRule, ResponseField, ResponseTextRule, RuleGrader, ToolNameRule,
+    ToolTextRule,
 };
 pub use validate::{
     ValidationError, is_kebab_case, resolve_effective_graders, validate_graders,

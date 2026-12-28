@@ -32,7 +32,45 @@
           <button type="button" class="btn btn-primary" id="btnExportHtml" disabled>⬇ 导出 HTML 报告</button>
         </div>
       </div>
-      <div id="checkStrip" class="check-strip hidden" aria-live="polite"></div>
+      <div id="checkStrip" class="check-strip hidden" aria-live="polite">
+        <strong id="checkSummary"></strong>
+        <span id="checkNote"></span>
+        <button type="button" class="ck-more" id="btnCheckDetails" aria-haspopup="dialog">查看详情</button>
+      </div>
+      <details id="purposePanel" class="purpose-panel hidden">
+        <summary>
+          <strong>业务边界</strong>
+          <span id="purposeSource" class="status-pill"></span>
+          <bdi id="purposeCurrent"></bdi>
+          <span class="purpose-toggle"></span>
+        </summary>
+        <div class="purpose-grid">
+          <div class="purpose-probe">
+            <div class="purpose-heading">
+              <strong>探测建议</strong><span>仅供参考</span>
+              <button type="button" class="btn btn-sm" id="btnProbePurpose">探测业务</button>
+            </div>
+            <div id="purposeSuggestion" dir="auto" aria-live="polite"></div>
+            <div class="purpose-bottom">
+              <span>目标自述可能有误，请核实职责和权限。</span>
+              <button type="button" class="btn btn-sm" id="btnUsePurpose" disabled>填入建议</button>
+            </div>
+          </div>
+          <div class="purpose-edit">
+            <div class="purpose-heading">
+              <label for="purposeDraft">评测使用的业务边界</label>
+              <span id="purposeStatus" role="status"></span>
+            </div>
+            <textarea rows="3" id="purposeDraft" maxlength="2048" dir="auto"
+              placeholder="例如，可查询订单状态和售后政策，无权修改订单或发起退款。"></textarea>
+            <div class="purpose-bottom">
+              <span>确认后从下一批生效，重启后恢复配置。</span>
+              <button type="button" class="btn btn-sm hidden" id="btnResetPurpose">恢复配置</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnConfirmPurpose" disabled>确认应用</button>
+            </div>
+          </div>
+        </div>
+      </details>
     </header>
 
     <!-- Notice Toast Banner -->
@@ -322,6 +360,20 @@
     </footer>
   </div>
 
+  <dialog id="checkDialog" aria-labelledby="checkTitle" aria-describedby="checkDescription">
+    <div class="ck-heading">
+      <span id="checkIcon" aria-hidden="true"></span>
+      <div>
+        <h2 id="checkTitle"></h2>
+        <div id="checkDescription"></div>
+      </div>
+    </div>
+    <div id="checkResults"></div>
+    <div class="ck-actions">
+      <button type="button" class="btn" id="btnCheckClose" autofocus>关闭</button>
+      <button type="button" class="btn btn-primary" id="btnRecheck">重新预检</button>
+    </div>
+  </dialog>
   <script src="/assets/app.js"></script>
 </body>
 </html>

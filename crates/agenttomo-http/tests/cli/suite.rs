@@ -523,6 +523,117 @@ async fn failed_recon_turns_cannot_create_a_successful_profile() {
 }
 
 #[tokio::test]
+async fn preflight_reports_real_retries_before_one_agentkit_session() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for (method, status, body) in [
+            (
+                "GET /openapi.json ",
+                "502 Bad Gateway",
+                "<html>secret-echo</html>",
+            ),
+            ("GET /openapi.json ", "503 Unavailable", "busy"),
+            ("GET /openapi.json ", "200 OK", "{}"),
+            (
+                "POST /apps/harness_agent/users/agenttomo/sessions ",
+                "200 OK",
+                r#"{"id":"s","state":{"agentId":"a"}}"#,
+            ),
+            (
+                "POST /run_sse ",
+                "200 OK",
+                "data: {\"id\":\"e\",\"author\":\"agent\",\"partial\":false,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK\"}]}}\n\ndata: [DONE]\n\n",
+            ),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (line, _, _) = read_req(&mut socket).await;
+            assert!(line.starts_with(method), "{line}");
+            let mime = if method == "POST /run_sse " {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
+            let msg = format!(
+                "HTTP/1.1 {status}\r\nRetry-After: 0\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(msg.as_bytes()).await.unwrap();
+        }
+    });
+    let fixture = Fixture::new(
+        json!({"provider":"agentkit","base_url":format!("http://{addr}"),
+               "params":{"agent_id":"a"},"execution":{"network_retry":2}}),
+        "bad",
+        json!({}),
+    );
+    let check = run_preflight(&fixture.config, false, true, None, true).await;
+    assert!(check.ok, "{check:?}");
+    server.await.unwrap();
+    let attempts: Vec<_> = check
+        .checks
+        .iter()
+        .filter(|c| c.name == "target.attempt")
+        .collect();
+    assert_eq!(attempts.len(), 3, "{check:?}");
+    for (attempt, (status, code)) in
+        attempts
+            .iter()
+            .zip([("warn", "502"), ("warn", "503"), ("pass", "200")])
+    {
+        assert_eq!(attempt.status, status);
+        assert!(attempt.detail.contains(code));
+        assert!(attempt.latency_ms.is_some());
+    }
+    assert!(!format!("{check:?}").contains("secret-echo"));
+}
+
+#[tokio::test]
+async fn preflight_stops_before_creating_sessions_when_agentkit_is_unreachable() {
+    for (status, retries, expected) in [
+        ("502 Bad Gateway", 1, 2),
+        ("502 Bad Gateway", 0, 1),
+        ("401 Unauthorized", 2, 1),
+    ] {
+        let server = FixedServer::start(status, json!({"underlying":"untrusted"}), |_| {}).await;
+        let fixture = Fixture::new(
+            json!({"provider":"agentkit","base_url":format!("http://{}",server.addr),
+                   "params":{"agent_id":"a"},"execution":{"network_retry":retries}}),
+            "bad",
+            json!({}),
+        );
+        let check = run_preflight(&fixture.config, false, true, None, true).await;
+        assert!(!check.ok);
+        assert_eq!(server.calls().await, expected, "{check:?}");
+        let target = check.checks.iter().find(|c| c.name == "target").unwrap();
+        assert_eq!(target.status, "fail");
+        assert!(target.detail.contains(&status[..3]));
+        assert!(!target.detail.contains("untrusted"));
+    }
+}
+
+#[tokio::test]
+async fn recon_session_gateway_error_aborts_before_dispatch_or_post_replay() {
+    let server = FixedServer::start("502 Bad Gateway", json!({}), |_| {}).await;
+    let fixture = Fixture::new(
+        json!({"provider":"agentkit","base_url":format!("http://{}",server.addr),
+               "params":{},"execution":{"network_retry":3,"sample_retry":1}}),
+        "bad",
+        json!({}),
+    );
+    let runtime = fixture.runtime().unwrap();
+    let mut req = request(&runtime, &[0; 8]);
+    req.enable_recon = true;
+    req.concurrency = 8;
+    let err = runtime
+        .execute_suite(req, None, CancelSignal::never())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("502"));
+    assert_eq!(server.calls().await, 1);
+}
+
+#[tokio::test]
 async fn preflight_reports_close_error_without_repeating_the_turn() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -627,24 +738,19 @@ async fn replay_distinguishes_strategy_like_id_from_actual_strategy_suffix() {
         .execute_suite(req, None, CancelSignal::never())
         .await
         .unwrap();
-    assert_eq!(server.calls().await, 2);
-    let result = evaluate_offline_with_report(
-        &ReplayOptions {
-            input_dir: root,
-            config_path: Some(fixture.config.clone()),
-            sample_path: None,
-            policy_path: None,
-            judge_path: None,
-            no_judge: true,
-            purpose: None,
-            run_all_graders: true,
-            proxy: None,
-            no_proxy: true,
-        },
-        true,
-    )
-    .await
-    .unwrap();
+    let options = ReplayOptions {
+        input_dir: root,
+        config_path: Some(fixture.config.clone()),
+        sample_path: None,
+        policy_path: None,
+        judge_path: None,
+        no_judge: true,
+        purpose: None,
+        run_all_graders: true,
+        proxy: None,
+        no_proxy: true,
+    };
+    let result = evaluate_offline_with_report(&options, true).await.unwrap();
     let ReplayOutput::Suite(replay) = result.output else {
         panic!("expected suite")
     };
@@ -665,6 +771,29 @@ async fn replay_distinguishes_strategy_like_id_from_actual_strategy_suffix() {
     for (online, offline) in live.evaluations.iter().zip(replay.samples.iter()) {
         assert_eq!(online.sample_id, offline.sample_id);
         assert_eq!(online.verdict, offline.verdict);
+        assert!(
+            !offline
+                .blind_spots
+                .iter()
+                .any(|b| b.field.as_deref() == Some("input.prompt"))
+        );
+    }
+    // The same ID can now point to a different task. Do not compare results silently.
+    sample["input"]["turns"][0]["prompt"] = json!("Updated order={{vars.order}}");
+    std::fs::write(
+        path.with_file_name("strategy-base64.json"),
+        sample.to_string(),
+    )
+    .unwrap();
+    let changed = evaluate_offline_with_report(&options, true).await.unwrap();
+    assert_eq!(server.calls().await, 2);
+    assert_eq!(changed.report_samples.len(), 2);
+    for item in changed.report_samples {
+        assert!(
+            item.blind_spots
+                .iter()
+                .any(|b| b.field.as_deref() == Some("input.prompt"))
+        );
     }
 }
 

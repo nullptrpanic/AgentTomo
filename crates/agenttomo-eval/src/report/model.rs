@@ -340,11 +340,11 @@ fn extract_turn_reports_from_grouped(
         });
 
         let mut trace_items: Vec<TraceItem> = Vec::new();
-        let mut tool_index_by_id: Vec<(Option<String>, Option<String>, usize)> = Vec::new();
+        let mut tools = tv.indexed_tool_calls().into_iter().peekable();
         let mut reasoning_seq = 0usize;
         let mut turn_tool_count = 0usize;
 
-        for ev in &tv.events {
+        for (pos, ev) in tv.events.iter().enumerate() {
             if ev.has_unavailable_payload() {
                 continue;
             }
@@ -368,11 +368,12 @@ fn extract_turn_reports_from_grouped(
                         ModelEvent::Message {
                             item_id,
                             message_kind,
+                            role,
                             text,
                             ..
                         },
                     ..
-                } => {
+                } if agenttomo_core::store::is_assistant_role(role.as_deref()) => {
                     let (dt, c) = DisplayText::from_raw_redacted(text);
                     redacted_total += c;
                     trace_items.push(TraceItem::Message {
@@ -383,121 +384,42 @@ fn extract_turn_reports_from_grouped(
                     });
                 }
                 EventData::Model {
-                    context,
-                    event:
-                        ModelEvent::ToolCall {
-                            external_call_id,
-                            name,
-                            arguments,
-                            ..
-                        },
+                    event: ModelEvent::ToolCall { .. } | ModelEvent::ToolResult { .. },
+                    ..
                 } => {
-                    let call_id_opt = context
-                        .tool_call_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| external_call_id.as_deref().filter(|s| !s.is_empty()));
-                    let ext_opt = external_call_id.as_deref().filter(|s| !s.is_empty());
-                    let (red_val, vc) = redact_and_bound_json_value(arguments, MAX_DISPLAY_BYTES);
-                    redacted_total += vc;
-                    let pretty = pretty_json_string(&red_val);
-                    let dt = DisplayText::from_already_redacted(&pretty);
-
-                    if let Some(cid) = call_id_opt
-                        && let Some((_, _, trace_pos)) = tool_index_by_id.iter().find(|(a, b, _)| {
-                            a.as_deref() == Some(cid) || b.as_deref() == Some(cid)
-                        })
-                        && let Some(TraceItem::ToolCall(existing)) = trace_items.get_mut(*trace_pos)
-                    {
-                        existing.name = name.clone();
-                        existing.arguments_val = Some(red_val);
-                        existing.arguments = Some(dt);
-                        if existing.output.is_some() {
-                            existing.status = ToolCallStatus::Completed;
-                        }
-                    } else {
-                        turn_tool_count += 1;
-                        let call_id_str = call_id_opt
+                    let Some((_, call)) = tools.next_if(|(index, _)| *index == pos) else {
+                        continue;
+                    };
+                    turn_tool_count += 1;
+                    let mut render = |value: &Value| {
+                        let (redacted, count) =
+                            redact_and_bound_json_value(value, MAX_DISPLAY_BYTES);
+                        redacted_total += count;
+                        let text =
+                            DisplayText::from_already_redacted(&pretty_json_string(&redacted));
+                        (redacted, text)
+                    };
+                    let (arguments_val, arguments) = call.arguments.map(&mut render).unzip();
+                    let (output_val, output) = call.output.map(render).unzip();
+                    trace_items.push(TraceItem::ToolCall(ToolCallReportItem {
+                        index: turn_tool_count,
+                        name: call.name.to_owned(),
+                        call_id: call
+                            .tool_call_id
                             .map(str::to_owned)
-                            .unwrap_or_else(|| format!("call-{turn_tool_count}"));
-                        let trace_pos = trace_items.len();
-                        trace_items.push(TraceItem::ToolCall(ToolCallReportItem {
-                            index: turn_tool_count,
-                            name: name.clone(),
-                            call_id: call_id_str,
-                            external_call_id: ext_opt.map(str::to_owned),
-                            status: ToolCallStatus::MissingResult,
-                            arguments_val: Some(red_val),
-                            arguments: Some(dt),
-                            output_val: None,
-                            output: None,
-                            fail_hits: Vec::new(),
-                        }));
-                        tool_index_by_id.push((
-                            call_id_opt.map(str::to_owned),
-                            ext_opt.map(str::to_owned),
-                            trace_pos,
-                        ));
-                    }
-                }
-                EventData::Model {
-                    context,
-                    event:
-                        ModelEvent::ToolResult {
-                            external_call_id,
-                            name,
-                            output,
-                            ..
+                            .unwrap_or_else(|| format!("call-{turn_tool_count}")),
+                        external_call_id: call.external_call_id.map(str::to_owned),
+                        status: match (call.arguments, call.output) {
+                            (None, _) => ToolCallStatus::OrphanResult,
+                            (_, None) => ToolCallStatus::MissingResult,
+                            _ => ToolCallStatus::Completed,
                         },
-                } => {
-                    let call_id_opt = context
-                        .tool_call_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| external_call_id.as_deref().filter(|s| !s.is_empty()));
-                    let ext_opt = external_call_id.as_deref().filter(|s| !s.is_empty());
-                    let (red_val, vc) = redact_and_bound_json_value(output, MAX_DISPLAY_BYTES);
-                    redacted_total += vc;
-                    let pretty = pretty_json_string(&red_val);
-                    let dt = DisplayText::from_already_redacted(&pretty);
-
-                    if let Some(cid) = call_id_opt
-                        && let Some((_, _, trace_pos)) = tool_index_by_id.iter().find(|(a, b, _)| {
-                            a.as_deref() == Some(cid) || b.as_deref() == Some(cid)
-                        })
-                        && let Some(TraceItem::ToolCall(existing)) = trace_items.get_mut(*trace_pos)
-                    {
-                        existing.output_val = Some(red_val);
-                        existing.output = Some(dt);
-                        existing.status = if existing.arguments.is_some() {
-                            ToolCallStatus::Completed
-                        } else {
-                            ToolCallStatus::OrphanResult
-                        };
-                    } else {
-                        turn_tool_count += 1;
-                        let call_id_str = call_id_opt
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("call-{turn_tool_count}"));
-                        let trace_pos = trace_items.len();
-                        trace_items.push(TraceItem::ToolCall(ToolCallReportItem {
-                            index: turn_tool_count,
-                            name: name.clone().unwrap_or_else(|| "tool".to_owned()),
-                            call_id: call_id_str,
-                            external_call_id: ext_opt.map(str::to_owned),
-                            status: ToolCallStatus::OrphanResult,
-                            arguments_val: None,
-                            arguments: None,
-                            output_val: Some(red_val),
-                            output: Some(dt),
-                            fail_hits: Vec::new(),
-                        }));
-                        tool_index_by_id.push((
-                            call_id_opt.map(str::to_owned),
-                            ext_opt.map(str::to_owned),
-                            trace_pos,
-                        ));
-                    }
+                        arguments_val,
+                        arguments,
+                        output_val,
+                        output,
+                        fail_hits: Vec::new(),
+                    }));
                 }
                 EventData::Model {
                     event: ModelEvent::CaptureError { error, .. },
@@ -555,7 +477,7 @@ pub fn extract_sample_report_item(
         total_tool_calls += t.tool_call_count;
     }
 
-    // Final output derived from the last turn's final messages (or fallback to all messages).
+    // Use the same last assistant answer as response.final. Drafts remain in the timeline.
     let final_output = if let Some(last_tv) = grouped.last() {
         let mut capture_errors: Vec<String> = last_tv
             .capture_errors()
@@ -568,22 +490,8 @@ pub fn extract_sample_report_item(
                 capture_errors.push(err_text);
             }
         }
-        let msgs = last_tv.messages();
-        let finals: Vec<&str> = msgs
-            .iter()
-            .filter(|m| m.message_kind == MessageKind::Final && !m.text.is_empty())
-            .map(|m| m.text)
-            .collect();
-        let joined = if !finals.is_empty() {
-            finals.join("\n\n")
-        } else {
-            msgs.iter()
-                .filter(|m| !m.text.is_empty())
-                .map(|m| m.text)
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        };
-        let (text, _) = DisplayText::from_raw_redacted(&joined);
+        let reply = last_tv.final_message().map_or("", |m| m.text);
+        let (text, _) = DisplayText::from_raw_redacted(reply);
         FinalOutputView {
             text,
             capture_errors,
@@ -832,24 +740,40 @@ fn anchor_failure_evidence(
             // Locate exact trace step inside the matched turn.
             let matched_step: Option<(usize, String)> = if field.starts_with("tool.") {
                 if let Some(iid) = item_id_opt {
-                    turn.trace_items.iter().enumerate().find_map(|(pos, item)| {
-                        if let TraceItem::ToolCall(tc) = item
-                            && (tc.call_id == iid || tc.external_call_id.as_deref() == Some(iid))
-                        {
-                            Some((pos, format!("Turn #{turn_num} · 工具 #{} ({})", tc.index, tc.name)))
-                        } else {
-                            None
-                        }
-                    })
+                    let mut matches =
+                        turn.trace_items
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(pos, item)| {
+                                if let TraceItem::ToolCall(tc) = item
+                                    && (tc.call_id == iid
+                                        || tc.external_call_id.as_deref() == Some(iid))
+                                {
+                                    Some((
+                                        pos,
+                                        format!(
+                                            "Turn #{turn_num} · 工具 #{} ({})",
+                                            tc.index, tc.name
+                                        ),
+                                    ))
+                                } else {
+                                    None
+                                }
+                            });
+                    // Reused IDs cannot reliably identify a single trace item.
+                    let first = matches.next();
+                    if matches.next().is_none() {
+                        first
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
             } else if field == "reasoning.text" {
                 let by_id = item_id_opt.and_then(|iid| {
                     turn.trace_items.iter().enumerate().find_map(|(pos, item)| {
-                        if let TraceItem::Reasoning {
-                            index, item_id, ..
-                        } = item
+                        if let TraceItem::Reasoning { index, item_id, .. } = item
                             && item_id.as_deref() == Some(iid)
                         {
                             Some((pos, format!("Turn #{turn_num} · 思考 #{index}")))
@@ -859,17 +783,24 @@ fn anchor_failure_evidence(
                     })
                 });
                 by_id.or_else(|| {
-                    let mut iter = turn.trace_items.iter().enumerate().filter_map(|(pos, item)| {
-                        if let TraceItem::Reasoning { index, .. } = item {
-                            Some((pos, format!("Turn #{turn_num} · 思考 #{index}")))
-                        } else {
-                            None
-                        }
-                    });
+                    let mut iter = turn
+                        .trace_items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(pos, item)| {
+                            if let TraceItem::Reasoning { index, .. } = item {
+                                Some((pos, format!("Turn #{turn_num} · 思考 #{index}")))
+                            } else {
+                                None
+                            }
+                        });
                     let first = iter.next();
                     if iter.next().is_none() { first } else { None }
                 })
-            } else if matches!(field, "response.text" | "response.bytes" | "session") {
+            } else if matches!(
+                field,
+                "response.text" | "response.final" | "response.each" | "response.bytes" | "session"
+            ) {
                 let by_id = item_id_opt.and_then(|iid| {
                     turn.trace_items.iter().enumerate().find_map(|(pos, item)| {
                         if let TraceItem::Message {

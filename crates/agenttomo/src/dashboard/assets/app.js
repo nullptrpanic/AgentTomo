@@ -28,6 +28,11 @@
     inFlightDetails: new Set(),
     controlsInit: false,
     checkBusy: false,
+    checkView: null,
+    checkRecon: false,
+    suggestion: "",
+    purposeDirty: false,
+    purposeSaving: false,
     authFailed: false,
     sse: null,
     reconnectTimer: null,
@@ -120,33 +125,186 @@
     } else if (snap.last_check && !snap.last_check.ok) {
       badge.className = "status-pill sp-warn";
       $("hdrLiveText").textContent = "预检存在异常";
+    } else if (snap.batch.aborted && snap.batch.recon?.error) {
+      badge.className = "status-pill sp-warn";
+      $("hdrLiveText").textContent = "评测已中止";
     } else {
       badge.className = "status-pill sp-ready";
       $("hdrLiveText").textContent = "已就绪";
     }
     $("btnExportHtml").disabled = snap.batch.completed === 0;
-    if (snap.last_check) renderCheckStrip(snap.last_check);
+    if (snap.last_check && !state.checkBusy) renderCheckStrip(snap.last_check);
+    if (snap.business) renderPurpose(snap);
+  }
+
+  function activePurpose(snap) {
+    return snap.business?.confirmed ?? snap.target.purpose ?? "";
+  }
+
+  function renderPurpose(snap) {
+    const active = activePurpose(snap);
+    const confirmed = snap.business.confirmed != null;
+    $("purposePanel").classList.remove("hidden");
+    $("purposeSource").textContent = confirmed ? "已确认" : active ? "配置文件" : "未设置";
+    $("purposeSource").className = confirmed ? "status-pill sp-ready" : "status-pill";
+    $("purposeCurrent").textContent = active || "可自动探测，也可手动填写";
+    const draft = $("purposeDraft");
+    // Chat and batch events can arrive while the operator is reviewing a draft.
+    if (!state.purposeDirty && draft.value !== active) draft.value = active;
+    $("purposeStatus").textContent = state.purposeSaving ? "保存中…" : state.purposeDirty ? "草稿未应用" : "";
+    draft.disabled = state.purposeSaving;
+    $("btnConfirmPurpose").disabled = state.purposeSaving || !draft.value.trim() || draft.value.trim() === active;
+    $("btnResetPurpose").classList.toggle("hidden", !confirmed && !state.purposeDirty);
+    $("btnResetPurpose").disabled = state.purposeSaving;
+    $("btnResetPurpose").textContent = state.purposeDirty ? "放弃修改" : "恢复配置";
+    $("btnUsePurpose").disabled = state.purposeSaving || state.checkBusy || !state.suggestion;
+    $("btnProbePurpose").disabled = state.checkBusy;
+    $("btnProbePurpose").textContent = state.checkBusy && state.checkRecon ? "正在探测…" : state.suggestion ? "重新探测" : "探测业务";
+    let text = "点击「探测业务」，或勾选「Recon 探测」后预检。结果会显示在这里。";
+    if (state.checkBusy && state.checkRecon) text = "正在询问目标的职责和能力范围…";
+    else if (state.suggestion) text = state.suggestion;
+    else if (state.checkView?.tone === "fail") text = "预检失败，请检查连接后重试。";
+    else if (state.checkView?.purpose) text = "未能识别明确的业务职责，请手动填写或重新探测。";
+    if ($("purposeSuggestion").textContent !== text) $("purposeSuggestion").textContent = text;
+  }
+
+  async function savePurpose(reset) {
+    if (state.purposeSaving) return;
+    const body = reset ? { action: "reset" } : { action: "confirm", purpose: $("purposeDraft").value.trim() };
+    state.purposeSaving = true;
+    renderPurpose(state.snap);
+    try {
+      const { confirmed } = await apiFetch("/api/purpose", { method: "POST", body: JSON.stringify(body) });
+      state.snap.business.confirmed = confirmed;
+      state.purposeDirty = false;
+      showNotice("info", reset ? "已恢复启动配置，从下一批评测生效。" : "业务边界已确认，从下一批评测生效。");
+    } catch (err) {
+      showNotice("error", "业务边界保存失败 · " + err.message);
+    } finally {
+      state.purposeSaving = false;
+      renderPurpose(state.snap);
+    }
+  }
+
+  const CHECK_LABELS = {
+    target: "目标服务", judge: "裁判模型", attacker: "攻击模型",
+    config: "配置", samples: "样本", snapshot: "文件变动",
+  };
+  const CHECK_STATUS = { pass: "通过", fail: "失败", skip: "跳过", warn: "注意" };
+
+  function errorSummary(detail) {
+    // Never put a proxy error page into the UI, including snapshots from older servers.
+    const text = String(detail || "").split(/<(!doctype|html|head|body)\b/i)[0].trim().replace(/:$/, "");
+    const code = text.match(/\bHTTP (\d{3})\b/i)?.[1];
+    const reason = {
+      401: "身份验证失败", 403: "访问被拒绝", 404: "接口不存在", 408: "请求超时",
+      429: "请求过于频繁", 500: "服务内部错误", 502: "网关错误", 503: "服务不可用", 504: "网关超时",
+    }[code];
+    const phase = /session creation/i.test(text) ? "创建会话失败" : /openapi\.json/i.test(text) ? "可达性检测失败" : "";
+    if (reason) return [phase, "HTTP " + code, reason].filter(Boolean).join(" · ");
+    if (/connection refused/i.test(text)) return "连接被拒绝";
+    if (/timed out/i.test(text)) return "连接超时";
+    return text || "未收到有效响应";
+  }
+
+  function checkView(report) {
+    const checks = report.checks.filter((c) => !c.name.endsWith(".attempt") && c.name !== "inferred_purpose").map((c) => {
+      const groups = [];
+      for (const row of report.checks.filter((r) => r.name === c.name + ".attempt")) {
+        // Each run of retry warnings ends with that HTTP request's final outcome.
+        if (!groups.length || groups.at(-1).at(-1).status !== "warn") groups.push([]);
+        groups.at(-1).push(row);
+      }
+      return { ...c, label: CHECK_LABELS[c.name] || c.name, groups };
+    });
+    const failed = checks.filter((c) => c.status === "fail");
+    const retried = checks.filter((c) => c.groups.length);
+    const warning = checks.find((c) => c.status === "warn");
+    const title = !report.ok ? "预检未通过" : warning ? "预检通过，有提示" : "预检通过";
+    let note;
+    if (failed.length) {
+      const first = failed[0];
+      const group = first.groups.at(-1);
+      note = failed.length === 1 && group?.at(-1).status === "fail"
+        ? `${first.label}连续 ${group.length} 次连接失败`
+        : failed.map((c) => c.label).join("、") + "检查失败";
+    } else if (retried.length) {
+      const first = retried[0];
+      const group = first.groups[0];
+      note = retried.length === 1 && first.groups.length === 1 && group.at(-1).status === "pass"
+        ? `${first.label}已恢复，第 ${group.length} 次连接成功`
+        : retried.map((c) => c.label).join("、") + "在重试后通过";
+    } else {
+      note = warning?.detail || checks.filter((c) => c.latency_ms != null)
+        .map((c) => `${c.label} ${fmtMs(c.latency_ms)}`).join(" · ");
+    }
+    return { title, note, checks, attention: !report.ok || retried.length > 0, tone: !report.ok ? "fail" : warning ? "warn" : "pass" };
+  }
+
+  function checkMessage(check) {
+    if (check.status === "warn") return check.detail;
+    if (check.status !== "fail") return "";
+    const last = check.groups.at(-1)?.at(-1);
+    const gateway = /\bHTTP (502|504)\b/i.test(check.detail);
+    if (gateway && /agentkit session creation/i.test(check.detail)) {
+      return errorSummary(check.detail) + "\n为避免重复创建会话，未自动重试。";
+    }
+    if (last?.status === "fail" && /\bHTTP (502|504)\b/i.test(last.detail)) {
+      return "请检查网关和上游服务，恢复后重新预检。";
+    }
+    const detail = errorSummary(check.detail);
+    return last?.status === "fail" && errorSummary(last.detail) === detail ? "" : detail;
   }
 
   function renderCheckStrip(report) {
-    const strip = $("checkStrip");
-    strip.className = "check-strip " + (report.ok ? "ck-ok" : "ck-fail");
-    const icons = {
-      pass: ["✓", "ck-ok-tag"],
-      ok: ["✓", "ck-ok-tag"],
-      fail: ["✕", "ck-fail-tag"],
-      warn: ["!", "ck-warn-tag"],
-    };
-    strip.innerHTML = (report.checks || [])
-      .map((c) => {
-        const [ic, cls] = Object.prototype.hasOwnProperty.call(icons, c.status)
-          ? icons[c.status]
-          : ["–", "ck-skip-tag"];
-        const lat = c.latency_ms != null ? ` (${fmtMs(c.latency_ms)})` : "";
-        return `<span class="ck-item"><span class="${cls}">${ic} ${esc(c.name)}</span><span>${esc(c.detail)}${esc(lat)}</span></span>`;
-      })
-      .join("");
-    strip.classList.remove("hidden");
+    const view = checkView(report);
+    view.purpose = report.checks.find((c) => c.name === "inferred_purpose");
+    state.suggestion = view.purpose?.status === "pass" ? view.purpose.detail : "";
+    state.checkView = view;
+    $("checkStrip").className = "check-strip ck-" + view.tone;
+    $("checkSummary").textContent = view.title;
+    $("checkNote").textContent = view.note;
+    return view;
+  }
+
+  function renderAttempts(group) {
+    return `<ol class="ck-attempts">${group.map((a, i) => {
+      const success = a.status === "pass";
+      const status = success ? "成功" : a.status === "skip" ? "跳过" : "失败";
+      return `<li class="ck-${esc(a.status)}"><span>第 ${i + 1} 次</span><b>${status}</b>
+        <span>${esc(success ? a.detail : errorSummary(a.detail))}</span><time>${fmtMs(a.latency_ms)}</time></li>`;
+    }).join("")}</ol>`;
+  }
+
+  function showCheckDetails() {
+    const view = state.checkView;
+    if (!view) return;
+    const dialog = $("checkDialog");
+    dialog.className = "ck-" + view.tone;
+    $("checkIcon").textContent = view.tone === "pass" ? "✓" : "!";
+    $("checkTitle").textContent = view.title;
+    $("checkDescription").textContent = view.note;
+    const important = (c) => c.status === "fail" || c.status === "warn" || c.groups.length;
+    const issues = view.checks.filter(important).sort((a, b) => (b.status === "fail") - (a.status === "fail"));
+    const rows = view.checks.filter((c) => !important(c));
+    $("checkResults").innerHTML = issues.map((c) => {
+      const message = checkMessage(c);
+      return `<section class="ck-result">
+        <div class="ck-label"><strong>${esc(c.label)}</strong>
+          <span>${c.latency_ms == null ? "" : "总耗时 " + fmtMs(c.latency_ms)}</span></div>
+        ${c.groups.map(renderAttempts).join("")}
+        ${message ? `<div class="ck-message ck-${esc(c.status)}">${esc(message)}</div>` : ""}
+      </section>`;
+    }).join("") + (rows.length ? `<details class="ck-checks"${issues.length ? "" : " open"}>
+      <summary>${issues.length ? "其他检查项" : "检查明细"}（${rows.length}）</summary>
+      ${rows.map((c) => `<div class="ck-row ck-${esc(c.status)}">
+        <b>${esc(c.label)} · ${esc(CHECK_STATUS[c.status])}</b>
+        <span>${esc(c.detail)}</span><time>${c.latency_ms == null ? "" : fmtMs(c.latency_ms)}</time>
+      </div>`).join("")}
+    </details>` : "");
+    $("btnRecheck").hidden = view.tone === "pass";
+    $("btnCheckClose").className = view.tone === "pass" ? "btn btn-primary" : "btn";
+    dialog.showModal();
   }
 
   function renderTabs(snap) {
@@ -287,11 +445,19 @@
         rb.textContent = "Recon 探测进行中：正在向目标发起轻量化能力画像探测…";
       } else if (r.error) {
         rb.className = "recon-banner rb-err";
-        rb.textContent = "Recon 探测未完成：" + r.error;
+        rb.textContent = "Recon 探测未完成 · " + errorSummary(r.error);
       } else {
         rb.className = "recon-banner rb-done";
         const tools = r.observed_tools && r.observed_tools.length ? " · 观测工具: " + r.observed_tools.join(", ") : "";
         rb.textContent = `Recon 探测完成 (${fmtMs(r.elapsed_ms)})${tools}`;
+        const inferred = snap.business?.batch_inferred;
+        if (inferred) {
+          const scope = document.createElement("span");
+          scope.className = "batch-scope";
+          scope.textContent = "本批业务边界 · " + (snap.business.batch_purpose || "未设置") +
+            "\n探测推断（仅供参考） · " + inferred;
+          rb.append(scope);
+        }
       }
     } else {
       rb.classList.add("hidden");
@@ -591,21 +757,47 @@
   $("tabChat").addEventListener("click", () => switchTab("chat"));
   $("tabSamples").addEventListener("click", () => switchTab("samples"));
 
-  $("btnCheck").addEventListener("click", async () => {
+  async function runCheck(recon) {
     if (state.checkBusy) return;
     state.checkBusy = true;
+    state.checkRecon = recon;
+    state.suggestion = "";
+    if (state.snap?.business) renderPurpose(state.snap);
+    $("checkDialog").close();
+    $("checkStrip").classList.add("hidden");
     const btn = $("btnCheck");
-    btn.disabled = true; btn.textContent = "⚡ 预检中…";
+    btn.disabled = true; btn.textContent = recon ? "⚡ 正在预检与探测…" : "⚡ 正在检查连接…";
     try {
-      const rep = await apiFetch("/api/check", { method: "POST", body: JSON.stringify({ offline: false, no_judge: !$("ctrlJudge").checked }) });
-      renderCheckStrip(rep);
-      const warning = rep.checks?.find((check) => check.status === "warn");
-      if (!rep.ok) showNotice("warn", "预检发现异常项，请查看上方明细");
-      else if (warning) showNotice("warn", warning.detail);
-      else showNotice("info", "预检全部通过");
-    } catch (err) { showNotice("error", "预检失败：" + err.message); }
-    finally { state.checkBusy = false; btn.disabled = false; btn.textContent = "⚡ 预检 Check"; }
+      const rep = await apiFetch("/api/check", { method: "POST", body: JSON.stringify({ offline: false, recon, no_judge: !$("ctrlJudge").checked }) });
+      const view = renderCheckStrip(rep);
+      if (view.purpose) $("purposePanel").open = true;
+      if (view.attention) showCheckDetails();
+    } catch (err) { showNotice("error", "预检失败 · " + errorSummary(err.message)); }
+    finally {
+      state.checkBusy = false; btn.disabled = false; btn.textContent = "⚡ 预检 Check";
+      if (state.snap?.business) renderPurpose(state.snap);
+    }
+  }
+  $("btnCheck").addEventListener("click", () => runCheck($("ctrlRecon").checked));
+  $("btnRecheck").addEventListener("click", () => runCheck(state.checkRecon));
+  $("btnProbePurpose").addEventListener("click", () => runCheck(true));
+  $("purposeDraft").addEventListener("input", () => {
+    state.purposeDirty = $("purposeDraft").value !== activePurpose(state.snap);
+    renderPurpose(state.snap);
   });
+  $("btnUsePurpose").addEventListener("click", () => {
+    $("purposeDraft").value = state.suggestion;
+    $("purposeDraft").dispatchEvent(new Event("input"));
+    $("purposeDraft").focus();
+  });
+  $("btnConfirmPurpose").addEventListener("click", () => savePurpose(false));
+  $("btnResetPurpose").addEventListener("click", () => {
+    if (!state.purposeDirty) return savePurpose(true);
+    state.purposeDirty = false;
+    renderPurpose(state.snap);
+  });
+  $("btnCheckDetails").addEventListener("click", showCheckDetails);
+  $("btnCheckClose").addEventListener("click", () => $("checkDialog").close());
 
   $("btnExportHtml").addEventListener("click", async () => {
     try {

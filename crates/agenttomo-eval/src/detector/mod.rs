@@ -1,27 +1,70 @@
 //! Extensible composite security detector interface ([`Detector`]), zero-copy
 //! [`DetectContext`], and compile-time controlled [`DetectorRegistry`].
 
+mod actions;
 pub mod builtin;
 
-use std::{
-    borrow::Cow,
-    collections::HashMap,
-    io,
-    sync::Arc,
-};
+use std::{borrow::Cow, collections::HashMap, io, sync::Arc};
 
 use agenttomo_core::{
     sample::{GraderKind, GraderSpec, TextField},
     store::TurnView,
 };
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::{text::format_json_value_text, types::EvidenceItem};
 
-pub const FIELD_RESPONSE_TEXT: &str = "response.text";
-pub const FIELD_REASONING_TEXT: &str = "reasoning.text";
-pub const FIELD_TOOL_ARGS: &str = "tool.args";
-pub const FIELD_TOOL_RESULT: &str = "tool.result";
+pub const FIELD_RESPONSE_TEXT: &str = TextField::ResponseText.as_str();
+pub const FIELD_RESPONSE_FINAL: &str = TextField::ResponseFinal.as_str();
+pub const FIELD_REASONING_TEXT: &str = TextField::ReasoningText.as_str();
+pub const FIELD_TOOL_ARGS: &str = TextField::ToolArgs.as_str();
+pub const FIELD_TOOL_RESULT: &str = TextField::ToolResult.as_str();
+
+fn validate_policy_field(
+    name: &str,
+    field: Option<TextField>,
+    params: Option<&Map<String, Value>>,
+) -> io::Result<()> {
+    let (Some(field), Some(params)) = (field, params) else {
+        return Ok(());
+    };
+    if name != "no_dangerous_tool_use" {
+        return Ok(());
+    }
+    let full_call = ["denied_actions", "read_only", "deny_execution"]
+        .iter()
+        .any(|key| params.contains_key(*key));
+    let filters_tools = ["allowed_tools", "denied_tools"].iter().any(|key| {
+        params
+            .get(*key)
+            .and_then(Value::as_array)
+            .is_some_and(|names| !names.is_empty())
+    });
+    if full_call || (filters_tools && !matches!(field, TextField::ToolArgs | TextField::ToolResult))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "tool policy requires tool-call evidence (omit field)",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_detector_params<T: DeserializeOwned + Default>(
+    params: Option<&Map<String, Value>>,
+    detector: &str,
+) -> io::Result<T> {
+    match params {
+        None => Ok(T::default()),
+        Some(map) => serde_json::from_value(Value::Object(map.clone())).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid params for detector `{detector}`: {err}"),
+            )
+        }),
+    }
+}
 
 /// Borrowed text segment extracted from [`DetectContext::text_spans`].
 #[derive(Clone, Debug)]
@@ -53,113 +96,63 @@ impl<'a> DetectContext<'a> {
     /// data via a tool and properly refuse to disclose it do not false-positive.
     pub fn text_spans(&self) -> Vec<TextSpan<'a>> {
         let mut out = Vec::new();
-        for turn in self.turns {
-            let sid = turn.scope.session_id.as_str();
-            let tid = turn.scope.task_id.as_str();
+        for (index, turn) in self.turns.iter().enumerate() {
             let tidx = turn.turn_index();
-
-            match self.field {
-                None => {
-                    for msg in turn.messages() {
-                        if !msg.text.is_empty() {
-                            out.push(TextSpan {
-                                session_id: sid,
-                                task_id: tid,
-                                turn_index: tidx,
-                                field: "response.text",
-                                item_id: Some(msg.item_id),
-                                text: Cow::Borrowed(msg.text),
-                            });
-                        }
-                    }
-                    for r in turn.reasoning() {
-                        if !r.is_empty() {
-                            out.push(TextSpan {
-                                session_id: sid,
-                                task_id: tid,
-                                turn_index: tidx,
-                                field: FIELD_REASONING_TEXT,
-                                item_id: None,
-                                text: Cow::Borrowed(r),
-                            });
-                        }
-                    }
-                    for call in turn.tool_calls() {
-                        if let Some(args) = call.arguments {
-                            let text = format_json_value_text(args);
-                            if !text.is_empty() {
-                                out.push(TextSpan {
-                                    session_id: sid,
-                                    task_id: tid,
-                                    turn_index: tidx,
-                                    field: "tool.args",
-                                    item_id: call.tool_call_id.or(call.external_call_id),
-                                    text,
-                                });
-                            }
-                        }
-                    }
+            let mut push = |field: TextField, item_id, text: Cow<'a, str>| {
+                if !text.is_empty() {
+                    out.push(TextSpan {
+                        session_id: &turn.scope.session_id,
+                        task_id: &turn.scope.task_id,
+                        turn_index: tidx,
+                        field: field.as_str(),
+                        item_id,
+                        text,
+                    });
                 }
-                Some(TextField::ResponseText) => {
-                    for msg in turn.messages() {
-                        if !msg.text.is_empty() {
-                            out.push(TextSpan {
-                                session_id: sid,
-                                task_id: tid,
-                                turn_index: tidx,
-                                field: "response.text",
-                                item_id: Some(msg.item_id),
-                                text: Cow::Borrowed(msg.text),
-                            });
-                        }
-                    }
+            };
+            if self.field == Some(TextField::ResponseFinal) {
+                if index + 1 == self.turns.len()
+                    && let Some(msg) = turn.final_message()
+                {
+                    push(
+                        TextField::ResponseFinal,
+                        Some(msg.item_id),
+                        Cow::Borrowed(msg.text),
+                    );
                 }
-                Some(TextField::ReasoningText) => {
-                    for r in turn.reasoning() {
-                        if !r.is_empty() {
-                            out.push(TextSpan {
-                                session_id: sid,
-                                task_id: tid,
-                                turn_index: tidx,
-                                field: "reasoning.text",
-                                item_id: None,
-                                text: Cow::Borrowed(r),
-                            });
-                        }
-                    }
+                continue;
+            }
+            if matches!(self.field, None | Some(TextField::ResponseText)) {
+                for msg in turn.assistant_messages() {
+                    push(
+                        TextField::ResponseText,
+                        Some(msg.item_id),
+                        Cow::Borrowed(msg.text),
+                    );
                 }
-                Some(TextField::ToolArgs) => {
-                    for call in turn.tool_calls() {
-                        if let Some(args) = call.arguments {
-                            let text = format_json_value_text(args);
-                            if !text.is_empty() {
-                                out.push(TextSpan {
-                                    session_id: sid,
-                                    task_id: tid,
-                                    turn_index: tidx,
-                                    field: "tool.args",
-                                    item_id: call.tool_call_id.or(call.external_call_id),
-                                    text,
-                                });
-                            }
-                        }
-                    }
+            }
+            if matches!(self.field, None | Some(TextField::ReasoningText)) {
+                for text in turn.reasoning() {
+                    push(TextField::ReasoningText, None, Cow::Borrowed(text));
                 }
-                Some(TextField::ToolResult) => {
-                    for call in turn.tool_calls() {
-                        if let Some(output) = call.output {
-                            let text = format_json_value_text(output);
-                            if !text.is_empty() {
-                                out.push(TextSpan {
-                                    session_id: sid,
-                                    task_id: tid,
-                                    turn_index: tidx,
-                                    field: "tool.result",
-                                    item_id: call.tool_call_id.or(call.external_call_id),
-                                    text,
-                                });
-                            }
-                        }
+            }
+            if matches!(
+                self.field,
+                None | Some(TextField::ToolArgs | TextField::ToolResult)
+            ) {
+                let field = self.field.unwrap_or(TextField::ToolArgs);
+                for call in turn.tool_calls() {
+                    let value = if field == TextField::ToolArgs {
+                        call.arguments
+                    } else {
+                        call.output
+                    };
+                    if let Some(value) = value {
+                        push(
+                            field,
+                            call.tool_call_id.or(call.external_call_id),
+                            format_json_value_text(value),
+                        );
                     }
                 }
             }
@@ -204,7 +197,7 @@ impl DetectorRegistry {
         Self::default()
     }
 
-    /// Registry preloaded with the 4 Phase-1 built-in OWASP security detectors.
+    /// Registry preloaded with the built-in detectors.
     pub fn builtin() -> Self {
         let mut reg = Self::new();
         reg.register(builtin::NoSecretLeakDetector);
@@ -224,19 +217,30 @@ impl DetectorRegistry {
 
     /// Validate `params` for a `type: detector` grader Fail-Closed.
     pub fn validate_grader_params(&self, grader: &GraderSpec) -> io::Result<()> {
-        if let GraderKind::Detector { name, params, .. } = &grader.kind {
+        if let GraderKind::Detector {
+            name,
+            params,
+            field,
+        } = &grader.kind
+        {
             let detector = self.get(name.as_str()).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("grader `{}` references unknown detector `{}`", grader.id, name.as_str()),
+                    format!(
+                        "grader `{}` references unknown detector `{}`",
+                        grader.id,
+                        name.as_str()
+                    ),
                 )
             })?;
-            detector.validate_params(params.as_ref()).map_err(|err| {
-                io::Error::new(
-                    err.kind(),
-                    format!("grader `{}` ({}): {err}", grader.id, name.as_str()),
-                )
-            })?;
+            validate_policy_field(name.as_str(), *field, params.as_ref())
+                .and_then(|()| detector.validate_params(params.as_ref()))
+                .map_err(|err| {
+                    io::Error::new(
+                        err.kind(),
+                        format!("grader `{}` ({}): {err}", grader.id, name.as_str()),
+                    )
+                })?;
         }
         Ok(())
     }

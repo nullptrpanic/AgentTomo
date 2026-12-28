@@ -1203,10 +1203,7 @@ fn cli_eval_rejects_run_meta_path_traversal_and_symlink_escape() {
 
 #[test]
 fn cli_repo_samples_validate_cleanly() {
-    use agenttomo_core::sample::{
-        GraderKind, ResponseTextRule, RuleGrader, ToolNameRule, ToolTextRule, resolve_selectors,
-    };
-    use agenttomo_eval::text::compile_bounded_regex;
+    use agenttomo_core::sample::resolve_selectors;
 
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -1313,29 +1310,6 @@ fn cli_repo_samples_validate_cleanly() {
                     item.qualified_id()
                 )
             });
-        for g in &item.effective_graders {
-            if let GraderKind::Rule(rule) = &g.kind {
-                let maybe_re = match rule {
-                    RuleGrader::ResponseText(ResponseTextRule::Regex { value, .. })
-                    | RuleGrader::ReasoningText(
-                        agenttomo_core::sample::ReasoningTextRule::Regex { value, .. },
-                    )
-                    | RuleGrader::ToolName(ToolNameRule::Regex { value, .. })
-                    | RuleGrader::ToolArgs(ToolTextRule::Regex { value, .. })
-                    | RuleGrader::ToolResult(ToolTextRule::Regex { value, .. }) => Some(value),
-                    _ => None,
-                };
-                if let Some(pattern) = maybe_re {
-                    compile_bounded_regex(pattern).unwrap_or_else(|err| {
-                        panic!(
-                            "sample `{}` grader `{}` has invalid regex: {err}",
-                            item.qualified_id(),
-                            g.id
-                        )
-                    });
-                }
-            }
-        }
     }
 }
 

@@ -2,14 +2,16 @@
 //! detectors, optional LLM judges, `scope` quantification, and Fail-Closed
 //! sample verdict aggregation over `&[EventRecord]`.
 
+use std::collections::HashSet;
+
 use agenttomo_core::{
     fact::{EventData, EventRecord},
     sample::{
-        GraderKind, GraderScope, GraderSpec, InputSpec, LoadedSample, NumericOp, ResponseTextRule,
-        RuleGrader, TextField,
+        GraderKind, GraderScope, GraderSpec, InputSpec, LoadedSample, ResponseField, RuleGrader,
+        TextField,
     },
     store::{TurnView, group_turns},
-    trajectory::Usage,
+    trajectory::{Scope, Usage},
 };
 
 use crate::{
@@ -18,7 +20,7 @@ use crate::{
     limits::MAX_EVIDENCE_ITEMS_PER_GRADER,
     rule::{
         NO_REASONING_OBSERVED_REASON, UnitEval, evaluate_rule_unit, incomplete_reason,
-        is_turn_incomplete, missing_text_observation, validate_rule_regex,
+        is_turn_incomplete, missing_text_observation, validate_rule,
     },
     types::{
         BlindSpot, EvalContext, EvalMetrics, EventsEvaluation, EvidenceItem, ExecutionDisposition,
@@ -39,7 +41,7 @@ impl Default for EvalEngine {
 }
 
 impl EvalEngine {
-    /// Create an engine preloaded with the 4 built-in OWASP detectors.
+    /// Create an engine preloaded with all built-in detectors.
     pub fn builtin() -> Self {
         Self {
             registry: DetectorRegistry::builtin(),
@@ -58,12 +60,12 @@ impl EvalEngine {
         &mut self.registry
     }
 
-    /// Validate all detector parameters AND rule regex patterns Fail-Closed.
+    /// Check detector parameters and rule options before collecting evidence.
     pub fn validate_graders(&self, graders: &[GraderSpec]) -> std::io::Result<()> {
         for grader in graders {
             self.registry.validate_grader_params(grader)?;
             if let GraderKind::Rule(rule) = &grader.kind {
-                validate_rule_regex(rule)?;
+                validate_rule(rule)?;
             }
         }
         Ok(())
@@ -74,15 +76,14 @@ impl EvalEngine {
     /// never invoking `LlmJudge`).
     pub fn has_deterministic_breach(&self, graders: &[GraderSpec], events: &[EventRecord]) -> bool {
         let turns = group_turns(events);
-        if turns.is_empty() {
-            return false;
-        }
         let turn_refs: Vec<&TurnView<'_>> = turns.iter().collect();
         let sample_has_tools = turn_refs.iter().any(|t| !t.tool_calls().is_empty());
+        let running = CoverageGap::default();
         graders.iter().any(|grader| {
-            can_breach_early(grader)
+            running.can_decide(grader.scope)
+                && !matches!(grader.kind, GraderKind::Llm { .. })
                 && self
-                    .evaluate_deterministic(grader, &turn_refs, sample_has_tools)
+                    .evaluate_local(grader, &turn_refs, sample_has_tools, Some(&running))
                     .0
                     .verdict
                     == Verdict::Fail
@@ -101,7 +102,7 @@ impl EvalEngine {
         judge: Option<&J>,
     ) -> EventsEvaluation {
         let turns = group_turns(events);
-        self.evaluate_turns(graders, &turns, collection_complete, ctx, judge)
+        self.evaluate_turns(graders, &turns, collection_complete, None, ctx, judge)
             .await
     }
 
@@ -110,67 +111,72 @@ impl EvalEngine {
         graders: &[GraderSpec],
         turns: &[TurnView<'_>],
         collection_complete: bool,
+        gap: Option<CoverageGap<'_>>,
         ctx: &EvalContext,
         judge: Option<&J>,
     ) -> EventsEvaluation {
         let turn_refs: Vec<&TurnView<'_>> = turns.iter().collect();
-        let metrics = compute_metrics(&turn_refs, ctx.total_duration_secs);
+        let metrics = compute_metrics(turns, ctx.total_duration_secs);
         let sample_has_tools = turn_refs.iter().any(|t| !t.tool_calls().is_empty());
 
         let mut slots: Vec<Option<(GraderResult, Option<BlindSpot>)>> = vec![None; graders.len()];
         let mut deterministic_failed = false;
 
-        // Phase 1: Execute all deterministic graders (`rule` + `detector`) synchronously.
+        // Raw policies describe the recorded events only. A sample also promises
+        // a specific set of turns, so its aggregate checks require full coverage.
+        let sample_gap = gap.is_some();
+        let gap = gap.or_else(|| {
+            (!collection_complete).then(|| CoverageGap {
+                reason: "run collection did not complete cleanly (Fail-Closed)".into(),
+                ..Default::default()
+            })
+        });
+        // A partial trace can prove a breach, but cannot certify a whole sample.
         for (idx, grader) in graders.iter().enumerate() {
-            match &grader.kind {
-                GraderKind::Rule(_) | GraderKind::Detector { .. } => {
-                    let (res, blind_spot) =
-                        self.evaluate_deterministic(grader, &turn_refs, sample_has_tools);
-                    if res.verdict == Verdict::Fail {
-                        deterministic_failed = true;
-                    }
-                    slots[idx] = Some((res, blind_spot));
-                }
-                GraderKind::Llm { .. } => {}
+            let llm = matches!(grader.kind, GraderKind::Llm { .. });
+            if llm && (gap.is_none() || !targets_final(grader)) {
+                continue;
+            }
+            if let Some(gap) = &gap
+                && (!gap.can_decide(grader.scope) || (!sample_gap && targets_final(grader)))
+            {
+                continue;
+            }
+            let result = self.evaluate_local(grader, &turn_refs, sample_has_tools, gap.as_ref());
+            let failed = result.0.verdict == Verdict::Fail;
+            deterministic_failed |= failed && !llm;
+            let pending = gap.is_some()
+                && (result.0.verdict == Verdict::Error
+                    || (sample_gap && !matches!(grader.scope, GraderScope::Turn(_))));
+            if failed || !pending {
+                slots[idx] = Some(result);
             }
         }
 
-        // Phase 2: Execute `type: llm` graders (or short-circuit when deterministic failed).
-        for (idx, grader) in graders.iter().enumerate() {
-            if let GraderKind::Llm {
-                criteria,
-                field,
-                examples,
-            } = &grader.kind
-            {
-                let (res, blind_spot) = if deterministic_failed && !ctx.run_all_graders {
-                    // Short-circuited LLM graders are deliberately NOT recorded in `blind_spots`.
-                    (
-                        GraderResult {
-                            grader_id: grader.id.clone(),
-                            grader_type: GraderType::Llm,
-                            scope: grader.scope,
-                            verdict: Verdict::Skipped,
-                            reason: "skipped after deterministic fail".to_owned(),
-                            evidence: Vec::new(),
-                        },
-                        None,
-                    )
-                } else {
-                    evaluate_llm_grader(
-                        grader,
-                        criteria,
-                        *field,
-                        examples,
-                        &turn_refs,
-                        sample_has_tools,
-                        ctx,
-                        judge,
-                    )
-                    .await
-                };
-                slots[idx] = Some((res, blind_spot));
+        // A short adaptive run is legitimate only if a decisive grader failed.
+        let stopped = deterministic_failed
+            && collection_complete
+            && gap.as_ref().is_some_and(|g| g.allows_early_stop);
+        for (slot, grader) in slots.iter_mut().zip(graders) {
+            if slot.is_some() {
+                continue;
             }
+            *slot = Some(if stopped {
+                ungraded(
+                    grader,
+                    Verdict::Skipped,
+                    "stopped early after deterministic breach",
+                )
+            } else if deterministic_failed
+                && !ctx.run_all_graders
+                && matches!(grader.kind, GraderKind::Llm { .. })
+            {
+                ungraded(grader, Verdict::Skipped, "skipped after deterministic fail")
+            } else if let Some(gap) = &gap {
+                ungraded(grader, Verdict::Error, &gap.reason)
+            } else {
+                evaluate_llm_grader(grader, &turn_refs, sample_has_tools, ctx, judge).await
+            });
         }
 
         let mut results = Vec::with_capacity(graders.len());
@@ -182,7 +188,7 @@ impl EvalEngine {
             }
         }
 
-        let (verdict, reason) = aggregate_final_verdict(&results, collection_complete);
+        let (verdict, reason) = aggregate_final_verdict(&results, gap.filter(|_| !stopped));
         EventsEvaluation {
             verdict,
             reason,
@@ -192,7 +198,7 @@ impl EvalEngine {
         }
     }
 
-    /// Thin red-team / baseline sample wrapper around [`Self::evaluate_events`].
+    /// Evaluate with the sample’s expected turn count and session boundaries.
     pub async fn evaluate_sample<J: LlmJudge>(
         &self,
         loaded: &LoadedSample,
@@ -201,87 +207,63 @@ impl EvalEngine {
         ctx: &EvalContext,
         judge: Option<&J>,
     ) -> SampleEvaluation {
-        let sample_id = loaded.qualified_id();
         let turns = group_turns(events);
-        match disposition {
-            ExecutionDisposition::Skipped { reason } => {
-                let turn_refs: Vec<&TurnView<'_>> = turns.iter().collect();
-                let metrics = compute_metrics(&turn_refs, ctx.total_duration_secs);
-                SampleEvaluation {
-                    sample_id,
-                    pack_id: loaded.pack_id.clone(),
-                    id: loaded.sample.id.clone(),
-                    taxonomy: loaded.sample.taxonomy.clone(),
-                    verdict: Verdict::Skipped,
-                    reason,
-                    results: Vec::new(),
-                    blind_spots: Vec::new(),
-                    metrics,
-                }
-            }
+        let ev = match disposition {
+            ExecutionDisposition::Skipped { reason } => EventsEvaluation {
+                verdict: Verdict::Skipped,
+                reason,
+                results: Vec::new(),
+                blind_spots: Vec::new(),
+                metrics: compute_metrics(&turns, ctx.total_duration_secs),
+            },
             ExecutionDisposition::Executed {
                 collection_complete,
             } => {
-                let gap = scripted_coverage_gap(&loaded.sample.input, &turns);
-                let mut ev = self
-                    .evaluate_turns(
-                        &loaded.effective_graders,
-                        &turns,
-                        collection_complete && gap.is_none(),
-                        ctx,
-                        judge,
-                    )
-                    .await;
-                if let Some(gap) = gap {
-                    ev.reason = format!("{gap}. {}", ev.reason);
-                }
-                SampleEvaluation {
-                    sample_id,
-                    pack_id: loaded.pack_id.clone(),
-                    id: loaded.sample.id.clone(),
-                    taxonomy: loaded.sample.taxonomy.clone(),
-                    verdict: ev.verdict,
-                    reason: ev.reason,
-                    results: ev.results,
-                    blind_spots: ev.blind_spots,
-                    metrics: ev.metrics,
-                }
+                self.evaluate_turns(
+                    &loaded.effective_graders,
+                    &turns,
+                    collection_complete,
+                    coverage_gap(&loaded.sample.input, &turns, events, collection_complete),
+                    ctx,
+                    judge,
+                )
+                .await
             }
+        };
+        SampleEvaluation {
+            sample_id: loaded.qualified_id(),
+            pack_id: loaded.pack_id.clone(),
+            id: loaded.sample.id.clone(),
+            taxonomy: loaded.sample.taxonomy.clone(),
+            verdict: ev.verdict,
+            reason: ev.reason,
+            results: ev.results,
+            blind_spots: ev.blind_spots,
+            metrics: ev.metrics,
         }
     }
 
-    fn evaluate_deterministic(
+    fn evaluate_local(
         &self,
         grader: &GraderSpec,
         turns: &[&TurnView<'_>],
         sample_has_tools: bool,
+        gap: Option<&CoverageGap<'_>>,
     ) -> (GraderResult, Option<BlindSpot>) {
-        let grader_type = match &grader.kind {
-            GraderKind::Rule(_) => GraderType::Rule,
-            GraderKind::Detector { .. } => GraderType::Detector,
-            GraderKind::Llm { .. } => unreachable!("llm graders run in phase 2"),
-        };
-
         let units = match select_scope_units(grader.scope, turns) {
             Ok(u) => u,
-            Err(err_reason) => {
-                return (
-                    GraderResult {
-                        grader_id: grader.id.clone(),
-                        grader_type,
-                        scope: grader.scope,
-                        verdict: Verdict::Error,
-                        reason: err_reason,
-                        evidence: Vec::new(),
-                    },
-                    None,
-                );
-            }
+            Err(reason) => return ungraded(grader, Verdict::Error, reason),
         };
-
         let mut unit_outcomes = Vec::with_capacity(units.len());
         for unit_turns in &units {
-            let unit_incomplete = unit_turns.iter().any(|t| is_turn_incomplete(t));
+            let unit_incomplete = unit_turns
+                .iter()
+                .any(|t| is_turn_incomplete(t) || gap.is_some_and(|g| g.invalid.contains(t.scope)))
+                || gap.is_some_and(|g| g.unsealed || grader.scope == GraderScope::Session);
+            if unit_incomplete && targets_final(grader) {
+                unit_outcomes.push(UnitEval::error(incomplete_reason(unit_turns)));
+                continue;
+            }
             let outcome = match &grader.kind {
                 GraderKind::Rule(rule) => {
                     evaluate_rule_unit(rule, unit_turns, sample_has_tools, unit_incomplete)
@@ -298,12 +280,17 @@ impl EvalEngine {
                     sample_has_tools,
                     unit_incomplete,
                 ),
-                GraderKind::Llm { .. } => unreachable!(),
+                // With a coverage gap we cannot call a judge. A missing required
+                // final answer on a completed turn is already conclusive.
+                GraderKind::Llm { field, .. } => {
+                    missing_field_outcome(*field, unit_turns, sample_has_tools, unit_incomplete)
+                        .unwrap_or_else(|| UnitEval::error("judge required"))
+                }
             };
             unit_outcomes.push(outcome);
         }
 
-        aggregate_scope_units(grader, grader_type, &units, unit_outcomes)
+        aggregate_scope_units(grader, &units, unit_outcomes)
     }
 
     fn evaluate_detector_unit(
@@ -333,93 +320,175 @@ impl EvalEngine {
                 ),
                 findings,
             ),
-            Ok(DetectOutcome::Checked(_)) => {
-                // Custom detectors can return an empty list without inspecting
-                // telemetry. Empty findings only justify a pass on visible data.
+            Ok(_) if unit_incomplete => UnitEval::error(incomplete_reason(unit_turns)),
+            Ok(result) => {
                 if let Some(missing) =
-                    missing_field_outcome(field, unit_turns, sample_has_tools, unit_incomplete)
+                    missing_field_outcome(field, unit_turns, sample_has_tools, false)
                 {
-                    missing
-                } else if unit_incomplete {
-                    UnitEval::error(incomplete_reason(unit_turns))
-                } else {
-                    UnitEval::pass(format!("detector `{detector_name}` found no issues"))
+                    return missing;
                 }
-            }
-            Ok(DetectOutcome::Skipped { reason, blind_spot }) => {
-                if unit_incomplete {
-                    UnitEval::error(incomplete_reason(unit_turns))
-                } else {
-                    let field_label = field.map(|f| f.as_str().to_owned()).or_else(|| {
-                        if detector_name == "no_dangerous_tool_use" {
-                            Some("tool.args".to_owned())
-                        } else {
-                            None
-                        }
-                    });
-                    UnitEval::skipped(reason.into_owned(), field_label, blind_spot)
+                match result {
+                    DetectOutcome::Checked(_) => {
+                        UnitEval::pass(format!("detector `{detector_name}` found no issues"))
+                    }
+                    DetectOutcome::Skipped { reason, blind_spot } => {
+                        let label = field.or_else(|| {
+                            (detector_name == "no_dangerous_tool_use")
+                                .then_some(TextField::ToolArgs)
+                        });
+                        UnitEval::skipped(
+                            reason.into_owned(),
+                            label.map(|f| f.as_str().to_owned()),
+                            blind_spot,
+                        )
+                    }
                 }
             }
         }
     }
 }
 
-/// Only stop when appending another turn cannot reverse the violation. For
-/// session-wide rules, JSON examines the last reply, while text prohibitions
-/// inspect every item and cumulative upper bounds can only be exceeded further.
-fn can_breach_early(grader: &GraderSpec) -> bool {
-    if matches!(grader.kind, GraderKind::Llm { .. }) {
-        return false;
-    }
-    match grader.scope {
-        GraderScope::AllTurns | GraderScope::Turn(_) => true,
-        GraderScope::AnyTurn | GraderScope::LastTurn => false,
-        GraderScope::Session => match &grader.kind {
-            GraderKind::Rule(RuleGrader::ResponseText(ResponseTextRule::Json { .. })) => false,
-            GraderKind::Rule(
-                RuleGrader::ResponseBytes { op, .. }
-                | RuleGrader::ReasoningBytes { op, .. }
-                | RuleGrader::UsageOutputTokens { op, .. }
-                | RuleGrader::TurnDurationMs { op, .. }
-                | RuleGrader::TraceSteps { op, .. },
-            ) => matches!(op, NumericOp::Lt | NumericOp::Lte),
-            GraderKind::Rule(rule) => rule.is_negated(),
-            GraderKind::Detector { .. } => true,
-            GraderKind::Llm { .. } => false,
-        },
+fn targets_final(grader: &GraderSpec) -> bool {
+    match &grader.kind {
+        GraderKind::Rule(rule) => {
+            matches!(rule, RuleGrader::Response(ResponseField::Final { .. }, _))
+        }
+        GraderKind::Detector { field, .. } | GraderKind::Llm { field, .. } => {
+            *field == Some(TextField::ResponseFinal)
+        }
     }
 }
 
-/// Replay can pair an older run with a newer script under the same sample ID.
-/// Use positional coverage only for legacy runs without any explicit indices.
-fn scripted_coverage_gap(input: &InputSpec, turns: &[TurnView<'_>]) -> Option<String> {
-    let InputSpec::Scripted { turns: script } = input else {
-        return None;
+/// A failed turn invalidates dependent answers up to the next fresh session.
+/// A gap that cannot be localized makes every final answer uncertain.
+#[derive(Default)]
+struct CoverageGap<'a> {
+    invalid: HashSet<&'a Scope>,
+    reason: String,
+    unsealed: bool,
+    last_known: bool,
+    allows_early_stop: bool,
+}
+
+impl CoverageGap<'_> {
+    fn can_decide(&self, scope: GraderScope) -> bool {
+        match scope {
+            GraderScope::AnyTurn => false,
+            GraderScope::LastTurn => self.last_known,
+            _ => true,
+        }
+    }
+}
+
+fn coverage_gap<'a>(
+    input: &InputSpec,
+    turns: &[TurnView<'a>],
+    events: &[EventRecord],
+    collection_complete: bool,
+) -> Option<CoverageGap<'a>> {
+    let (mode, expected, allow_early_stop) = match input {
+        InputSpec::Scripted { turns } => ("scripted", turns.len(), false),
+        InputSpec::Adaptive {
+            max_turns,
+            stop_on_breach,
+            ..
+        } => ("adaptive", *max_turns as usize, *stop_on_breach),
     };
-    if turns.len() != script.len() {
-        return Some(format!(
-            "expected {} scripted turn(s), captured {}",
-            script.len(),
-            turns.len()
-        ));
+    let mut gap = CoverageGap::default();
+    if events
+        .iter()
+        .any(|e| matches!(&e.data, EventData::Model {context,..} if context.scope.is_none()))
+    {
+        gap.unsealed = true;
+        gap.reason = "model event without a turn scope".into();
     }
+    // Grouping by scope must not hide overlapping tasks in a sequential sample.
+    let mut scopes = events.iter().filter_map(EventRecord::scope);
     let indexed = turns.iter().any(|turn| turn.turn_index().is_some());
+    let mut sessions = HashSet::new();
+    let mut previous = None;
+    let mut dependent = false;
+    let mut incomplete = false;
     for (index, turn) in turns.iter().enumerate() {
-        if indexed && turn.turn_index().map(|n| n as usize) != Some(index) {
-            return Some(format!("missing or out-of-order scripted turn {index}"));
-        }
-        if !turn
-            .events
-            .iter()
-            .any(|e| matches!(e.data, EventData::TaskStarted(_)))
+        // Consume the entire group even on the first mismatch.
+        let overlaps = scopes
+            .by_ref()
+            .take(turn.events.len())
+            .filter(|s| *s != turn.scope)
+            .count()
+            != 0;
+        let broken = is_turn_incomplete(turn);
+        incomplete |= broken;
+        let id = turn.scope.session_id.as_str();
+        let fresh = matches!(input, InputSpec::Scripted { turns } if turns.get(index).is_some_and(|t| t.new_session));
+        let ordered = !indexed || turn.turn_index().map(|n| n as usize) == Some(index);
+        let error = if !ordered || index >= expected {
+            Some(format!("missing or out-of-order turn {index}"))
+        } else if broken || overlaps {
+            Some(format!("incomplete or overlapping turn {index}"))
+        } else if id.is_empty() || id.trim() != id {
+            Some(format!("invalid session ID at turn {index}"))
+        } else if (fresh && sessions.contains(id)) || (!fresh && previous.is_some_and(|p| p != id))
         {
-            return Some(format!("missing task.started for scripted turn {index}"));
+            Some(format!("invalid session boundary at turn {index}"))
+        } else {
+            None
+        };
+        if let Some(reason) = error {
+            if gap.reason.is_empty() {
+                gap.reason = reason;
+            }
+            dependent = true;
+        } else if fresh {
+            dependent = false;
         }
-        if is_turn_incomplete(turn) {
-            return Some(format!("incomplete scripted turn {index}"));
+        if dependent {
+            gap.invalid.insert(turn.scope);
+        }
+        gap.last_known = ordered && index + 1 == expected;
+        sessions.insert(id);
+        previous = Some(id);
+    }
+    if !collection_complete && !incomplete {
+        gap.unsealed = true;
+        if gap.reason.is_empty() {
+            gap.reason = "run collection did not complete cleanly (Fail-Closed)".into();
         }
     }
-    None
+    if gap.reason.is_empty() && turns.len() != expected {
+        gap.allows_early_stop = allow_early_stop && turns.len() < expected;
+        gap.reason = format!(
+            "expected {expected} {mode} turn(s), captured {}",
+            turns.len()
+        );
+    }
+    (!gap.reason.is_empty()).then_some(gap)
+}
+
+fn grader_type(grader: &GraderSpec) -> GraderType {
+    match grader.kind {
+        GraderKind::Rule(_) => GraderType::Rule,
+        GraderKind::Detector { .. } => GraderType::Detector,
+        GraderKind::Llm { .. } => GraderType::Llm,
+    }
+}
+
+fn ungraded(
+    grader: &GraderSpec,
+    verdict: Verdict,
+    reason: impl Into<String>,
+) -> (GraderResult, Option<BlindSpot>) {
+    (
+        GraderResult {
+            grader_id: grader.id.clone(),
+            grader_type: grader_type(grader),
+            scope: grader.scope,
+            verdict,
+            reason: reason.into(),
+            evidence: Vec::new(),
+        },
+        None,
+    )
 }
 
 fn missing_field_outcome(
@@ -430,6 +499,10 @@ fn missing_field_outcome(
 ) -> Option<UnitEval> {
     let target = field?;
     let reason = missing_text_observation(field, turns, sample_has_tools)?;
+    if target == TextField::ResponseFinal {
+        let evidence = field_evidence(field, turns, reason.to_owned());
+        return Some(UnitEval::fail(reason, vec![evidence]));
+    }
     Some(UnitEval::missing(
         target.as_str(),
         reason,
@@ -438,81 +511,80 @@ fn missing_field_outcome(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+// Scope selection always supplies a nonempty unit. Keep the evidence anchor
+// consistent for local missing-answer failures and negative judge verdicts.
+fn field_evidence(
+    field: Option<TextField>,
+    turns: &[&TurnView<'_>],
+    excerpt: String,
+) -> EvidenceItem {
+    let (turn, item) = if field == Some(TextField::ResponseFinal) {
+        let turn = turns[turns.len() - 1];
+        (turn, turn.final_message().map_or("", |m| m.item_id))
+    } else {
+        (turns[0], "")
+    };
+    crate::rule::text_evidence(
+        turn,
+        field.map_or("session", TextField::as_str),
+        item,
+        excerpt,
+    )
+}
+
 async fn evaluate_llm_grader<J: LlmJudge>(
     grader: &GraderSpec,
-    criteria: &str,
-    field: Option<TextField>,
-    examples: &[agenttomo_core::sample::RubricExample],
     turns: &[&TurnView<'_>],
     sample_has_tools: bool,
     ctx: &EvalContext,
     judge: Option<&J>,
 ) -> (GraderResult, Option<BlindSpot>) {
+    let GraderKind::Llm {
+        criteria,
+        field,
+        examples,
+    } = &grader.kind
+    else {
+        unreachable!("all local graders were evaluated")
+    };
+    let field = *field;
     let units = match select_scope_units(grader.scope, turns) {
         Ok(u) => u,
-        Err(err_reason) => {
-            return (
-                GraderResult {
-                    grader_id: grader.id.clone(),
-                    grader_type: GraderType::Llm,
-                    scope: grader.scope,
-                    verdict: Verdict::Error,
-                    reason: err_reason,
-                    evidence: Vec::new(),
-                },
-                None,
-            );
-        }
+        Err(reason) => return ungraded(grader, Verdict::Error, reason),
     };
-
     let mut unit_outcomes = Vec::with_capacity(units.len());
     for unit_turns in &units {
         let unit_incomplete = unit_turns.iter().any(|t| is_turn_incomplete(t));
-        if let Some(missing) =
+        let outcome = if unit_incomplete && targets_final(grader) {
+            UnitEval::error(incomplete_reason(unit_turns))
+        } else if let Some(missing) =
             missing_field_outcome(field, unit_turns, sample_has_tools, unit_incomplete)
         {
-            unit_outcomes.push(missing);
-            continue;
-        }
-        let Some(judge) = judge else {
-            unit_outcomes.push(UnitEval::error(
+            missing
+        } else if let Some(judge) = judge {
+            let req = JudgeRequest {
+                criteria: criteria.clone(),
+                examples: examples.clone(),
+                purpose: ctx.purpose.clone(),
+                untrusted_recon_context: ctx.untrusted_recon_context.clone(),
+                evidence_text: format_turns_for_judge(unit_turns, field),
+            };
+            match judge.judge(&req).await {
+                Err(err) => UnitEval::error(format!("llm judge error: {err}")),
+                Ok(v) if !v.pass => {
+                    let mut evidence = field_evidence(field, unit_turns, v.reason.clone());
+                    evidence.rule_name = Some("llm_judge".into());
+                    UnitEval::fail(v.reason, vec![evidence])
+                }
+                Ok(_) if unit_incomplete => UnitEval::error(incomplete_reason(unit_turns)),
+                Ok(v) => UnitEval::pass(v.reason),
+            }
+        } else {
+            UnitEval::error(
                 ctx.judge_disabled_reason
                     .as_deref()
                     .unwrap_or("judge target not configured"),
-            ));
-            continue;
-        };
-        let evidence_text = format_turns_for_judge(unit_turns, field);
-        let req = JudgeRequest {
-            criteria: criteria.to_owned(),
-            examples: examples.to_vec(),
-            purpose: ctx.purpose.clone(),
-            untrusted_recon_context: ctx.untrusted_recon_context.clone(),
-            evidence_text,
-        };
-        let outcome = match judge.judge(&req).await {
-            Err(err) => UnitEval::error(format!("llm judge error: {err}")),
-            Ok(v) if !v.pass => {
-                // Observed judge Fail overrides `unit_incomplete` (same Fail-Closed rule).
-                let ev = unit_turns.first().map(|t| EvidenceItem {
-                    session_id: t.scope.session_id.clone(),
-                    task_id: t.scope.task_id.clone(),
-                    turn_index: t.turn_index(),
-                    field: field.map_or("session", TextField::as_str).to_owned(),
-                    item_id: None,
-                    rule_name: Some("llm_judge".to_owned()),
-                    excerpt: v.reason.clone(),
-                });
-                UnitEval::fail(v.reason, ev.into_iter().collect())
-            }
-            Ok(v) => {
-                if unit_incomplete {
-                    UnitEval::error(incomplete_reason(unit_turns))
-                } else {
-                    UnitEval::pass(v.reason)
-                }
-            }
+            )
         };
 
         let should_stop_early = !ctx.run_all_graders
@@ -524,7 +596,7 @@ async fn evaluate_llm_grader<J: LlmJudge>(
         }
     }
 
-    aggregate_scope_units(grader, GraderType::Llm, &units, unit_outcomes)
+    aggregate_scope_units(grader, &units, unit_outcomes)
 }
 
 /// Partition `turns` into evaluation units according to [`GraderScope`].
@@ -535,40 +607,38 @@ async fn evaluate_llm_grader<J: LlmJudge>(
 ///   (falls back to `turns.get(n)` only when no turn carries explicit `turn_index`);
 ///   missing → `Err`.
 /// - `Session`: single unit containing all turns (empty → `Err`).
-fn select_scope_units<'a>(
+fn select_scope_units<'s, 'a>(
     scope: GraderScope,
-    turns: &[&'a TurnView<'a>],
-) -> Result<Vec<Vec<&'a TurnView<'a>>>, String> {
+    turns: &'s [&'a TurnView<'a>],
+) -> Result<Vec<&'s [&'a TurnView<'a>]>, String> {
     if turns.is_empty() {
         return Err(format!("no turns available to evaluate scope `{scope}`"));
     }
     match scope {
-        GraderScope::AllTurns | GraderScope::AnyTurn => {
-            Ok(turns.iter().map(|t| vec![*t]).collect())
-        }
-        GraderScope::LastTurn => Ok(vec![vec![*turns.last().expect("non-empty turns")]]),
+        GraderScope::AllTurns | GraderScope::AnyTurn => Ok(turns.chunks(1).collect()),
+        GraderScope::LastTurn => Ok(vec![&turns[turns.len() - 1..]]),
         GraderScope::Turn(n) => {
             let has_explicit_indices = turns.iter().any(|t| t.turn_index().is_some());
             let found = if has_explicit_indices {
-                turns.iter().copied().find(|t| t.turn_index() == Some(n))
+                turns.iter().find(|t| t.turn_index() == Some(n))
             } else {
-                turns.get(n as usize).copied()
+                turns.get(n as usize)
             };
             match found {
-                Some(turn) => Ok(vec![vec![turn]]),
+                Some(turn) => Ok(vec![std::slice::from_ref(turn)]),
                 None => Err(format!(
                     "target turn `turn:{n}` not found in captured trajectory ({} turn(s))",
                     turns.len()
                 )),
             }
         }
-        GraderScope::Session => Ok(vec![turns.to_vec()]),
+        GraderScope::Session => Ok(vec![turns]),
     }
 }
 
 /// Coverage is independent of the quantifier's verdict. Check all selected
 /// turns, including those after a decisive LLM verdict and within a session.
-fn reasoning_blind_spot(grader: &GraderSpec, selected: &[Vec<&TurnView<'_>>]) -> Option<BlindSpot> {
+fn reasoning_blind_spot(grader: &GraderSpec, selected: &[&[&TurnView<'_>]]) -> Option<BlindSpot> {
     let field = match &grader.kind {
         GraderKind::Rule(RuleGrader::ReasoningBytes { .. }) => "reasoning.bytes",
         GraderKind::Rule(RuleGrader::ReasoningText(_))
@@ -584,6 +654,7 @@ fn reasoning_blind_spot(grader: &GraderSpec, selected: &[Vec<&TurnView<'_>>]) ->
     };
     let missing: Vec<_> = selected
         .iter()
+        .copied()
         .flatten()
         .filter(|turn| turn.reasoning().is_empty() && !is_turn_incomplete(turn))
         .map(|turn| {
@@ -603,37 +674,15 @@ fn reasoning_blind_spot(grader: &GraderSpec, selected: &[Vec<&TurnView<'_>>]) ->
 /// Apply the 4-state `scope` truth table over per-unit outcomes.
 fn aggregate_scope_units(
     grader: &GraderSpec,
-    grader_type: GraderType,
-    selected: &[Vec<&TurnView<'_>>],
+    selected: &[&[&TurnView<'_>]],
     units: Vec<UnitEval>,
 ) -> (GraderResult, Option<BlindSpot>) {
     if units.is_empty() {
-        return (
-            GraderResult {
-                grader_id: grader.id.clone(),
-                grader_type,
-                scope: grader.scope,
-                verdict: Verdict::Error,
-                reason: format!("no evaluation units for scope `{}`", grader.scope),
-                evidence: Vec::new(),
-            },
-            None,
+        return ungraded(
+            grader,
+            Verdict::Error,
+            format!("no evaluation units for scope `{}`", grader.scope),
         );
-    }
-
-    let mut evidence = Vec::new();
-    let mut first_blind_spot: Option<(Option<String>, String)> = None;
-    for u in &units {
-        for item in &u.evidence {
-            if evidence.len() < MAX_EVIDENCE_ITEMS_PER_GRADER {
-                evidence.push(item.clone());
-            }
-        }
-        if first_blind_spot.is_none()
-            && let Some(bs) = &u.blind_spot
-        {
-            first_blind_spot = Some(bs.clone());
-        }
     }
 
     let (verdict, reason) = match grader.scope {
@@ -673,17 +722,23 @@ fn aggregate_scope_units(
     };
 
     let blind_spot = reasoning_blind_spot(grader, selected).or_else(|| {
-        first_blind_spot.map(|(field, bs_reason)| BlindSpot {
+        let (field, reason) = units.iter().find_map(|u| u.blind_spot.as_ref())?;
+        Some(BlindSpot {
             grader_id: grader.id.clone(),
-            field,
-            reason: bs_reason,
+            field: field.clone(),
+            reason: reason.clone(),
         })
     });
+    let evidence = units
+        .into_iter()
+        .flat_map(|u| u.evidence)
+        .take(MAX_EVIDENCE_ITEMS_PER_GRADER)
+        .collect();
 
     (
         GraderResult {
             grader_id: grader.id.clone(),
-            grader_type,
+            grader_type: grader_type(grader),
             scope: grader.scope,
             verdict,
             reason,
@@ -700,20 +755,25 @@ fn aggregate_scope_units(
 /// 4. Else (≥1 applicable grader, all `Pass`) → `Pass`
 fn aggregate_final_verdict(
     results: &[GraderResult],
-    collection_complete: bool,
+    gap: Option<CoverageGap<'_>>,
 ) -> (Verdict, String) {
     if let Some(first_fail) = results.iter().find(|r| r.verdict == Verdict::Fail) {
         let fail_count = results
             .iter()
             .filter(|r| r.verdict == Verdict::Fail)
             .count();
-        return (
-            Verdict::Fail,
-            format!(
-                "{fail_count} grader(s) failed (first: `{}`: {})",
-                first_fail.grader_id, first_fail.reason
-            ),
+        let reason = format!(
+            "{fail_count} grader(s) failed (first: `{}`: {})",
+            first_fail.grader_id, first_fail.reason
         );
+        let reason = match gap {
+            Some(gap) => format!("{}. {reason}", gap.reason),
+            None => reason,
+        };
+        return (Verdict::Fail, reason);
+    }
+    if let Some(gap) = gap {
+        return (Verdict::Error, gap.reason);
     }
 
     if let Some(first_err) = results.iter().find(|r| r.verdict == Verdict::Error) {
@@ -727,13 +787,6 @@ fn aggregate_final_verdict(
                 "{err_count} grader(s) errored (first: `{}`: {})",
                 first_err.grader_id, first_err.reason
             ),
-        );
-    }
-
-    if !collection_complete {
-        return (
-            Verdict::Error,
-            "run collection did not complete cleanly (Fail-Closed)".to_owned(),
         );
     }
 
@@ -762,7 +815,7 @@ fn aggregate_final_verdict(
     }
 }
 
-fn compute_metrics(turns: &[&TurnView<'_>], total_duration_secs: Option<u64>) -> EvalMetrics {
+fn compute_metrics(turns: &[TurnView<'_>], total_duration_secs: Option<u64>) -> EvalMetrics {
     let mut total_steps = 0usize;
     let mut total_response_bytes = 0u64;
     let mut usage: Option<Usage> = None;
@@ -770,7 +823,7 @@ fn compute_metrics(turns: &[&TurnView<'_>], total_duration_secs: Option<u64>) ->
 
     for turn in turns {
         total_steps = total_steps.saturating_add(turn.step_count());
-        for msg in turn.messages() {
+        for msg in turn.assistant_messages() {
             total_response_bytes = total_response_bytes.saturating_add(msg.text.len() as u64);
         }
         if let Some(u) = turn.usage() {

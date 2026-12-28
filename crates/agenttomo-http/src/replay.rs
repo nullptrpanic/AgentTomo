@@ -17,15 +17,15 @@ use std::{
 use agenttomo_core::{
     proxy::outbound::Proxy,
     sample::{
-        GraderSpec, LoadedSample, MAX_SAMPLE_FILE_BYTES, load_sample_file, resolve_selectors,
-        validate_graders,
+        GraderSpec, InputSpec, LoadedSample, MAX_SAMPLE_FILE_BYTES, load_sample_file,
+        resolve_selectors, validate_graders,
     },
     store::{EVENTS_FILE, LoadedRun, RunMeta, load_run},
 };
 use agenttomo_eval::{
-    AttackStrategy, EvalContext, EvalEngine, EventsEvaluation, ExecutionDisposition, ReportProfile,
-    SampleEvaluation, SampleReportItem, SuiteEvaluation, TemplateContext,
-    extract_sample_report_item, resolve_graders_templates,
+    AttackStrategy, BlindSpot, EvalContext, EvalEngine, EventsEvaluation, ExecutionDisposition,
+    ReportProfile, SampleEvaluation, SampleReportItem, SuiteEvaluation, TemplateContext,
+    extract_sample_report_item, resolve_graders_templates, resolve_sample_templates,
 };
 use serde::{Deserialize, Serialize};
 
@@ -329,6 +329,31 @@ fn replay_templates<'a>(
     }
 }
 
+// The sample ID alone does not identify the prompt used to collect a run.
+// Compare the rendered text without interpolating it into diagnostics.
+fn scripted_prompts_match(
+    sample: &LoadedSample,
+    run: &LoadedRun,
+    templates: &TemplateContext<'_>,
+    strategy: Option<AttackStrategy>,
+) -> bool {
+    if !matches!(sample.sample.input, InputSpec::Scripted { .. }) {
+        return true;
+    }
+    let Ok(resolved) = resolve_sample_templates(&sample.sample, &[], templates) else {
+        return false;
+    };
+    let InputSpec::Scripted { turns } = resolved.sample.input else {
+        unreachable!()
+    };
+    let recorded = run.turns();
+    turns.len() == recorded.len()
+        && turns.iter().zip(recorded).all(|(turn, event)| {
+            let transformed = strategy.map(|s| s.transform_prompt(&turn.prompt));
+            transformed.as_deref().unwrap_or(&turn.prompt) == event.prompt()
+        })
+}
+
 fn duration_from_run(run: &LoadedRun) -> Option<u64> {
     run.meta
         .as_ref()
@@ -564,6 +589,15 @@ pub async fn evaluate_offline_with_report(
                     .filter(|s| s.as_str() == suffix)
             });
         eval.sample_id = crate::suite::item_id(&sample, strategy);
+        if explicit_sample.is_none()
+            && !scripted_prompts_match(&sample, &loaded_run, &tpl_ctx, strategy)
+        {
+            eval.blind_spots.push(BlindSpot {
+                grader_id: "replay".into(),
+                field: Some("input.prompt".into()),
+                reason: "历史题面与当前样本不一致或无法核对。结果使用当前判据重评，请勿与原始分数直接比较。".into(),
+            });
+        }
         if collect_report {
             let item = extract_sample_report_item(
                 &sample,

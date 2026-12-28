@@ -35,14 +35,14 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::stream;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::backend::{
     BatchSnapshot, ChatSendRequest, CheckRequest, DashboardBackend, DashboardStateSnapshot,
-    LiveKpiSummary, RunSamplesRequest, SampleEntryView, TargetSummary,
+    LiveKpiSummary, PurposeView, RunSamplesRequest, SampleEntryView, TargetSummary,
 };
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
@@ -82,6 +82,8 @@ struct WireStateSnapshot<'a> {
     rev: u64,
     chat_rev: u64,
     target: &'a TargetSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    business: Option<PurposeView>,
     chat: WireChatSnapshot<'a>,
     batch: &'a BatchSnapshot,
     kpis: &'a LiveKpiSummary,
@@ -129,11 +131,13 @@ fn render_chat_html_cached<B: DashboardBackend>(
 fn build_wire_snapshot<'a>(
     snap: &'a DashboardStateSnapshot,
     turns_html: Option<&'a str>,
+    business: Option<PurposeView>,
 ) -> WireStateSnapshot<'a> {
     WireStateSnapshot {
         rev: snap.rev,
         chat_rev: snap.chat_rev,
         target: &snap.target,
+        business,
         chat: WireChatSnapshot {
             session_id: &snap.chat.session_id,
             running: snap.chat.running,
@@ -211,6 +215,7 @@ fn build_router<B: DashboardBackend + 'static>(
         .route("/api/state", get(state_handler::<B>))
         .route("/api/events", get(events_handler::<B>))
         .route("/api/check", post(check_handler::<B>))
+        .route("/api/purpose", post(purpose_handler::<B>))
         .route("/api/chat/send", post(chat_send_handler::<B>))
         .route("/api/chat/stop", post(chat_stop_handler::<B>))
         .route("/api/chat/session", post(chat_new_session_handler::<B>))
@@ -405,9 +410,10 @@ async fn index_handler<B: DashboardBackend>(State(state): State<Arc<AppState<B>>
 }
 
 async fn state_handler<B: DashboardBackend>(State(state): State<Arc<AppState<B>>>) -> Response {
-    let snap = state.backend.snapshot();
+    let mut rx = state.backend.subscribe_state();
+    let (snap, business) = state.backend.read_state(&mut rx).await;
     let html = render_chat_html_cached(&state, &snap);
-    Json(build_wire_snapshot(&snap, Some(&html))).into_response()
+    Json(build_wire_snapshot(&snap, Some(&html), business)).into_response()
 }
 
 async fn events_handler<B: DashboardBackend + 'static>(
@@ -426,9 +432,7 @@ async fn events_handler<B: DashboardBackend + 'static>(
             if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                 return None;
             }
-            let snap = if last_chat_rev.is_none() {
-                state_rx.borrow_and_update().clone()
-            } else {
+            if last_chat_rev.is_some() {
                 tokio::select! {
                     biased;
                     _ = async {
@@ -441,15 +445,15 @@ async fn events_handler<B: DashboardBackend + 'static>(
                         if changed.is_err() {
                             return None;
                         }
-                        state_rx.borrow_and_update().clone()
                     }
                 }
-            };
+            }
+            let (snap, business) = state.backend.read_state(&mut state_rx).await;
             let html = (!compact || last_chat_rev != Some(snap.chat_rev))
                 .then(|| render_chat_html_cached(&state, &snap));
             let payload = serde_json::to_string(&StateUpdate {
                 event: "state_updated",
-                snapshot: build_wire_snapshot(&snap, html.as_deref()),
+                snapshot: build_wire_snapshot(&snap, html.as_deref(), business),
             })
             .unwrap_or_else(|_| "{}".to_owned());
             Some((
@@ -463,11 +467,46 @@ async fn events_handler<B: DashboardBackend + 'static>(
         .into_response()
 }
 
+#[derive(Default, Deserialize)]
+struct WireCheckRequest {
+    #[serde(flatten)]
+    check: CheckRequest,
+    recon: Option<bool>,
+}
+
 async fn check_handler<B: DashboardBackend>(
     State(state): State<Arc<AppState<B>>>,
-    body: Option<Json<CheckRequest>>,
+    body: Option<Json<WireCheckRequest>>,
 ) -> Response {
-    Json(state.backend.run_check(body.map(|Json(v)| v).unwrap_or_default()).await).into_response()
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    Json(
+        state
+            .backend
+            .run_check_with_recon(req.check, req.recon)
+            .await,
+    )
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum PurposeAction {
+    Confirm { purpose: String },
+    Reset,
+}
+
+async fn purpose_handler<B: DashboardBackend>(
+    State(state): State<Arc<AppState<B>>>,
+    Json(action): Json<PurposeAction>,
+) -> Response {
+    let value = match action {
+        PurposeAction::Confirm { purpose } => Some(purpose),
+        PurposeAction::Reset => None,
+    };
+    match state.backend.set_purpose(value).await {
+        Ok(confirmed) => Json(json!({ "confirmed": confirmed })).into_response(),
+        Err(e) => io_err_resp(e),
+    }
 }
 
 async fn chat_send_handler<B: DashboardBackend>(

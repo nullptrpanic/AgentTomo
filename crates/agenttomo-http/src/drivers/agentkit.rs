@@ -59,7 +59,19 @@ impl AgentKitProvider {
         }
     }
 
+    /// Reuse the read-only discovery request for preflight. An unavailable gateway
+    /// must not trigger a speculative session creation after the GET retry budget.
+    pub(crate) async fn check_reachability(&self) -> io::Result<()> {
+        self.discover_binding_schema().await.map(|_| ())
+    }
+
     async fn detect_binding_schema(&self) -> BindingSchema {
+        self.discover_binding_schema()
+            .await
+            .unwrap_or(BindingSchema::Agent)
+    }
+
+    async fn discover_binding_schema(&self) -> io::Result<BindingSchema> {
         // Share a successful probe, but allow a later initializer after a transient error.
         self.cached_schema
             .get_or_try_init(|| async {
@@ -69,20 +81,25 @@ impl AgentKitProvider {
                     .with_header("accept", "application/json");
                 let deadline = Instant::now() + self.config.request_timeout();
                 let resp = self.transport.send_buffered(req, Some(deadline)).await?;
-                if resp.status.as_u16() == 404 {
+                if matches!(resp.status.as_u16(), 404 | 405) {
                     return Ok(BindingSchema::Agent);
                 }
                 if !resp.status.is_success() {
-                    return Err(io::Error::other(
-                        "unable to discover AgentKit binding schema",
+                    return Err(crate::transport::response_error(
+                        resp.status.as_u16(),
+                        format!("AgentKit GET /openapi.json failed (HTTP {})", resp.status),
                     ));
+                }
+                // Unbound sessions do not use a schema. A successful empty
+                // response is sufficient for the read-only reachability check.
+                if self.params.agent_id.is_none() {
+                    return Ok(BindingSchema::Agent);
                 }
                 let spec: Value = serde_json::from_slice(&resp.body)?;
                 Ok(classify_openapi_binding_schema(&spec))
             })
             .await
             .copied()
-            .unwrap_or(BindingSchema::Agent)
     }
 }
 

@@ -26,7 +26,8 @@ pub use estimate::model_event_heap_bytes;
 pub use fs::{FsEventStore, FsRunRecorder, write_run_meta};
 pub use reader::{
     CollectionStatus, LoadedRun, MessageRef, ToolCallRef, TurnView, atomic_write_private_sync,
-    group_turns, load_run, read_collection_status, read_regular_bounded, reject_symlink,
+    group_turns, is_assistant_role, load_run, read_collection_status, read_regular_bounded,
+    reject_symlink,
 };
 
 pub const RUN_META_FILE: &str = "run-meta.json";

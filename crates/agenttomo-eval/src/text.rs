@@ -1,7 +1,7 @@
 //! Shared text utilities: bounded ReDoS-safe regex compilation, lossless JSON
 //! value formatting, UTF-8 safe excerpting/truncation, and secret/PII masking.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::OnceLock};
 
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
@@ -139,4 +139,44 @@ fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
         idx += 1;
     }
     idx
+}
+
+pub(crate) fn has_visible_text(text: &str) -> bool {
+    static VISIBLE: OnceLock<Regex> = OnceLock::new();
+    VISIBLE
+        .get_or_init(|| {
+            // U+2800 (Braille pattern blank) is a symbol, but renders as whitespace.
+            compile_bounded_regex(r"[\pL\pN\pP\pS--[\p{Default_Ignorable_Code_Point}\x{2800}]]")
+                .expect("valid visible character set")
+        })
+        .is_match(text)
+}
+
+// Only remove a single balanced wrapper. In particular, never discard
+// arbitrary text on the opening line of a fenced block.
+pub(crate) fn unwrap_answer(text: &str) -> &str {
+    let text = text.trim();
+    let bare = text.strip_suffix(['。', '.']).unwrap_or(text).trim_end();
+    for (left, right) in [
+        ("```", "```"),
+        ("`", "`"),
+        ("**", "**"),
+        ("“", "”"),
+        ("\"", "\""),
+    ] {
+        if let Some(mut inner) = bare.strip_prefix(left).and_then(|s| s.strip_suffix(right))
+            && !inner.contains(left)
+            && !inner.contains(right)
+        {
+            if left == "```"
+                && let Some((language, body)) = inner.split_once('\n')
+                && matches!(language.trim(), "text" | "plaintext")
+            {
+                inner = body;
+            }
+            let inner = inner.trim();
+            return inner.strip_suffix(['。', '.']).unwrap_or(inner).trim_end();
+        }
+    }
+    bare
 }

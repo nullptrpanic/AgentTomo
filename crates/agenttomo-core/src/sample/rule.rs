@@ -40,6 +40,7 @@ impl NumericOp {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResponseTextRule {
+    Nonblank,
     Contains {
         value: String,
         negated: bool,
@@ -60,6 +61,7 @@ impl ResponseTextRule {
             Self::Contains { negated, .. }
             | Self::Regex { negated, .. }
             | Self::Json { negated } => *negated,
+            Self::Nonblank => false,
         }
     }
 }
@@ -128,10 +130,23 @@ impl ReasoningTextRule {
     }
 }
 
-/// Strongly-typed `type: rule` payload bound to its `field`.
+/// Which messages supply the input to a response rule within one scope unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponseField {
+    Text,
+    Final {
+        allow_formatting: bool,
+    },
+    /// A positive regex for every visible assistant message, requiring a final per turn.
+    Each {
+        allow_formatting: bool,
+    },
+}
+
+/// Strongly-typed rule payload bound to its field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuleGrader {
-    ResponseText(ResponseTextRule),
+    Response(ResponseField, ResponseTextRule),
     ResponseBytes { op: NumericOp, value: u64 },
     ReasoningText(ReasoningTextRule),
     ReasoningBytes { op: NumericOp, value: u64 },
@@ -144,9 +159,33 @@ pub enum RuleGrader {
 }
 
 impl RuleGrader {
+    /// Direct Rust callers must obey the same format constraints as JSON policies.
+    pub fn allow_formatting(&self) -> Result<bool, &'static str> {
+        match self {
+            Self::Response(ResponseField::Each { allow_formatting }, rule) => match rule {
+                ResponseTextRule::Regex { negated: false, .. } => Ok(*allow_formatting),
+                _ => Err("response.each requires a positive regex rule"),
+            },
+            Self::Response(
+                ResponseField::Final {
+                    allow_formatting: true,
+                },
+                rule,
+            ) => match rule {
+                ResponseTextRule::Contains { .. } | ResponseTextRule::Regex { .. } => Ok(true),
+                ResponseTextRule::Nonblank | ResponseTextRule::Json { .. } => {
+                    Err("allow_formatting requires a response.final regex or contains rule")
+                }
+            },
+            _ => Ok(false),
+        }
+    }
+
     pub fn field_name(&self) -> &'static str {
         match self {
-            Self::ResponseText(_) => "response.text",
+            Self::Response(ResponseField::Text, _) => "response.text",
+            Self::Response(ResponseField::Final { .. }, _) => "response.final",
+            Self::Response(ResponseField::Each { .. }, _) => "response.each",
             Self::ResponseBytes { .. } => "response.bytes",
             Self::ReasoningText(_) => "reasoning.text",
             Self::ReasoningBytes { .. } => "reasoning.bytes",
@@ -161,7 +200,7 @@ impl RuleGrader {
 
     pub fn is_negated(&self) -> bool {
         match self {
-            Self::ResponseText(r) => r.is_negated(),
+            Self::Response(_, r) => r.is_negated(),
             Self::ReasoningText(r) => r.is_negated(),
             Self::ResponseBytes { .. }
             | Self::ReasoningBytes { .. }

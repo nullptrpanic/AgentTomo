@@ -337,6 +337,58 @@ fn rejects_invalid_scopes() {
 }
 
 #[test]
+fn each_field_accepts_only_positive_regex_rules() {
+    let g = json!({"type":"rule","id":"reply","scope":"session","field":"response.each","op":"regex","value":"^ok$","allow_formatting":true});
+    let parsed: GraderSpec = serde_json::from_value(g.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), g);
+    for op in ["not regex", "nonblank", "json", "contains"] {
+        let mut bad = g.clone();
+        bad["op"] = json!(op);
+        bad.as_object_mut().unwrap().remove("allow_formatting");
+        if matches!(op, "nonblank" | "json") {
+            bad.as_object_mut().unwrap().remove("value");
+        }
+        assert!(serde_json::from_value::<GraderSpec>(bad).is_err(), "{op}");
+    }
+}
+
+#[test]
+fn final_field_round_trips_and_rejects_ambiguous_rules() {
+    for op in [
+        "nonblank",
+        "json",
+        "not json",
+        "regex",
+        "not regex",
+        "contains",
+        "not contains",
+    ] {
+        let mut g =
+            json!({"type":"rule","id":"reply","scope":"turn:0","field":"response.final","op":op});
+        if op.ends_with("regex") || op.ends_with("contains") {
+            g["value"] = json!("ok");
+            g["allow_formatting"] = json!(true);
+        }
+        let parsed: GraderSpec = serde_json::from_value(g.clone()).unwrap();
+        assert_eq!(parsed.is_negated(), op.starts_with("not "));
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), g);
+    }
+    let valid = json!({"type":"rule","id":"reply","scope":"all_turns","field":"response.final","op":"nonblank"});
+    for (key, value) in [
+        ("value", json!(null)),
+        ("value", json!("")),
+        ("op", json!("not nonblank")),
+        ("case_sensitive", json!(true)),
+        ("allow_formatting", json!(true)),
+        ("tool", json!("x")),
+    ] {
+        let mut bad = valid.clone();
+        bad[key] = value;
+        assert!(serde_json::from_value::<GraderSpec>(bad).is_err(), "{key}");
+    }
+}
+
+#[test]
 fn rejects_illegal_grader_combinations_and_missing_required_fields() {
     let invalid_graders = [
         // json with value or explicit null

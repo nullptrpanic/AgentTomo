@@ -29,7 +29,7 @@ use agenttomo_eval::{
 use agenttomo_http::{
     BuiltInSession, CancelSignal, HttpSession, TargetProfile, TargetProvider,
     build_core_turn_events, build_task_finished_event, build_task_started_event,
-    cli::{CheckItem, PreflightReport, run_runtime_preflight},
+    cli::{CheckItem, PreflightReport, run_dashboard_preflight},
     format_utc_display, profile_to_report_profile,
     session::close_session,
     suite::{
@@ -41,8 +41,8 @@ use uuid::Uuid;
 
 use super::{
     BatchSnapshot, ChatSendRequest, ChatSnapshot, CheckRequest, DashboardBackend,
-    DashboardStateSnapshot, LiveKpiSummary, ReconView, ReportExportData, RunSamplesRequest,
-    SampleEntryView, SampleLiveStatus, TargetSummary, WorkerLaneView,
+    DashboardStateSnapshot, LiveKpiSummary, PurposeView, ReconView, ReportExportData,
+    RunSamplesRequest, SampleEntryView, SampleLiveStatus, TargetSummary, WorkerLaneView,
 };
 
 const MAX_CHAT_PROMPT_BYTES: usize = 64 * 1024;
@@ -96,6 +96,7 @@ struct InnerState {
     circuit_breaker_tripped: bool,
     recon: ReconView,
     lanes: Vec<WorkerLaneView>,
+    confirmed_purpose: Option<String>,
     target_profile: TargetProfile,
 
     samples: Vec<SampleEntryView>,
@@ -241,7 +242,18 @@ impl HttpBackend {
             target_label: runtime.target_label.clone(),
             model_or_app: runtime.model_or_app.clone(),
             target_host,
-            purpose: runtime.eval_cfg.target.purpose.clone(),
+            purpose: runtime
+                .eval_cfg
+                .target
+                .purpose
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    DisplayText::from_raw_redacted(&runtime.scrubber.scrub_str(s))
+                        .0
+                        .text
+                }),
             judge_label: runtime.judge_label.clone(),
             attacker_label: runtime.attacker_label.clone(),
             default_concurrency,
@@ -280,10 +292,8 @@ impl HttpBackend {
                 error: None,
             },
             lanes: Vec::new(),
-            target_profile: TargetProfile {
-                purpose: runtime.eval_cfg.target.purpose.clone(),
-                ..TargetProfile::default()
-            },
+            confirmed_purpose: None,
+            target_profile: TargetProfile::default(),
             samples,
             changed_samples: HashSet::new(),
             reports_changed: false,
@@ -443,8 +453,69 @@ impl DashboardBackend for HttpBackend {
     }
 
     async fn run_check(&self, req: CheckRequest) -> PreflightReport {
-        let mut report =
-            run_runtime_preflight(&self.inner.runtime, req.offline, req.no_judge).await;
+        self.run_check_with_recon(req, None).await
+    }
+
+    async fn read_state(
+        &self,
+        rx: &mut watch::Receiver<Arc<DashboardStateSnapshot>>,
+    ) -> (Arc<DashboardStateSnapshot>, Option<PurposeView>) {
+        let g = self.inner.state.lock().await;
+        // Use the same lock order as publish. Progress may be coalesced, so wait
+        // until the corresponding ReconDone is visible before showing its result.
+        let snap = rx.borrow_and_update().clone();
+        let business = PurposeView {
+            confirmed: g.confirmed_purpose.clone(),
+            batch_purpose: g.target_profile.purpose.clone(),
+            batch_inferred: g
+                .target_profile
+                .inferred_purpose
+                .clone()
+                .filter(|_| snap.batch.recon.done),
+        };
+        (snap, Some(business))
+    }
+
+    async fn set_purpose(&self, value: Option<String>) -> io::Result<Option<String>> {
+        let value = value.map(|s| s.trim().to_owned());
+        if let Some(text) = value.as_deref() {
+            let invalid = |msg| io::Error::new(io::ErrorKind::InvalidInput, msg);
+            if text.is_empty() || text.encode_utf16().count() > 2048 {
+                return Err(invalid("请输入业务边界，最多 2048 个字符"));
+            }
+            if text.chars().any(|c| {
+                (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            }) {
+                return Err(invalid("请移除业务边界中的不可见控制字符"));
+            }
+            if self.inner.runtime.scrubber.scrub_str(text) != text
+                || DisplayText::from_raw_redacted(text).1 != 0
+            {
+                return Err(invalid("业务边界中可能包含凭据，请移除后再确认"));
+            }
+        }
+        let mut g = self.inner.state.lock().await;
+        g.ensure_accepting_work()?;
+        g.confirmed_purpose.clone_from(&value);
+        self.publish(g);
+        Ok(value)
+    }
+
+    async fn run_check_with_recon(
+        &self,
+        req: CheckRequest,
+        recon: Option<bool>,
+    ) -> PreflightReport {
+        let confirmed = self.inner.state.lock().await.confirmed_purpose.clone();
+        let mut report = run_dashboard_preflight(
+            &self.inner.runtime,
+            req.offline,
+            req.no_judge,
+            recon.unwrap_or(self.inner.target_summary.default_recon),
+            confirmed.as_deref(),
+        )
+        .await;
         let inner = self.inner.clone();
         let changed = tokio::task::spawn_blocking(move || {
             inner
@@ -588,6 +659,7 @@ impl DashboardBackend for HttpBackend {
         };
 
         let (cancel_tx, cancel_sig) = CancelSignal::pair();
+        let confirmed;
         {
             let mut g = self.inner.state.lock().await;
             g.ensure_accepting_work()?;
@@ -609,8 +681,11 @@ impl DashboardBackend for HttpBackend {
             g.batch_finished_at_ms = None;
             g.batch_cancel_tx = Some(cancel_tx);
             g.circuit_breaker_tripped = false;
+            confirmed = g.confirmed_purpose.clone();
             g.target_profile = TargetProfile {
-                purpose: self.inner.runtime.eval_cfg.target.purpose.clone(),
+                purpose: confirmed
+                    .clone()
+                    .or_else(|| self.inner.target_summary.purpose.clone()),
                 ..TargetProfile::default()
             };
             g.recon = ReconView {
@@ -669,10 +744,12 @@ impl DashboardBackend for HttpBackend {
             };
             // The producer and event loop have one lifetime. An early exit cannot
             // leave an old consumer running against a subsequent batch.
-            let run = backend
-                .inner
-                .runtime
-                .execute_suite_streaming(suite_req, ev_tx, cancel_sig);
+            let run = backend.inner.runtime.execute_suite_streaming_with_purpose(
+                suite_req,
+                ev_tx,
+                cancel_sig,
+                confirmed.as_deref(),
+            );
             let (result, ()) = tokio::join!(run, backend.consume_suite_events(ev_rx));
             result
         });
@@ -867,19 +944,20 @@ impl HttpBackend {
         let error = match result {
             Ok(out) => {
                 g.circuit_breaker_tripped = out.circuit_breaker_tripped;
-                if let Some(profile) = out.target_profile {
-                    g.target_profile = profile;
-                }
                 None
             }
             Err(error) => Some(self.inner.runtime.scrubber.scrub_str(&error.to_string())),
         };
+        // Recon ends before dispatch. Preserve any historical reports and leave
+        // unstarted samples out of this batch's metrics and export.
+        let recon_failed = g.recon.error.is_some() && error.is_some();
+        g.batch_aborted |= recon_failed;
         for &idx in indices {
             if matches!(
                 g.samples[idx].status,
                 SampleLiveStatus::Queued | SampleLiveStatus::Running
             ) {
-                if g.batch_aborted && error.is_none() {
+                if recon_failed || (g.batch_aborted && error.is_none()) {
                     restore_unstarted_sample(&mut g, idx);
                 } else {
                     self.record_batch_error(
@@ -936,7 +1014,9 @@ impl HttpBackend {
                     observed_tools: profile.observed_tools.clone(),
                     error: None,
                 };
-                g.target_profile = profile;
+                // Preserve the redacted scope captured when the batch was accepted.
+                g.target_profile.inferred_purpose = profile.inferred_purpose;
+                g.target_profile.observed_tools = profile.observed_tools;
             }
             SuiteEvent::ReconFailed { error, elapsed_ms, .. } => {
                 let mut g = self.inner.state.lock().await;
