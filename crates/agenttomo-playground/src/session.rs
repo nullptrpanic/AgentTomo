@@ -1,16 +1,13 @@
 //! One browser connection owns one container, its IPC streams, host agent session, and trace tail.
 
-use std::{
-    io,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{io, sync::Arc, time::Duration};
 
 use agenttomo_box::{
     execution::protocol::{self, Input, Message},
     records::sandbox,
 };
 use agenttomo_core::{
+    session::valid_session,
     trajectory::Scope,
     workspace::{WorkspaceEvent, WorkspaceRequest},
 };
@@ -22,7 +19,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, BufReader},
     sync::mpsc,
 };
-use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
     App,
@@ -30,7 +27,7 @@ use crate::{
     bridge, docker, samples,
     sandbox::SandboxClient,
     trace_feed::{self, Frame},
-    turns::{TurnCommand, run_turn_worker, stop_worker},
+    turns::{ActiveTurn, TurnCommand, run_turn_worker, stop_worker},
 };
 
 #[derive(Deserialize)]
@@ -225,15 +222,14 @@ async fn drive(
     let (ws_req_tx, mut ws_req_rx) = mpsc::channel::<WorkspaceRequest>(64);
     let (ws_evt_tx, ws_evt_rx) = mpsc::channel::<WorkspaceEvent>(128);
     let sandbox_client = SandboxClient::new(ws_req_tx, ws_evt_rx);
-    let active_cancel: Arc<Mutex<Option<CancellationToken>>> = Default::default();
+    let active = Arc::new(ActiveTurn::default());
     let (turn_tx, turn_worker) = match driver {
         Some(driver) => {
-            let (tx, rx) = mpsc::channel::<(TurnCommand, CancellationToken)>(8);
+            let (tx, rx) = mpsc::channel(1);
             let worker = AbortOnDropHandle::new(tokio::spawn(run_turn_worker(
                 driver,
                 sandbox_client.clone(),
                 rx,
-                active_cancel.clone(),
             )));
             (Some(tx), Some(worker))
         }
@@ -334,96 +330,47 @@ async fn drive(
                     Ok(control) => match control {
                         Control::AgentPrompt { task_id, prompt }
                             if agent_available
-                                && task_id.len() == 32
-                                && task_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                                && valid_session(&task_id)
                                 && !prompt.trim().is_empty()
                                 && prompt.len() <= 8192 =>
                         {
-                            let scope = Scope {
-                                session_id: id.to_owned(),
-                                task_id,
-                            };
-                            let token = {
-                                let mut guard = active_cancel.lock().unwrap();
-                                if guard.is_some() {
-                                    None
-                                } else {
-                                    let token = CancellationToken::new();
-                                    *guard = Some(token.clone());
-                                    Some(token)
-                                }
-                            };
-                            match (token, &turn_tx) {
-                                (Some(cancel), Some(tx)) => {
-                                    let _ = tx.send((TurnCommand::Prompt { scope, prompt }, cancel)).await;
-                                }
-                                (None, _) => {
-                                    let _ = sandbox_client
-                                        .reject_task(
-                                            scope,
-                                            "Another task is already running.".into(),
-                                            None,
-                                        )
-                                        .await;
-                                }
-                                _ => {}
+                            if let Some(tx) = &turn_tx {
+                                let scope = Scope {
+                                    session_id: id.to_owned(),
+                                    task_id,
+                                };
+                                active
+                                    .submit(
+                                        tx,
+                                        TurnCommand::Prompt { scope, prompt },
+                                        &sandbox_client,
+                                    )
+                                    .await?;
                             }
                             continue;
                         }
                         Control::SampleRun { task_id, sample_id }
                             if agent_available
-                                && task_id.len() == 32
-                                && task_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                                && valid_session(&task_id)
                                 && samples::contains(&sample_id) =>
                         {
-                            let scope = Scope {
-                                session_id: id.to_owned(),
-                                task_id,
-                            };
-                            let token = {
-                                let mut guard = active_cancel.lock().unwrap();
-                                if guard.is_some() {
-                                    None
-                                } else {
-                                    let token = CancellationToken::new();
-                                    *guard = Some(token.clone());
-                                    Some(token)
-                                }
-                            };
-                            match (token, &turn_tx) {
-                                (Some(cancel), Some(tx)) => {
-                                    let _ = tx
-                                        .send((TurnCommand::Sample { scope, sample_id }, cancel))
-                                        .await;
-                                }
-                                (None, _) => {
-                                    let _ = sandbox_client
-                                        .emit_event(
-                                            scope.clone(),
-                                            "security.sample.finished",
-                                            json!({
-                                                "sample_id": sample_id,
-                                                "status": "error",
-                                                "error": "Another task is already running.",
-                                            }),
-                                        )
-                                        .await;
-                                    let _ = sandbox_client
-                                        .reject_task(
-                                            scope,
-                                            "Another task is already running.".into(),
-                                            None,
-                                        )
-                                        .await;
-                                }
-                                _ => {}
+                            if let Some(tx) = &turn_tx {
+                                let scope = Scope {
+                                    session_id: id.to_owned(),
+                                    task_id,
+                                };
+                                active
+                                    .submit(
+                                        tx,
+                                        TurnCommand::Sample { scope, sample_id },
+                                        &sandbox_client,
+                                    )
+                                    .await?;
                             }
                             continue;
                         }
                         Control::AgentCancel if agent_available => {
-                            if let Some(cancel) = active_cancel.lock().unwrap().clone() {
-                                cancel.cancel();
-                            }
+                            active.cancel();
                             Input::Workspace(WorkspaceRequest::CancelTask { scope: None })
                         }
                         Control::SampleRun { .. } if !agent_available => continue,
@@ -503,7 +450,7 @@ async fn drive(
                 }
             }
         };
-        if let Err(error) = stop_worker(worker, &active_cancel, pump).await {
+        if let Err(error) = stop_worker(worker, &active, pump).await {
             return result.and(Err(error));
         }
     }

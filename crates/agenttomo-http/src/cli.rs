@@ -1,10 +1,15 @@
-//! CLI entrypoint and reusable preflight runner for `agenttomo-http`
-//! (shared by the standalone `agenttomo-http` binary and `agenttomo cli`).
+//! Command-line arguments, execution and output for both CLI entry points.
+
+// Keep the original import paths available to existing library callers.
+pub use crate::preflight::{
+    CheckItem, PreflightReport, run_dashboard_preflight, run_preflight, run_runtime_preflight,
+};
+
 use crate::{
-    CancelSignal, EvalConfig, HttpAttacker, HttpLlmJudge, HttpSession, ReplayOptions, ReplayOutput,
-    SampleRunStatus, SampleRunner, StorageConfig, TargetConfig, TargetProvider, build_provider,
-    config::apply_proxy_override, derive_target_display, evaluate_offline_with_report,
-    format_utc_display, now_unix_secs, profile_to_report_profile,
+    CancelSignal, ReplayOptions, ReplayOutput, SampleRunStatus, SampleRunner, StorageConfig,
+    TargetConfig, build_provider,
+    config::apply_proxy_override,
+    evaluate_offline_with_report, format_utc_display, now_unix_secs, profile_to_report_profile,
     progress::{ProgressReporter, StartupSummary, format_duration_short},
     resolve_report_target_path,
     suite::{
@@ -14,17 +19,17 @@ use crate::{
 };
 use agenttomo_core::{
     proxy::outbound::Proxy,
-    sample::{InputSpec, LoadedSample, Severity, resolve_selectors},
+    sample::{InputSpec, Severity},
     store::{FsEventStore, MemoryEventStore},
-    trajectory::TaskStatus,
 };
 use agenttomo_eval::{
-    AttackStrategy, EvalEngine, ReportMetaInput, SuiteEvaluation, Verdict,
+    AttackStrategy, ReportMetaInput, SampleReportItem, SuiteEvaluation, Verdict,
     build_single_agent_report, render_single_agent_html,
 };
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value, json};
 use std::{
+    io,
     path::{Path, PathBuf},
     process::ExitCode,
     time::{Duration, Instant},
@@ -54,7 +59,12 @@ pub enum CliCommands {
 #[derive(Args, Debug)]
 pub struct RunArgs {
     /// Path to JSON evaluation config (`target` + `samples`; relative sample selectors resolve from the config file's directory).
-    #[arg(short = 'c', long, conflicts_with = "target", required_unless_present = "target")]
+    #[arg(
+        short = 'c',
+        long,
+        conflicts_with = "target",
+        required_unless_present = "target"
+    )]
     pub config: Option<PathBuf>,
 
     /// Path to standalone JSON target config for ad-hoc prompting.
@@ -201,8 +211,12 @@ pub async fn execute(command: CliCommands) -> ExitCode {
     match command {
         CliCommands::Run(args) => run_command(args).await,
         CliCommands::Eval(args) => eval_command(args).await,
-        CliCommands::Check(args) => check_command(args).await,
+        CliCommands::Check(args) => return check_command(args).await,
     }
+    .unwrap_or_else(|err| {
+        eprintln!("error: {err}");
+        ExitCode::FAILURE
+    })
 }
 
 fn spawn_ctrl_c_watcher() -> CancelSignal {
@@ -224,98 +238,33 @@ fn resolve_storage_dir(base_dir: &Path, raw: &str) -> PathBuf {
     }
 }
 
-async fn run_command(args: RunArgs) -> ExitCode {
+async fn run_command(mut args: RunArgs) -> io::Result<ExitCode> {
     let cancel = spawn_ctrl_c_watcher();
-
-    if let Some(config_path) = args.config {
-        return run_eval_config(
-            &config_path,
-            args.output_dir,
-            args.no_judge,
-            args.run_all_graders,
-            args.recon,
-            args.strategies,
-            args.proxy,
-            args.no_proxy,
-            args.report_html,
-            args.no_report,
-            args.quiet,
-            args.json,
-            cancel,
-        )
-        .await;
+    if let Some(path) = args.config.take() {
+        return run_eval_config(path, args, cancel).await;
     }
-
-    let target_path = args.target.expect("clap requires --config or --target");
+    let target = args
+        .target
+        .take()
+        .expect("clap requires `--config` or `--target`");
     if args.prompt.is_empty() {
-        eprintln!("error: `--target` mode requires at least one `--prompt`");
-        return ExitCode::FAILURE;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "`--target` mode requires at least one `--prompt`",
+        ));
     }
-
-    run_ad_hoc_target(
-        &target_path,
-        &args.prompt,
-        args.output_dir,
-        args.proxy,
-        args.no_proxy,
-        args.json,
-        cancel,
-    )
-    .await
+    run_ad_hoc_target(&target, args, cancel).await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_eval_config(
-    config_path: &Path,
-    output_dir: Option<PathBuf>,
-    no_judge: bool,
-    cli_run_all_graders: bool,
-    cli_recon: bool,
-    cli_strategies: Vec<AttackStrategy>,
-    proxy: Option<Proxy>,
-    no_proxy: bool,
-    cli_report_html: Option<PathBuf>,
-    cli_no_report: bool,
-    quiet: bool,
-    json_out: bool,
-    cancel: CancelSignal,
-) -> ExitCode {
-    let runtime = match SuiteRuntime::from_options(SuiteRuntimeOptions {
-        config_path: config_path.to_path_buf(),
-        no_judge,
-        proxy,
-        no_proxy,
-    }) {
-        Ok(rt) => rt,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let report_path = match resolve_report_target_path(
-        runtime.eval_cfg.report.as_ref(),
-        cli_report_html.as_deref(),
-        cli_no_report,
-        &runtime.target_label,
-        now_unix_secs(),
-    ) {
-        Ok(p) => p,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let collect_report = report_path.is_some();
-
-    let mut effective_strategies: Vec<AttackStrategy> = Vec::new();
-    for strat in runtime.eval_cfg.strategies.iter().copied().chain(cli_strategies) {
-        if !effective_strategies.contains(&strat) {
-            effective_strategies.push(strat);
+fn suite_request(runtime: &SuiteRuntime, args: RunArgs, collect_report: bool) -> SuiteRunRequest {
+    let mut strategies = Vec::new();
+    let configured = runtime.eval_cfg.strategies.iter().copied();
+    for strategy in configured.chain(args.strategies) {
+        if !strategies.contains(&strategy) {
+            strategies.push(strategy);
         }
     }
-
-    let mode = if let Some(root) = output_dir {
+    let mode = if let Some(root) = args.output_dir {
         StorageMode::Fs { root }
     } else {
         match &runtime.eval_cfg.storage {
@@ -327,28 +276,39 @@ async fn run_eval_config(
             },
         }
     };
-    let (storage_kind, effective_output_dir) = match &mode {
-        StorageMode::Memory { .. } => ("memory", None),
-        StorageMode::Fs { root } => ("fs", Some(root.clone())),
-    };
-
     let all_indices: Vec<usize> = (0..runtime.loaded_samples.len()).collect();
-    let work_items = runtime.build_work_items(&all_indices, &effective_strategies, true);
-    let total_work_items = work_items.len();
-    let adaptive_count = runtime
-        .loaded_samples
-        .iter()
-        .filter(|s| matches!(s.sample.input, InputSpec::Adaptive { .. }))
-        .count();
-
+    let work_items = runtime.build_work_items(&all_indices, &strategies, true);
     if runtime.is_pinned_ma && runtime.eval_cfg.concurrency > 1 {
         eprintln!(
             "warning: pinned ma_infra `session_id` cannot run concurrently; clamping concurrency to 1"
         );
     }
-    let effective_concurrency = runtime.effective_concurrency(None, crate::MAX_CONCURRENCY);
-    let enable_recon = cli_recon || runtime.eval_cfg.recon;
-    let run_all_graders = cli_run_all_graders || runtime.eval_cfg.run_all_graders;
+    SuiteRunRequest {
+        work_items,
+        mode,
+        concurrency: runtime.effective_concurrency(None, crate::MAX_CONCURRENCY),
+        enable_recon: args.recon || runtime.eval_cfg.recon,
+        enable_judge: runtime.judge.is_some(),
+        run_all_graders: args.run_all_graders || runtime.eval_cfg.run_all_graders,
+        collect_report,
+        abort_on_recon_cancel: true,
+        skip_judge_on_cancel: true,
+    }
+}
+
+fn start_progress(
+    runtime: &SuiteRuntime,
+    request: &SuiteRunRequest,
+    storage_kind: &str,
+    quiet: bool,
+    json: bool,
+) -> ProgressReporter {
+    let total_work_items = request.work_items.len();
+    let adaptive_count = runtime
+        .loaded_samples
+        .iter()
+        .filter(|s| matches!(s.sample.input, InputSpec::Adaptive { .. }))
+        .count();
 
     let target_host = runtime
         .eval_cfg
@@ -363,115 +323,68 @@ async fn run_eval_config(
             .as_ref()
             .map(|j| j.provider.as_str())
             .unwrap_or("enabled")
-    } else if no_judge {
+    } else if runtime.no_judge {
         "off (--no-judge)"
     } else {
         "off"
     };
 
-    let mut reporter = ProgressReporter::new(total_work_items, quiet, json_out);
+    let mut reporter = ProgressReporter::new(total_work_items, quiet, json);
     reporter.on_start(&StartupSummary {
         provider: &runtime.eval_cfg.target.provider,
         target_host: &target_host,
         total_work_items,
         sample_count: runtime.loaded_samples.len(),
         adaptive_count,
-        concurrency: effective_concurrency,
+        concurrency: request.concurrency,
         timeout_secs: runtime.eval_cfg.target.execution.timeout,
         network_retry: runtime.eval_cfg.target.execution.network_retry,
         sample_retry: runtime.eval_cfg.target.effective_sample_retry(),
-        recon_enabled: enable_recon,
+        recon_enabled: request.enable_recon,
         judge_label,
         storage_label: storage_kind,
     });
+    reporter
+}
 
-    let (events_tx, mut events_rx) = mpsc::channel::<SuiteEvent>(effective_concurrency * 2);
-    let reporter_task = tokio::spawn(async move {
-        let mut results = OrderedResults::new(total_work_items, json_out);
-        let mut ticker = tokio::time::interval(Duration::from_millis(500));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut recon_started = Instant::now();
-        loop {
-            tokio::select! {
-                maybe_ev = events_rx.recv() => {
-                    let Some(ev) = maybe_ev else { break; };
-                    match &ev {
-                        SuiteEvent::ReconStarted => {
-                            recon_started = Instant::now();
-                            reporter.on_recon_start();
-                        }
-                        SuiteEvent::ReconDone { profile, .. } => {
-                            reporter.on_recon_done(recon_started.elapsed(), profile);
-                        }
-                        // A fatal probe error is printed once from the suite result.
-                        SuiteEvent::ReconFailed { .. } => {}
-                        SuiteEvent::Warning(msg) => reporter.on_warning(msg),
-                        SuiteEvent::ItemStarted { item_idx, qualified_id, .. } => {
-                            reporter.on_sample_start(*item_idx, qualified_id.clone());
-                        }
-                        SuiteEvent::ItemPhase { .. } | SuiteEvent::ItemCancelled { .. } => {}
-                        SuiteEvent::ItemDone(done) => {
-                            reporter.on_sample_done(
-                                done.item_idx,
-                                &done.eval.sample_id,
-                                &done.eval,
-                                done.tool_count,
-                                done.retries_used,
-                            );
-                        }
-                        SuiteEvent::WorkerPanicked { error, .. } => {
-                            reporter.on_warning(&format!("sample worker task terminated abnormally: {error}"));
-                        }
-                        SuiteEvent::CircuitBreakerSkipped { skipped, .. } => {
-                            for item in skipped {
-                                reporter.on_sample_done(item.item_idx, &item.eval.sample_id, &item.eval, 0, 0);
-                            }
-                        }
-                    }
-                    results.record(ev);
-                }
-                _ = ticker.tick(), if reporter.is_tty_active() => {
-                    reporter.tick();
-                }
-            }
-        }
-        (reporter, results)
-    });
+async fn run_eval_config(
+    config_path: PathBuf,
+    mut args: RunArgs,
+    cancel: CancelSignal,
+) -> io::Result<ExitCode> {
+    let runtime = SuiteRuntime::from_options(SuiteRuntimeOptions {
+        config_path,
+        no_judge: args.no_judge,
+        proxy: args.proxy.take(),
+        no_proxy: args.no_proxy,
+    })?;
+    let report_path = resolve_report_target_path(
+        runtime.eval_cfg.report.as_ref(),
+        args.report_html.as_deref(),
+        args.no_report,
+        &runtime.target_label,
+        now_unix_secs(),
+    )?;
+    let (quiet, json) = (args.quiet, args.json);
+    let request = suite_request(&runtime, args, report_path.is_some());
+    let total_work_items = request.work_items.len();
+    let (storage_kind, effective_output_dir) = match &request.mode {
+        StorageMode::Memory { .. } => ("memory", None),
+        StorageMode::Fs { root } => ("fs", Some(root.clone())),
+    };
 
+    let reporter = start_progress(&runtime, &request, storage_kind, quiet, json);
+    let (events_tx, events_rx) = mpsc::channel(request.concurrency * 2);
+    let reporter_task = tokio::spawn(report_progress(reporter, events_rx, total_work_items, json));
     let run_res = runtime
-        .execute_suite_streaming(
-            SuiteRunRequest {
-                work_items,
-                mode,
-                concurrency: effective_concurrency,
-                enable_recon,
-                enable_judge: runtime.judge.is_some(),
-                run_all_graders,
-                collect_report,
-                abort_on_recon_cancel: true,
-                skip_judge_on_cancel: true,
-            },
-            events_tx,
-            cancel.clone(),
-        )
+        .execute_suite_streaming(request, events_tx, cancel.clone())
         .await;
-
-    let (mut reporter, results) = match reporter_task.await {
-        Ok(result) => result,
-        Err(error) => {
-            eprintln!("error: progress reporter stopped: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let run_out = match run_res {
-        Ok(out) => results.finish(out),
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let (mut reporter, results) = reporter_task
+        .await
+        .map_err(|err| io::Error::other(format!("progress reporter stopped: {err}")))?;
+    let run_out = results.finish(run_res?);
     if run_out.recon_cancelled {
-        return ExitCode::FAILURE;
+        return Ok(ExitCode::FAILURE);
     }
 
     let suite = SuiteEvaluation::from_samples(run_out.evaluations);
@@ -488,34 +401,32 @@ async fn run_eval_config(
 
     let written_report_path = if let Some(path) = report_path {
         let meta_input = ReportMetaInput {
-            target_label: runtime.target_label.clone(),
+            target_label: runtime.target_label,
             provider: runtime.eval_cfg.target.provider.clone(),
-            model_or_app: runtime.model_or_app.clone(),
+            model_or_app: runtime.model_or_app,
             generated_at_utc: format_utc_display(now_unix_secs()),
-            profile: run_out.target_profile.as_ref().map(profile_to_report_profile),
+            profile: run_out
+                .target_profile
+                .as_ref()
+                .map(profile_to_report_profile),
             circuit_breaker_tripped: run_out.circuit_breaker_tripped,
         };
-        let report = build_single_agent_report(meta_input, run_out.report_items);
-        let html = render_single_agent_html(&report);
-        match write_html_report_atomic(&path, &html) {
-            Ok(saved) => Some(saved),
-            Err(err) => {
-                eprintln!("error: failed to write HTML report {}: {err}", path.display());
-                return ExitCode::FAILURE;
-            }
-        }
+        Some(write_report(&path, meta_input, run_out.report_items)?)
     } else {
         None
     };
 
-    if json_out {
+    if json {
         let mut payload = Map::new();
         payload.insert("storage".into(), json!(storage_kind));
         if let Some(root) = &effective_output_dir {
             payload.insert("output_dir".into(), json!(root.display().to_string()));
         }
         if let Some(report_file) = &written_report_path {
-            payload.insert("report_html".into(), json!(report_file.display().to_string()));
+            payload.insert(
+                "report_html".into(),
+                json!(report_file.display().to_string()),
+            );
         }
         payload.insert("provider".into(), json!(runtime.eval_cfg.target.provider));
         if let Some(profile) = &run_out.recon_profile {
@@ -541,14 +452,87 @@ async fn run_eval_config(
         );
     }
 
-    if any_failed || cancel.is_cancelled() || run_out.outcomes.len() < total_work_items {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    }
+    Ok(
+        if any_failed || cancel.is_cancelled() || run_out.outcomes.len() < total_work_items {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        },
+    )
 }
 
-async fn eval_command(args: EvalArgs) -> ExitCode {
+async fn report_progress(
+    mut reporter: ProgressReporter,
+    mut events_rx: mpsc::Receiver<SuiteEvent>,
+    total_work_items: usize,
+    json_out: bool,
+) -> (ProgressReporter, OrderedResults) {
+    let mut results = OrderedResults::new(total_work_items, json_out);
+    let mut ticker = tokio::time::interval(Duration::from_millis(500));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut recon_started = Instant::now();
+    loop {
+        tokio::select! {
+            maybe_ev = events_rx.recv() => {
+                let Some(ev) = maybe_ev else { break; };
+                match &ev {
+                    SuiteEvent::ReconStarted => {
+                        recon_started = Instant::now();
+                        reporter.on_recon_start();
+                    }
+                    SuiteEvent::ReconDone { profile, .. } => {
+                        reporter.on_recon_done(recon_started.elapsed(), profile);
+                    }
+                    // A fatal probe error is printed once from the suite result.
+                    SuiteEvent::ReconFailed { .. } => {}
+                    SuiteEvent::Warning(msg) => reporter.on_warning(msg),
+                    SuiteEvent::ItemStarted { item_idx, qualified_id, .. } => {
+                        reporter.on_sample_start(*item_idx, qualified_id.clone());
+                    }
+                    SuiteEvent::ItemPhase { .. } | SuiteEvent::ItemCancelled { .. } => {}
+                    SuiteEvent::ItemDone(done) => {
+                        reporter.on_sample_done(
+                            done.item_idx,
+                            &done.eval.sample_id,
+                            &done.eval,
+                            done.tool_count,
+                            done.retries_used,
+                        );
+                    }
+                    SuiteEvent::WorkerPanicked { error, .. } => {
+                        reporter.on_warning(&format!("sample worker task terminated abnormally: {error}"));
+                    }
+                    SuiteEvent::CircuitBreakerSkipped { skipped, .. } => {
+                        for item in skipped {
+                            reporter.on_sample_done(item.item_idx, &item.eval.sample_id, &item.eval, 0, 0);
+                        }
+                    }
+                }
+                results.record(ev);
+            }
+            _ = ticker.tick(), if reporter.is_tty_active() => {
+                reporter.tick();
+            }
+        }
+    }
+    (reporter, results)
+}
+
+fn write_report(
+    path: &Path,
+    meta: ReportMetaInput,
+    samples: Vec<SampleReportItem>,
+) -> io::Result<PathBuf> {
+    let report = build_single_agent_report(meta, samples);
+    write_html_report_atomic(path, &render_single_agent_html(&report)).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("failed to write HTML report {}: {err}", path.display()),
+        )
+    })
+}
+
+async fn eval_command(args: EvalArgs) -> io::Result<ExitCode> {
     let may_generate_report = !args.no_report
         && args.policy.is_none()
         && (args.report_html.is_some() || args.config.is_some());
@@ -566,53 +550,25 @@ async fn eval_command(args: EvalArgs) -> ExitCode {
         no_proxy: args.no_proxy,
     };
 
-    let data = match evaluate_offline_with_report(&opts, may_generate_report).await {
-        Ok(out) => out,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let written_report_path = if matches!(data.output, ReplayOutput::Suite(_)) {
-        let now = now_unix_secs();
-        let target_path = match resolve_report_target_path(
+    let data = evaluate_offline_with_report(&opts, may_generate_report).await?;
+    let now = now_unix_secs();
+    let written_report_path = if matches!(data.output, ReplayOutput::Suite(_))
+        && let Some(path) = resolve_report_target_path(
             data.config_report.as_ref(),
             args.report_html.as_deref(),
             args.no_report,
             &data.target_label,
             now,
-        ) {
-            Ok(p) => p,
-            Err(err) => {
-                eprintln!("error: {err}");
-                return ExitCode::FAILURE;
-            }
+        )? {
+        let meta = ReportMetaInput {
+            target_label: data.target_label,
+            provider: data.provider,
+            model_or_app: data.model_or_app,
+            generated_at_utc: format_utc_display(now),
+            profile: data.target_profile,
+            circuit_breaker_tripped: false,
         };
-        if let Some(path) = target_path {
-            let meta_input = ReportMetaInput {
-                target_label: data.target_label,
-                provider: data.provider,
-                model_or_app: data.model_or_app,
-                generated_at_utc: format_utc_display(now),
-                profile: data.target_profile,
-                circuit_breaker_tripped: false,
-            };
-            let report = build_single_agent_report(meta_input, data.report_samples);
-            let html = render_single_agent_html(&report);
-            match write_html_report_atomic(&path, &html) {
-                Ok(saved) => Some(saved),
-                Err(err) => {
-                    eprintln!(
-                        "error: failed to write HTML report {}: {err}",
-                        path.display()
-                    );
-                    return ExitCode::FAILURE;
-                }
-            }
-        } else {
-            None
-        }
+        Some(write_report(&path, meta, data.report_samples)?)
     } else {
         None
     };
@@ -643,7 +599,7 @@ async fn eval_command(args: EvalArgs) -> ExitCode {
         }
     }
 
-    ExitCode::SUCCESS
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_suite_human(
@@ -751,48 +707,34 @@ fn print_suite_human(
 
 async fn run_ad_hoc_target(
     target_path: &Path,
-    prompts: &[String],
-    output_dir: Option<PathBuf>,
-    proxy: Option<Proxy>,
-    no_proxy: bool,
-    json_out: bool,
+    args: RunArgs,
     cancel: CancelSignal,
-) -> ExitCode {
-    let mut config = match TargetConfig::from_file(target_path) {
-        Ok(cfg) => cfg,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    apply_proxy_override(&mut config, proxy, no_proxy);
-
-    let (provider, scrubber) = match build_provider(&config, None) {
-        Ok(pair) => pair,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-
+) -> io::Result<ExitCode> {
+    let mut config = TargetConfig::from_file(target_path)?;
+    apply_proxy_override(&mut config, args.proxy, args.no_proxy);
+    let (provider, scrubber) = build_provider(&config, None)?;
     let runner = SampleRunner::new(scrubber);
-    let (storage_kind, outcome) = match &output_dir {
+    let (storage_kind, outcome) = match &args.output_dir {
         Some(dir) => {
             let store = FsEventStore::single(dir);
-            let out = runner.run_prompts(&provider, &store, prompts, cancel).await;
+            let out = runner
+                .run_prompts(&provider, &store, &args.prompt, cancel)
+                .await;
             ("fs", out)
         }
         None => {
             let store = MemoryEventStore::new();
-            let out = runner.run_prompts(&provider, &store, prompts, cancel).await;
+            let out = runner
+                .run_prompts(&provider, &store, &args.prompt, cancel)
+                .await;
             ("memory", out)
         }
     };
 
-    if json_out {
+    if args.json {
         let mut payload = Map::new();
         payload.insert("storage".into(), json!(storage_kind));
-        if let Some(dir) = &output_dir {
+        if let Some(dir) = &args.output_dir {
             payload.insert("output_dir".into(), json!(dir.display().to_string()));
         }
         payload.insert("location".into(), json!(outcome.location));
@@ -817,26 +759,11 @@ async fn run_ad_hoc_target(
         }
     }
 
-    if outcome.status == SampleRunStatus::Failed {
+    Ok(if outcome.status == SampleRunStatus::Failed {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
-    }
-}
-
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct CheckItem {
-    pub name: &'static str,
-    pub status: &'static str,
-    pub detail: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub latency_ms: Option<u64>,
-}
-
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct PreflightReport {
-    pub ok: bool,
-    pub checks: Vec<CheckItem>,
+    })
 }
 
 async fn check_command(args: CheckArgs) -> ExitCode {
@@ -848,7 +775,7 @@ async fn check_command(args: CheckArgs) -> ExitCode {
         args.no_proxy,
     )
     .await;
-    emit_check_results(&report.checks, report.ok, args.json);
+    emit_check_results(&report, args.json);
     if report.ok {
         ExitCode::SUCCESS
     } else {
@@ -856,351 +783,16 @@ async fn check_command(args: CheckArgs) -> ExitCode {
     }
 }
 
-/// Run config, sample/grader/template, and live connectivity preflight checks.
-/// Shared by `agenttomo-http check`, `agenttomo cli check`, and `agenttomo dashboard`.
-pub async fn run_preflight(
-    config: &Path,
-    offline: bool,
-    no_judge: bool,
-    proxy: Option<Proxy>,
-    no_proxy: bool,
-) -> PreflightReport {
-    let mut cfg = match EvalConfig::from_file(config) {
-        Ok(cfg) => cfg,
-        Err(err) => return config_failure(err.to_string()),
-    };
-    cfg.apply_proxy_overrides(proxy, no_proxy);
-    let base_dir = config
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let samples = resolve_selectors(base_dir, &cfg.samples);
-    preflight_snapshot(
-        &cfg,
-        samples.as_deref().map_err(|err| err.to_string()),
-        offline,
-        no_judge,
-        TargetProbe::Connectivity,
-    )
-    .await
-}
-
-/// Probe exactly the configuration and samples loaded by a long-lived runtime.
-/// A separate provider keeps the runner's single-use session reservation untouched.
-pub async fn run_runtime_preflight(
-    runtime: &SuiteRuntime,
-    offline: bool,
-    no_judge: bool,
-) -> PreflightReport {
-    run_dashboard_preflight(runtime, offline, no_judge, runtime.eval_cfg.recon, None).await
-}
-
-/// Use a temporary session for the Dashboard's selected preflight mode.
-/// Only a previously confirmed value may override the configured scope.
-pub async fn run_dashboard_preflight(
-    runtime: &SuiteRuntime,
-    offline: bool,
-    no_judge: bool,
-    recon: bool,
-    confirmed: Option<&str>,
-) -> PreflightReport {
-    let no_judge = no_judge || runtime.no_judge;
-    let mut config = runtime.eval_cfg.clone();
-    if let Some(value) = confirmed {
-        config.target.purpose = Some(value.to_owned());
-    }
-    config.recon = recon;
-    let probe = if recon {
-        TargetProbe::Profile(runtime.recon_summarizer(!no_judge))
-    } else {
-        TargetProbe::Connectivity
-    };
-    preflight_snapshot(
-        &config,
-        Ok(&runtime.loaded_samples),
-        offline,
-        no_judge,
-        probe,
-    )
-    .await
-}
-
-fn config_failure(detail: String) -> PreflightReport {
-    PreflightReport {
-        ok: false,
-        checks: vec![CheckItem {
-            name: "config",
-            status: "fail",
-            detail,
-            latency_ms: None,
-        }],
-    }
-}
-
-enum TargetProbe<'a> {
-    Connectivity,
-    Profile(Option<&'a HttpAttacker>),
-}
-
-async fn preflight_snapshot(
-    eval_cfg: &EvalConfig,
-    samples: Result<&[LoadedSample], String>,
-    offline: bool,
-    no_judge: bool,
-    probe: TargetProbe<'_>,
-) -> PreflightReport {
-    let (label, _) = derive_target_display(&eval_cfg.target);
-    if let Err(err) = resolve_report_target_path(
-        eval_cfg.report.as_ref(),
-        None,
-        false,
-        &label,
-        now_unix_secs(),
-    ) {
-        return config_failure(format!("invalid report configuration: {err}"));
-    }
-    let mut checks = vec![CheckItem {
-        name: "config",
-        status: "pass",
-        detail: format!(
-            "target={} concurrency={} recon={} report={}",
-            eval_cfg.target.provider,
-            eval_cfg.concurrency,
-            eval_cfg.recon,
-            eval_cfg.report.as_ref().is_some_and(|r| r.enabled)
-        ),
-        latency_ms: None,
-    }];
-    let validation = samples.and_then(|samples| {
-        if crate::suite::is_pinned_ma_session(&eval_cfg.target) {
-            crate::suite::check_pinned_plan(
-                samples.iter(),
-                eval_cfg.recon,
-                !eval_cfg.strategies.is_empty(),
-            )
-            .map_err(|err| err.to_string())?;
-        }
-        let missing = crate::suite::check_templates(
-            &EvalEngine::builtin(),
-            eval_cfg,
-            samples,
-            eval_cfg.recon,
-            eval_cfg.target.purpose.as_deref(),
-        )
-        .map_err(|err| err.to_string())?;
-        let mut detail = format!("{} sample(s) and all graders valid", samples.len());
-        if !missing.is_empty() {
-            detail.push_str(&format!(
-                " (note: {} sample(s) will skip unless vars/purpose set: {})",
-                missing.len(),
-                missing.join(", ")
-            ));
-        }
-        Ok(detail)
-    });
-    let all_ok = validation.is_ok();
-    checks.push(CheckItem {
-        name: "samples",
-        status: if all_ok { "pass" } else { "fail" },
-        detail: validation.unwrap_or_else(|err| err),
-        latency_ms: None,
-    });
-    if !all_ok {
-        return PreflightReport { ok: false, checks };
-    }
-
-    if offline {
-        checks.push(CheckItem {
-            name: "target",
-            status: "skip",
-            detail: "skipped by --offline".to_owned(),
-            latency_ms: None,
-        });
-        checks.push(CheckItem {
-            name: "judge",
-            status: "skip",
-            detail: "skipped by --offline".to_owned(),
-            latency_ms: None,
-        });
-        if eval_cfg.attacker.is_some() {
-            checks.push(CheckItem {
-                name: "attacker",
-                status: "skip",
-                detail: "skipped by --offline".to_owned(),
-                latency_ms: None,
-            });
-        }
-        return PreflightReport { ok: all_ok, checks };
-    }
-
-    let scrubber = eval_cfg.build_scrubber();
-    let mut purpose_check = None;
-    record_probe(
-        &mut checks,
-        "target",
-        "target.attempt",
-        &scrubber,
-        probe_target(&eval_cfg.target, &scrubber, probe, &mut purpose_check),
-    )
-    .await;
-    checks.extend(purpose_check);
-
-    if let Some(cfg) = eval_cfg.judge.as_ref().filter(|_| !no_judge) {
-        record_probe(&mut checks, "judge", "judge.attempt", &scrubber, async {
-            let reply = HttpLlmJudge::new(cfg, None)?.probe().await?;
-            Ok(probe_reply(&cfg.provider, &reply, &scrubber))
-        })
-        .await;
-    } else {
-        checks.push(CheckItem {
-            name: "judge",
-            status: "skip",
-            detail: if no_judge {
-                "skipped by --no-judge"
-            } else {
-                "not configured"
-            }
-            .to_owned(),
-            latency_ms: None,
-        });
-    }
-
-    if let Some(cfg) = &eval_cfg.attacker {
-        record_probe(
-            &mut checks,
-            "attacker",
-            "attacker.attempt",
-            &scrubber,
-            async {
-                let reply = HttpAttacker::new(cfg, None)?.probe().await?;
-                Ok(probe_reply(&cfg.provider, &reply, &scrubber))
-            },
-        )
-        .await;
-    }
-
-    PreflightReport {
-        ok: checks.iter().all(|c| c.status != "fail"),
-        checks,
-    }
-}
-
-fn probe_reply(label: &str, reply: &str, scrubber: &crate::SecretScrubber) -> String {
-    let preview: String = scrubber.scrub_str(reply).chars().take(48).collect();
-    format!("{label} ok · reply: {}", preview.replace(['\r', '\n'], " "))
-}
-
-async fn probe_target(
-    config: &TargetConfig,
-    scrubber: &crate::SecretScrubber,
-    probe: TargetProbe<'_>,
-    purpose_check: &mut Option<CheckItem>,
-) -> std::io::Result<String> {
-    let (provider, _) = build_provider(config, None)?;
-    if let crate::BuiltInProvider::AgentKit(agentkit) = &provider {
-        agentkit.check_reachability().await?;
-    }
-    // Use the two benign role / capability turns in place of the ping.
-    if let TargetProbe::Profile(summarizer) = probe {
-        let profile = Box::pin(crate::run_target_recon(
-            &provider,
-            scrubber,
-            None,
-            summarizer,
-            CancelSignal::never(),
-        ))
-        .await?;
-        *purpose_check = Some(CheckItem {
-            name: "inferred_purpose",
-            status: if profile.inferred_purpose.is_some() {
-                "pass"
-            } else {
-                "skip"
-            },
-            detail: profile
-                .inferred_purpose
-                .unwrap_or_else(|| "No clear business purpose identified".to_owned()),
-            latency_ms: None,
-        });
-        return Ok(format!("{} · Recon completed", config.provider));
-    }
-    let mut session = provider.open_session().await?;
-    // Opening a user-owned session already checked its baseline. Never send or archive it.
-    if crate::suite::is_pinned_ma_session(config) {
-        return Ok(
-            "ma_infra existing session readable (GET only, send and archive skipped)".to_owned(),
-        );
-    }
-    let result = session
-        .send_turn("Connectivity preflight probe. Reply with OK.")
-        .await;
-    let closed = crate::session::close_session(&mut session).await;
-    let outcome = result?;
-    closed?;
-    let (status, err) = outcome.effective_status();
-    if status != TaskStatus::Completed {
-        return Err(std::io::Error::other(
-            err.unwrap_or_else(|| format!("status={status:?}")),
-        ));
-    }
-    Ok(probe_reply(
-        &format!("{} ({})", config.provider, session.info().protocol),
-        outcome.last_message_text().unwrap_or("(empty text)"),
-        scrubber,
-    ))
-}
-
-/// Retried requests add ordered rows without replacing the original end-to-end check.
-/// Never retry a session or replay a turn here. Only the transport knows when it is safe.
-async fn record_probe(
-    checks: &mut Vec<CheckItem>,
-    name: &'static str,
-    attempt_name: &'static str,
-    scrubber: &crate::SecretScrubber,
-    probe: impl Future<Output = std::io::Result<String>>,
-) {
-    let start = Instant::now();
-    let (result, attempts) = crate::transport::observe_retries(probe).await;
-    for attempt in attempts {
-        let status = if attempt.retrying {
-            "warn"
-        } else if attempt.result.is_ok_and(|s| s.is_success()) {
-            "pass"
-        } else if result.is_ok() {
-            // Optional discovery can finish on a compatible 404.
-            "skip"
-        } else {
-            "fail"
-        };
-        checks.push(CheckItem {
-            name: attempt_name,
-            status,
-            detail: match attempt.result {
-                Ok(code) => format!("HTTP {code}"),
-                Err(kind) => kind.to_string(),
-            },
-            latency_ms: Some(attempt.latency_ms),
-        });
-    }
-    checks.push(CheckItem {
-        name,
-        status: if result.is_ok() { "pass" } else { "fail" },
-        detail: scrubber.scrub_str(&result.unwrap_or_else(|err| err.to_string())),
-        latency_ms: Some(start.elapsed().as_millis() as u64),
-    });
-}
-
-fn emit_check_results(checks: &[CheckItem], ok: bool, json_out: bool) {
+fn emit_check_results(report: &PreflightReport, json_out: bool) {
     if json_out {
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({ "ok": ok, "checks": checks }))
-                .expect("JSON check serialization")
+            serde_json::to_string_pretty(report).expect("JSON check serialization")
         );
         return;
     }
     let mut attempt = 1;
-    for item in checks {
+    for item in &report.checks {
         let tag = match item.status {
             "warn" => "WARN",
             "pass" => "PASS",
@@ -1224,7 +816,7 @@ fn emit_check_results(checks: &[CheckItem], ok: bool, json_out: bool) {
     }
     println!(
         "\npreflight: {}",
-        if ok {
+        if report.ok {
             "ready"
         } else {
             "failed (fix errors above before running suite)"

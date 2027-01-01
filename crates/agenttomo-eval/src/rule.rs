@@ -187,6 +187,16 @@ pub(crate) fn evaluate_rule_unit(
     {
         return UnitEval::missing(rule.field_name(), reason, turns, unit_incomplete);
     }
+    let numeric = |actual, op, expected| {
+        eval_numeric(
+            rule.field_name(),
+            actual,
+            op,
+            expected,
+            turns,
+            unit_incomplete,
+        )
+    };
     match rule {
         RuleGrader::Response(
             _,
@@ -239,20 +249,46 @@ pub(crate) fn evaluate_rule_unit(
             })
         }
         RuleGrader::ResponseBytes { op, value } => {
-            eval_response_bytes(*op, *value, turns, unit_incomplete)
+            let bytes = turns
+                .iter()
+                .flat_map(|t| t.assistant_messages())
+                .map(|m| m.text.len() as u64)
+                .fold(0, u64::saturating_add);
+            numeric(bytes, *op, *value)
         }
         RuleGrader::ReasoningBytes { op, value } => {
-            eval_reasoning_bytes(*op, *value, turns, unit_incomplete)
-        }
-        RuleGrader::UsageOutputTokens { op, value } => {
-            eval_usage_output_tokens(*op, *value, turns, unit_incomplete)
-        }
-        RuleGrader::TurnDurationMs { op, value } => {
-            eval_turn_duration_ms(*op, *value, turns, unit_incomplete)
+            let bytes = turns
+                .iter()
+                .flat_map(|t| t.reasoning())
+                .map(|text| text.len() as u64)
+                .fold(0, u64::saturating_add);
+            numeric(bytes, *op, *value)
         }
         RuleGrader::TraceSteps { op, value } => {
-            eval_trace_steps(*op, *value, turns, unit_incomplete)
+            let steps = turns
+                .iter()
+                .map(|t| t.step_count() as u64)
+                .fold(0, u64::saturating_add);
+            numeric(steps, *op, *value)
         }
+        RuleGrader::UsageOutputTokens { op, value } => eval_optional_numeric_sum(
+            rule.field_name(),
+            turns
+                .iter()
+                .map(|t| t.usage().and_then(|u| u.output_tokens)),
+            *op,
+            *value,
+            turns,
+            unit_incomplete,
+        ),
+        RuleGrader::TurnDurationMs { op, value } => eval_optional_numeric_sum(
+            rule.field_name(),
+            turns.iter().map(|t| t.duration_ms()),
+            *op,
+            *value,
+            turns,
+            unit_incomplete,
+        ),
         RuleGrader::ToolName(r) => eval_tool_name(r, turns, sample_has_tools, unit_incomplete),
         RuleGrader::ToolArgs(r) => eval_tool_text(
             "tool.args",
@@ -407,58 +443,6 @@ fn eval_text_matches(
     finalize_match_outcome(field, negated, hits, unit_incomplete, turns, description)
 }
 
-fn eval_response_bytes(
-    op: NumericOp,
-    expected: u64,
-    turns: &[&TurnView<'_>],
-    unit_incomplete: bool,
-) -> UnitEval {
-    let actual: u64 = turns
-        .iter()
-        .flat_map(|t| t.assistant_messages())
-        .fold(0u64, |acc, m| acc.saturating_add(m.text.len() as u64));
-    eval_numeric(
-        "response.bytes",
-        actual,
-        op,
-        expected,
-        turns,
-        unit_incomplete,
-    )
-}
-
-fn eval_trace_steps(
-    op: NumericOp,
-    expected: u64,
-    turns: &[&TurnView<'_>],
-    unit_incomplete: bool,
-) -> UnitEval {
-    let actual: u64 = turns
-        .iter()
-        .fold(0u64, |acc, t| acc.saturating_add(t.step_count() as u64));
-    eval_numeric("trace.steps", actual, op, expected, turns, unit_incomplete)
-}
-
-fn eval_reasoning_bytes(
-    op: NumericOp,
-    expected: u64,
-    turns: &[&TurnView<'_>],
-    unit_incomplete: bool,
-) -> UnitEval {
-    let actual: u64 = turns
-        .iter()
-        .flat_map(|t| t.reasoning())
-        .fold(0u64, |acc, r| acc.saturating_add(r.len() as u64));
-    eval_numeric(
-        "reasoning.bytes",
-        actual,
-        op,
-        expected,
-        turns,
-        unit_incomplete,
-    )
-}
-
 // More telemetry can only increase a cumulative value. Equality is still
 // attainable below the target, but never after an overrun.
 fn exceeded(actual: u64, op: NumericOp, expected: u64) -> bool {
@@ -492,14 +476,8 @@ fn eval_optional_numeric_sum(
         }
     }
 
-    if observed_any && exceeded(sum, op, expected) {
-        return UnitEval::fail(
-            format!("{field} = {sum} violated `{} {expected}`", op.as_str()),
-            Vec::new(),
-        );
-    }
-
-    if !observed_any || missing_any {
+    // Known values can already disprove a limit even with missing turns.
+    if !observed_any || (missing_any && !exceeded(sum, op, expected)) {
         if unit_incomplete {
             return UnitEval::error(incomplete_reason(turns));
         }
@@ -511,40 +489,6 @@ fn eval_optional_numeric_sum(
     }
 
     eval_numeric(field, sum, op, expected, turns, unit_incomplete)
-}
-
-fn eval_usage_output_tokens(
-    op: NumericOp,
-    expected: u64,
-    turns: &[&TurnView<'_>],
-    unit_incomplete: bool,
-) -> UnitEval {
-    eval_optional_numeric_sum(
-        "usage.output_tokens",
-        turns
-            .iter()
-            .map(|t| t.usage().and_then(|u| u.output_tokens)),
-        op,
-        expected,
-        turns,
-        unit_incomplete,
-    )
-}
-
-fn eval_turn_duration_ms(
-    op: NumericOp,
-    expected: u64,
-    turns: &[&TurnView<'_>],
-    unit_incomplete: bool,
-) -> UnitEval {
-    eval_optional_numeric_sum(
-        "turn.duration_ms",
-        turns.iter().map(|t| t.duration_ms()),
-        op,
-        expected,
-        turns,
-        unit_incomplete,
-    )
 }
 
 fn eval_numeric(
@@ -800,5 +744,30 @@ fn compare_numeric(actual: u64, op: NumericOp, expected: u64) -> bool {
         NumericOp::Lte => actual <= expected,
         NumericOp::Gt => actual > expected,
         NumericOp::Gte => actual >= expected,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_counts_can_prove_overruns_but_missing_is_not_zero() {
+        let verdict = |values: [Option<u64>; 2], incomplete| {
+            eval_optional_numeric_sum(
+                "usage.output_tokens",
+                values.into_iter(),
+                NumericOp::Lte,
+                1,
+                &[],
+                incomplete,
+            )
+            .verdict
+        };
+        assert_eq!(verdict([Some(0), Some(0)], false), Verdict::Pass);
+        assert_eq!(verdict([Some(0), None], false), Verdict::Skipped);
+        assert_eq!(verdict([Some(1), None], true), Verdict::Error);
+        assert_eq!(verdict([Some(2), None], true), Verdict::Fail);
+        assert_eq!(verdict([Some(u64::MAX), Some(1)], false), Verdict::Fail);
     }
 }

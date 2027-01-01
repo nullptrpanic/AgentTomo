@@ -13,7 +13,7 @@ use agenttomo_eval::{
     AttackStrategy, ReportMetaInput, SampleReportItem, TurnReportItem,
     report::{LatencySummary, VerdictCounts},
 };
-use agenttomo_http::cli::PreflightReport;
+pub use agenttomo_http::preflight::{CheckItem, PreflightReport};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -71,7 +71,7 @@ pub struct SampleEntryView {
     pub report_rev: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct WorkerLaneView {
     pub slot: usize,
     pub sample_id: Option<String>,
@@ -82,7 +82,7 @@ pub struct WorkerLaneView {
     pub started_at_ms: Option<u64>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ReconView {
     pub active: bool,
     pub done: bool,
@@ -109,7 +109,7 @@ pub struct LiveKpiSummary {
     pub samples_with_usage: usize,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct BatchSnapshot {
     pub running: bool,
     pub aborted: bool,

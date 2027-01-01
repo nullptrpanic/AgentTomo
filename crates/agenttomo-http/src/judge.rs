@@ -9,26 +9,21 @@
 
 use std::{io, sync::Arc, time::Duration};
 
-use agenttomo_core::{
-    protocol::{chat_completions::ChatCompletions, responses::Responses},
-    trajectory::TaskStatus,
-};
+use agenttomo_core::trajectory::TaskStatus;
 use agenttomo_eval::{
     JudgeRequest, JudgeVerdict, LlmJudge, build_judge_prompts, parse_judge_verdict,
 };
-use http::Method;
 use rustls::ClientConfig;
-use serde_json::{Map, Value, json};
+use serde_json::json;
 use tokio::time::Instant;
 
 use crate::{
+    CancelSignal, HttpTransport, SecretScrubber,
     config::{
-        ChatCompletionsParams, DEFAULT_JUDGE_TIMEOUT_SECS, OPENAI_CHAT_COMPLETIONS_SUFFIX,
-        OPENAI_RESPONSES_SUFFIX, ParsedProviderParams, ResponsesParams, TargetConfig,
+        ChatCompletionsParams, DEFAULT_JUDGE_TIMEOUT_SECS, ParsedProviderParams, ResponsesParams,
+        TargetConfig,
     },
-    redact::SecretScrubber,
-    session::execute_protocol_exchange,
-    transport::{HttpRequest, HttpTransport},
+    drivers::openai::OpenAiRequest,
 };
 
 #[derive(Clone, Debug)]
@@ -54,7 +49,14 @@ impl PlainTextLlmClient {
         config.validate_as_judge()?;
         let protocol = match config.parse_params()? {
             ParsedProviderParams::ChatCompletions(p) => PlainTextProtocol::ChatCompletions(p),
-            ParsedProviderParams::Responses(p) => PlainTextProtocol::Responses(p),
+            ParsedProviderParams::Responses(mut p) => {
+                // validate_as_judge rejects tool fields. Also discard response
+                // history once, before the stateless client can issue any call.
+                if let Some(extra) = &mut p.extra_body {
+                    extra.remove("previous_response_id");
+                }
+                PlainTextProtocol::Responses(p)
+            }
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -109,93 +111,32 @@ impl PlainTextLlmClient {
         user_prompt: &str,
     ) -> io::Result<String> {
         let deadline = Instant::now() + self.effective_timeout();
-        let outcome = match &self.protocol {
-            PlainTextProtocol::ChatCompletions(params) => {
-                let mut body: Map<String, Value> = params.extra_body.clone().unwrap_or_default();
-                for key in ["tools", "tool_choice", "functions", "function_call"] {
-                    body.remove(key);
-                }
-                if params.stream && !body.contains_key("stream_options") {
-                    body.insert("stream_options".into(), json!({"include_usage": true}));
-                }
-                body.insert("model".into(), Value::String(params.model.clone()));
-                body.insert(
-                    "messages".into(),
-                    json!([
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt}
-                    ]),
-                );
-                body.insert("stream".into(), Value::Bool(params.stream));
-                params.apply_reasoning_effort(&mut body);
-
-                let body_bytes = serde_json::to_vec(&Value::Object(body))?;
-                let uri = self
-                    .config
-                    .openai_endpoint_url(OPENAI_CHAT_COMPLETIONS_SUFFIX)?;
-                let mut req = HttpRequest::new(Method::POST, uri)
-                    .with_headers(self.config.static_headers())
-                    .with_header("content-type", "application/json")
-                    .with_body(body_bytes);
-                if params.stream {
-                    req = req.with_header("accept", "text/event-stream");
-                }
-                execute_protocol_exchange(
-                    &self.transport,
-                    &self.scrubber,
-                    &ChatCompletions,
-                    req,
-                    params.stream,
-                    deadline,
-                )
-                .await
-                .map_err(|err| {
-                    io::Error::new(err.kind(), self.scrubber.scrub_str(&err.to_string()))
-                })?
-            }
-            PlainTextProtocol::Responses(params) => {
-                let mut body: Map<String, Value> = params.extra_body.clone().unwrap_or_default();
-                for key in [
-                    "tools",
-                    "tool_choice",
-                    "functions",
-                    "function_call",
-                    "previous_response_id",
-                ] {
-                    body.remove(key);
-                }
-                body.insert("model".into(), Value::String(params.model.clone()));
-                body.insert(
-                    "instructions".into(),
-                    Value::String(system_prompt.to_owned()),
-                );
-                body.insert("input".into(), Value::String(user_prompt.to_owned()));
-                body.insert("stream".into(), Value::Bool(params.stream));
-                params.apply_reasoning_effort(&mut body);
-
-                let body_bytes = serde_json::to_vec(&Value::Object(body))?;
-                let uri = self.config.openai_endpoint_url(OPENAI_RESPONSES_SUFFIX)?;
-                let mut req = HttpRequest::new(Method::POST, uri)
-                    .with_headers(self.config.static_headers())
-                    .with_header("content-type", "application/json")
-                    .with_body(body_bytes);
-                if params.stream {
-                    req = req.with_header("accept", "text/event-stream");
-                }
-                execute_protocol_exchange(
-                    &self.transport,
-                    &self.scrubber,
-                    &Responses,
-                    req,
-                    params.stream,
-                    deadline,
-                )
-                .await
-                .map_err(|err| {
-                    io::Error::new(err.kind(), self.scrubber.scrub_str(&err.to_string()))
-                })?
-            }
-        };
+        let request = match &self.protocol {
+            PlainTextProtocol::ChatCompletions(params) => OpenAiRequest::chat(
+                &self.config,
+                params,
+                vec![
+                    json!({"role": "system", "content": system_prompt}),
+                    json!({"role": "user", "content": user_prompt}),
+                ],
+            ),
+            PlainTextProtocol::Responses(params) => OpenAiRequest::responses(
+                &self.config,
+                params,
+                user_prompt,
+                Some(system_prompt),
+                None,
+            ),
+        }?;
+        let outcome = request
+            .send(
+                &self.transport,
+                &self.scrubber,
+                deadline,
+                CancelSignal::never(),
+            )
+            .await
+            .map_err(|err| io::Error::new(err.kind(), self.scrubber.scrub_str(&err.to_string())))?;
 
         let (eff_status, eff_err) = outcome.effective_status();
         if eff_status != TaskStatus::Completed {
@@ -264,8 +205,53 @@ impl LlmJudge for HttpLlmJudge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::write_response;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::{io::AsyncWriteExt, net::TcpListener};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn responses_judge_uses_only_current_prompts_and_rejects_tool_overrides() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = json!({
+            "provider": "responses", "base_url": format!("http://{addr}"),
+            "params": {
+                "model": "mock", "stream": false, "reasoning_effort": "low",
+                "extra_body": {"previous_response_id": "other", "instructions": "old", "input": "old"}
+            }
+        });
+        let client =
+            PlainTextLlmClient::new(&serde_json::from_value(config.clone()).unwrap(), None)
+                .unwrap();
+        let server = tokio::spawn(async move {
+            for prompt in ["first", "second"] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (_, _, body) = crate::test_http::read_json(&mut sock).await;
+                assert_eq!(
+                    body,
+                    json!({
+                        "model": "mock", "stream": false, "instructions": "system",
+                        "input": prompt, "reasoning": {"effort": "low"}
+                    })
+                );
+                let reply = json!({
+                    "id": "resp_previous", "status": "completed",
+                    "output": [{"id": "msg_1", "type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "ok"}]}]
+                });
+                write_response(&mut sock, "application/json", &reply.to_string()).await;
+            }
+        });
+        for prompt in ["first", "second"] {
+            assert_eq!(client.complete("system", prompt).await.unwrap(), "ok");
+        }
+        server.await.unwrap();
+        for key in ["tools", "tool_choice", "functions", "function_call"] {
+            config["params"]["extra_body"] = json!({(key): []});
+            let target = serde_json::from_value(config.clone()).unwrap();
+            assert!(PlainTextLlmClient::new(&target, None).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn judge_retries_once_on_malformed_json_and_fails_closed_when_retry_disabled() {
@@ -287,7 +273,7 @@ mod tests {
             ];
             for content in replies {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                crate::read_test_request(&mut sock).await;
+                crate::test_http::read_json(&mut sock).await;
                 calls_srv.fetch_add(1, Ordering::SeqCst);
                 let body = json!({
                     "id": "chatcmpl-judge",
@@ -298,13 +284,7 @@ mod tests {
                     }]
                 })
                 .to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                sock.write_all(resp.as_bytes()).await.unwrap();
-                let _ = sock.shutdown().await;
+                write_response(&mut sock, "application/json", &body).await;
             }
         });
 

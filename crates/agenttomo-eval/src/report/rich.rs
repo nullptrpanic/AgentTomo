@@ -44,18 +44,22 @@ impl DisplayText {
     }
 }
 
+fn push_escaped(out: &mut String, ch: char) {
+    match ch {
+        '&' => out.push_str("&amp;"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        '"' => out.push_str("&quot;"),
+        '\'' => out.push_str("&#x27;"),
+        _ => out.push(ch),
+    }
+}
+
 /// Strict HTML entity escaping covering element body and quoted attribute contexts.
 pub fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            _ => out.push(ch),
-        }
+        push_escaped(&mut out, ch);
     }
     out
 }
@@ -258,14 +262,7 @@ pub fn highlight_json(pretty_json: &str) -> String {
             _ => {
                 let ch = pretty_json[i..].chars().next().unwrap_or(' ');
                 i += ch.len_utf8();
-                match ch {
-                    '&' => out.push_str("&amp;"),
-                    '<' => out.push_str("&lt;"),
-                    '>' => out.push_str("&gt;"),
-                    '"' => out.push_str("&quot;"),
-                    '\'' => out.push_str("&#x27;"),
-                    _ => out.push(ch),
-                }
+                push_escaped(&mut out, ch);
             }
         }
     }
@@ -867,14 +864,7 @@ fn render_inline_md(raw_line: &str) -> String {
         // Plain character (HTML-escaped)
         let ch = raw_line[i..].chars().next().unwrap_or(' ');
         i += ch.len_utf8();
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            _ => out.push(ch),
-        }
+        push_escaped(&mut out, ch);
     }
     out
 }

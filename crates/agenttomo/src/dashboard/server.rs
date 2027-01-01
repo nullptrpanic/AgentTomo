@@ -42,7 +42,8 @@ use uuid::Uuid;
 
 use crate::backend::{
     BatchSnapshot, ChatSendRequest, CheckRequest, DashboardBackend, DashboardStateSnapshot,
-    LiveKpiSummary, PurposeView, RunSamplesRequest, SampleEntryView, TargetSummary,
+    LiveKpiSummary, PreflightReport, PurposeView, RunSamplesRequest, SampleEntryView,
+    TargetSummary,
 };
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
@@ -88,7 +89,7 @@ struct WireStateSnapshot<'a> {
     batch: &'a BatchSnapshot,
     kpis: &'a LiveKpiSummary,
     samples: &'a [SampleEntryView],
-    last_check: &'a Option<agenttomo_http::cli::PreflightReport>,
+    last_check: &'a Option<PreflightReport>,
 }
 
 #[derive(Serialize)]

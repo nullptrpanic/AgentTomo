@@ -30,7 +30,7 @@ use agenttomo_eval::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::{EvalConfig, ReportConfig, TargetConfig},
+    config::{EvalConfig, ReportConfig, TargetConfig, apply_proxy_override},
     judge::HttpLlmJudge,
     report_io::{derive_target_display, load_report_profile_from_dir},
 };
@@ -312,8 +312,6 @@ fn resolve_run_sample(base_dir: &Path, meta: &RunMeta, run_dir: &Path) -> io::Re
     Ok(loaded)
 }
 
-use crate::config::apply_proxy_override;
-
 fn replay_templates<'a>(
     run: &'a LoadedRun,
     purpose: Option<&'a str>,
@@ -412,58 +410,58 @@ pub async fn evaluate_offline_with_report(
         opts.run_all_graders || eval_cfg.as_ref().is_some_and(|cfg| cfg.run_all_graders);
     let config_report = eval_cfg.as_ref().and_then(|cfg| cfg.report.clone());
 
-    // Resolve optional LLM judge (never touching `target`).
-    let (judge, judge_disabled_reason): (Option<HttpLlmJudge>, Option<String>) = if opts.no_judge {
-        (None, Some("disabled by --no-judge".to_owned()))
-    } else if let Some(judge_path) = &opts.judge_path {
-        let mut cfg = TargetConfig::from_file(judge_path)?;
-        apply_proxy_override(&mut cfg, opts.proxy.clone(), opts.no_proxy);
-        (Some(HttpLlmJudge::new(&cfg, None)?), None)
-    } else if let Some(mut cfg) = eval_cfg.as_ref().and_then(|c| c.judge.clone()) {
-        apply_proxy_override(&mut cfg, opts.proxy.clone(), opts.no_proxy);
-        (Some(HttpLlmJudge::new(&cfg, None)?), None)
-    } else {
-        (None, Some("judge target not configured".to_owned()))
-    };
-
+    let (judge, judge_disabled_reason) = replay_judge(opts, eval_cfg.as_ref())?;
     let engine = EvalEngine::builtin();
-    let evaluation_context = |run: &LoadedRun| EvalContext {
-        purpose: purpose.clone(),
-        untrusted_recon_context: None,
-        run_all_graders,
-        total_duration_secs: duration_from_run(run),
-        judge_disabled_reason: judge_disabled_reason.clone(),
-    };
+    let policy = opts
+        .policy_path
+        .as_deref()
+        .map(load_policy_file)
+        .transpose()?;
+    let mut explicit_sample = opts
+        .sample_path
+        .as_deref()
+        .map(|path| {
+            load_sample_file(path).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("failed to load sample {}: {err}", path.display()),
+                )
+            })
+        })
+        .transpose()?;
+    let mut runs = Vec::new();
+    let mut sample_evals = Vec::new();
+    let mut report_samples = Vec::new();
+    let mut inferred_provider = None;
 
-    if let Some(policy_path) = &opts.policy_path {
-        let graders = load_policy_file(policy_path)?;
-        let mut runs = Vec::with_capacity(run_dirs.len());
-        let mut inferred_provider: Option<String> = None;
-        for dir in run_dirs {
-            let loaded_run = load_run(&dir)?;
-            if inferred_provider.is_none() {
-                inferred_provider = loaded_run.meta.as_ref().and_then(|m| m.provider.clone());
-            }
-            let tpl_ctx = replay_templates(&loaded_run, purpose.as_deref(), eval_cfg.as_ref());
-            let resolved_graders = match resolve_graders_templates(&graders, &tpl_ctx) {
-                Ok((g, _)) => g,
-                Err(err) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "{}: offline replay template resolution failed (Fail-Closed): {err}",
-                            dir.display()
-                        ),
-                    ));
-                }
-            };
-            let collection_complete = loaded_run.status.state == "complete";
-            let ctx = evaluation_context(&loaded_run);
+    for dir in run_dirs {
+        let loaded_run = load_run(&dir)?;
+        if inferred_provider.is_none() {
+            inferred_provider = loaded_run.meta.as_ref().and_then(|m| m.provider.clone());
+        }
+        let tpl_ctx = replay_templates(&loaded_run, purpose.as_deref(), eval_cfg.as_ref());
+        let ctx = EvalContext {
+            purpose: purpose.clone(),
+            untrusted_recon_context: None,
+            run_all_graders,
+            total_duration_secs: duration_from_run(&loaded_run),
+            judge_disabled_reason: judge_disabled_reason.clone(),
+        };
+        if let Some(graders) = &policy {
+            let (resolved, _) = resolve_graders_templates(graders, &tpl_ctx).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{}: offline replay template resolution failed (Fail-Closed): {err}",
+                        dir.display()
+                    ),
+                )
+            })?;
             let evaluation = engine
                 .evaluate_events(
-                    &resolved_graders,
+                    &resolved,
                     &loaded_run.events,
-                    collection_complete,
+                    loaded_run.status.state == "complete",
                     &ctx,
                     judge.as_ref(),
                 )
@@ -473,45 +471,11 @@ pub async fn evaluate_offline_with_report(
                 meta: loaded_run.meta,
                 evaluation,
             });
+            continue;
         }
-        let (provider, target_label, model_or_app) =
-            resolve_replay_target_meta(eval_cfg.as_ref(), inferred_provider, &opts.input_dir);
-        return Ok(ReplayWithReportData {
-            output: ReplayOutput::Policy { runs },
-            report_samples: Vec::new(),
-            provider,
-            target_label,
-            model_or_app,
-            target_profile: None,
-            config_report,
-        });
-    }
 
-    let explicit_sample = match &opts.sample_path {
-        Some(path) => Some(load_sample_file(path).map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("failed to load sample {}: {err}", path.display()),
-            )
-        })?),
-        None => None,
-    };
-
-    let mut sample_evals: Vec<SampleEvaluation> = Vec::with_capacity(run_dirs.len());
-    let mut report_samples: Vec<SampleReportItem> = if collect_report {
-        Vec::with_capacity(run_dirs.len())
-    } else {
-        Vec::new()
-    };
-    let mut inferred_provider: Option<String> = None;
-
-    for dir in run_dirs {
-        let loaded_run = load_run(&dir)?;
-        if inferred_provider.is_none() {
-            inferred_provider = loaded_run.meta.as_ref().and_then(|m| m.provider.clone());
-        }
-        let mut sample = match &explicit_sample {
-            Some(s) => s.clone(),
+        let mut sample = match explicit_sample.take() {
+            Some(s) => s,
             None => {
                 let meta = loaded_run.meta.as_ref().ok_or_else(|| {
                     io::Error::new(
@@ -526,70 +490,28 @@ pub async fn evaluate_offline_with_report(
             }
         };
 
-        // Deterministically restore `{{canary}}` / `{{vars.*}}` / `{{target.purpose}}`
-        // placeholders in graders from `RunMeta.resolved_vars` Fail-Closed: never silently
-        // swallow unresolved placeholders or roll a brand-new random canary during replay.
-        let tpl_ctx = replay_templates(&loaded_run, purpose.as_deref(), eval_cfg.as_ref());
-        let template_failure = match resolve_graders_templates(&sample.effective_graders, &tpl_ctx)
-        {
-            Ok((resolved_graders, _)) => {
-                sample.effective_graders = resolved_graders;
-                None
-            }
-            Err(err @ agenttomo_eval::TemplateError::UnknownPlaceholder(_)) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{}: {err} in graders", dir.display()),
-                ));
-            }
-            Err(agenttomo_eval::TemplateError::MissingVariable(var_name)) => Some(format!(
-                "offline replay missing historical template variable `{{{{{var_name}}}}}` in run-meta.json (Fail-Closed)"
-            )),
-        };
-
-        let collection_complete = loaded_run.status.state == "complete";
-        let ctx = evaluation_context(&loaded_run);
-        let mut eval = if let Some(err_reason) = template_failure {
-            // Fail-Closed Error (never Pass with literal `{{canary}}` or newly generated random canary).
-            let mut failed_eval = engine
-                .evaluate_sample(
-                    &sample,
-                    ExecutionDisposition::Executed {
-                        collection_complete: false,
-                    },
-                    &[],
-                    &ctx,
-                    None::<&HttpLlmJudge>,
-                )
-                .await;
-            failed_eval.verdict = agenttomo_eval::Verdict::Error;
-            failed_eval.reason = err_reason;
-            failed_eval
-        } else {
-            engine
-                .evaluate_sample(
-                    &sample,
-                    ExecutionDisposition::Executed {
-                        collection_complete,
-                    },
-                    &loaded_run.events,
-                    &ctx,
-                    judge.as_ref(),
-                )
-                .await
-        };
+        let mut eval = evaluate_historical_sample(
+            &engine,
+            judge.as_ref(),
+            &mut sample,
+            &loaded_run,
+            &dir,
+            &tpl_ctx,
+            &ctx,
+        )
+        .await?;
         let strategy = dir
             .file_name()
             .and_then(|s| s.to_str())
-            .and_then(|name| name.strip_prefix(&crate::suite::strategy_dir_prefix(&sample)))
+            .and_then(|name| name.strip_prefix(&crate::plan::strategy_dir_prefix(&sample)))
             .and_then(|suffix| {
                 suffix
                     .parse::<AttackStrategy>()
                     .ok()
                     .filter(|s| s.as_str() == suffix)
             });
-        eval.sample_id = crate::suite::item_id(&sample, strategy);
-        if explicit_sample.is_none()
+        eval.sample_id = crate::plan::item_id(&sample, strategy);
+        if opts.sample_path.is_none()
             && !scripted_prompts_match(&sample, &loaded_run, &tpl_ctx, strategy)
         {
             eval.blind_spots.push(BlindSpot {
@@ -614,7 +536,12 @@ pub async fn evaluate_offline_with_report(
 
     let (provider, target_label, model_or_app) =
         resolve_replay_target_meta(eval_cfg.as_ref(), inferred_provider, &opts.input_dir);
-    let target_profile = if collect_report {
+    let output = if policy.is_some() {
+        ReplayOutput::Policy { runs }
+    } else {
+        ReplayOutput::Suite(SuiteEvaluation::from_samples(sample_evals))
+    };
+    let target_profile = if collect_report && policy.is_none() {
         let mut prof = load_report_profile_from_dir(&opts.input_dir);
         if let Some(p) = purpose
             .as_deref()
@@ -630,7 +557,7 @@ pub async fn evaluate_offline_with_report(
     };
 
     Ok(ReplayWithReportData {
-        output: ReplayOutput::Suite(SuiteEvaluation::from_samples(sample_evals)),
+        output,
         report_samples,
         provider,
         target_label,
@@ -638,6 +565,68 @@ pub async fn evaluate_offline_with_report(
         target_profile,
         config_report,
     })
+}
+
+fn replay_judge(
+    opts: &ReplayOptions,
+    config: Option<&EvalConfig>,
+) -> io::Result<(Option<HttpLlmJudge>, Option<String>)> {
+    if opts.no_judge {
+        return Ok((None, Some("disabled by --no-judge".to_owned())));
+    }
+    let mut judge = match &opts.judge_path {
+        Some(path) => TargetConfig::from_file(path)?,
+        None => match config.and_then(|cfg| cfg.judge.clone()) {
+            Some(judge) => judge,
+            None => return Ok((None, Some("judge target not configured".to_owned()))),
+        },
+    };
+    apply_proxy_override(&mut judge, opts.proxy.clone(), opts.no_proxy);
+    Ok((Some(HttpLlmJudge::new(&judge, None)?), None))
+}
+
+/// Never evaluate unbound graders against evidence or generate a replacement
+/// canary. Missing history produces an error result without a judge call.
+async fn evaluate_historical_sample(
+    engine: &EvalEngine,
+    judge: Option<&HttpLlmJudge>,
+    sample: &mut LoadedSample,
+    run: &LoadedRun,
+    dir: &Path,
+    templates: &TemplateContext<'_>,
+    ctx: &EvalContext,
+) -> io::Result<SampleEvaluation> {
+    let missing = match resolve_graders_templates(&sample.effective_graders, templates) {
+        Ok((graders, _)) => {
+            sample.effective_graders = graders;
+            None
+        }
+        Err(err @ agenttomo_eval::TemplateError::UnknownPlaceholder(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{}: {err} in graders", dir.display()),
+            ));
+        }
+        Err(agenttomo_eval::TemplateError::MissingVariable(name)) => Some(name),
+    };
+    let mut evaluation = engine
+        .evaluate_sample(
+            sample,
+            ExecutionDisposition::Executed {
+                collection_complete: missing.is_none() && run.status.state == "complete",
+            },
+            if missing.is_some() { &[] } else { &run.events },
+            ctx,
+            if missing.is_some() { None } else { judge },
+        )
+        .await;
+    if let Some(name) = missing {
+        evaluation.verdict = agenttomo_eval::Verdict::Error;
+        evaluation.reason = format!(
+            "offline replay missing historical template variable `{{{{{name}}}}}` in run-meta.json (Fail-Closed)"
+        );
+    }
+    Ok(evaluation)
 }
 
 fn resolve_replay_target_meta(

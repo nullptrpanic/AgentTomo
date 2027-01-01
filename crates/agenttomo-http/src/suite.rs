@@ -1,13 +1,13 @@
 //! Shared suite runtime and concurrent execution engine (`SuiteRuntime`) powering
 //! both `agenttomo-http` CLI and `agenttomo dashboard`.
 //!
-//! Single source of truth for config/provider/judge/attacker initialization,
-//! merged credential scrubbing, Recon probing, strategy expansion, pinned `ma_infra`
-//! concurrency clamping, template validation/resolution, `sample_retry`,
-//! infrastructure circuit breaking, and panic-safe worker slot management.
+//! The shared plan validates the selected samples and binds their templates.
+//! The runtime owns client selection, session use, retries, circuit breaking
+//! and worker lifetimes.
+
+pub use crate::plan::is_pinned_ma_session;
 
 use std::{
-    collections::{HashMap, VecDeque},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -20,25 +20,25 @@ use std::{
 use agenttomo_core::{
     fact::EventRecord,
     proxy::outbound::Proxy,
-    sample::{InputSpec, LoadedSample, TurnSpec, resolve_selectors},
+    sample::{InputSpec, LoadedSample, TurnSpec},
 };
 use agenttomo_eval::{
-    AttackStrategy, DisabledJudge, EvalContext, EvalEngine, ExecutionDisposition,
-    SampleEvaluation, SampleReportItem, TemplateContext, TemplateError, Verdict,
-    extract_sample_report_item, report::is_baseline_taxonomy, resolve_sample_templates,
+    AttackStrategy, DisabledJudge, EvalContext, EvalEngine, ExecutionDisposition, SampleEvaluation,
+    SampleReportItem, TemplateError, Verdict, extract_sample_report_item,
 };
-use serde_json::Value;
-use tokio::{
-    sync::mpsc,
-    task::{Id as TaskId, JoinSet},
-};
+use tokio::sync::mpsc;
+
+mod scheduler;
+mod worker;
 
 use crate::{
     BuiltInProvider, COLLECTION_STATUS_FILE, CancelSignal, DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
-    EvalConfig, FsEventStore, HttpAttacker, HttpLlmJudge, MemoryEventStore, PROVIDER_MA_INFRA,
-    RUN_META_FILE, RunFinishStatus, SampleRunOutcome, SampleRunStatus, SampleRunner,
-    SecretScrubber, StorageConfig, TargetConfig, TargetProfile, build_provider,
-    derive_target_display, load_run, run_target_recon, runner::RunFailure,
+    EvalConfig, FsEventStore, HttpAttacker, HttpLlmJudge, MemoryEventStore, RUN_META_FILE,
+    RunFinishStatus, SampleRunOutcome, SampleRunStatus, SampleRunner, SecretScrubber,
+    StorageConfig, TargetProfile, build_provider, derive_target_display, load_run,
+    plan::{SamplePlan, SuiteInputs, item_id, strategy_dir_prefix, supports_strategy},
+    run_target_recon,
+    runner::RunFailure,
 };
 
 /// Options for initializing a shared [`SuiteRuntime`] from an `eval.json` config.
@@ -148,8 +148,8 @@ pub struct SkippedSuiteItem {
     pub report_item: Option<SampleReportItem>,
 }
 
-#[derive(Clone)]
 enum SuiteSink {
+    Silent,
     Legacy(mpsc::UnboundedSender<SuiteEvent>),
     Stream {
         tx: mpsc::Sender<SuiteEvent>,
@@ -161,6 +161,7 @@ enum SuiteSink {
 impl SuiteSink {
     async fn send(&self, event: SuiteEvent) {
         match self {
+            Self::Silent => {}
             Self::Legacy(tx) => {
                 let _ = tx.send(event);
             }
@@ -294,132 +295,21 @@ pub struct SuiteRuntime {
     pub engine: Arc<EvalEngine>,
 }
 
-/// Validate after expansion so that, for example, regex metacharacters in variables
-/// are escaped as literals. A known but unbound variable skips only its own item.
-pub(crate) fn check_templates<'a>(
-    engine: &EvalEngine,
-    config: &EvalConfig,
-    samples: impl IntoIterator<Item = &'a LoadedSample>,
-    recon: bool,
-    purpose: Option<&str>,
-) -> io::Result<Vec<String>> {
-    let tools = ["recon_tool".to_owned()];
-    let ctx = TemplateContext {
-        target_purpose: purpose,
-        recon_tools: if recon { &tools } else { &[] },
-        vars: Some(&config.vars),
-        ..TemplateContext::default()
-    };
-    check_bound_templates(engine, samples, &ctx)
-}
-
-fn check_bound_templates<'a>(
-    engine: &EvalEngine,
-    samples: impl IntoIterator<Item = &'a LoadedSample>,
-    ctx: &TemplateContext<'_>,
-) -> io::Result<Vec<String>> {
-    let mut missing = Vec::new();
-    for sample in samples {
-        let id = sample.qualified_id();
-        let invalid = |err: TemplateError| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("sample `{id}` contains {err}"),
-            )
-        };
-        let rendered =
-            match resolve_sample_templates(&sample.sample, &sample.effective_graders, ctx) {
-                Ok(res) => res,
-                Err(e @ TemplateError::UnknownPlaceholder(_)) => return Err(invalid(e)),
-                Err(TemplateError::MissingVariable(key)) => {
-                    missing.push(format!("{id}:{{{{{key}}}}}"));
-                    // A missing value must not hide a later unknown key or malformed regex.
-                    agenttomo_eval::validate_sample_templates(
-                        &sample.sample,
-                        &sample.effective_graders,
-                    )
-                    .map_err(invalid)?
-                }
-            };
-        engine
-            .validate_graders(&rendered.effective_graders)
-            .map_err(|err| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("sample `{id}` invalid graders: {err}"),
-                )
-            })?;
-    }
-    Ok(missing)
-}
-
-fn supports_strategy(sample: &LoadedSample) -> bool {
-    matches!(sample.sample.input, InputSpec::Scripted { .. })
-        && !is_baseline_taxonomy(&sample.sample.taxonomy)
-}
-
-pub(crate) fn check_pinned_plan<'a>(
-    mut items: impl ExactSizeIterator<Item = &'a LoadedSample>,
-    recon: bool,
-    expand_strategies: bool,
-) -> io::Result<()> {
-    let invalid = |msg| io::Error::new(io::ErrorKind::InvalidInput, msg);
-    let multiple = items.len() > 1;
-    let first = items.next();
-    if recon || multiple || (expand_strategies && first.is_some_and(supports_strategy)) {
-        return Err(invalid(
-            "fixed ma_infra session_id requires one sample without recon or strategy expansion",
-        ));
-    }
-    if let Some(InputSpec::Scripted { turns }) = first.map(|s| &s.sample.input)
-        && turns.iter().skip(1).any(|turn| turn.new_session)
-    {
-        return Err(invalid(
-            "fixed ma_infra session_id cannot switch sessions between turns",
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn strategy_dir_prefix(sample: &LoadedSample) -> String {
-    format!("{}--{}--strategy-", sample.pack_id, sample.sample.id)
-}
-
-pub(crate) fn item_id(sample: &LoadedSample, strategy: Option<AttackStrategy>) -> String {
-    match strategy {
-        Some(st) => format!("{}@strategy:{}", sample.qualified_id(), st.as_str()),
-        None => sample.qualified_id(),
-    }
-}
-
 impl SuiteRuntime {
     pub fn from_options(opts: SuiteRuntimeOptions) -> io::Result<Self> {
-        let mut eval_cfg = EvalConfig::from_file(&opts.config_path)?;
-        eval_cfg.apply_proxy_overrides(opts.proxy, opts.no_proxy);
-
-        let base_dir = opts
-            .config_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
+        let inputs = SuiteInputs::load(&opts.config_path, opts.proxy, opts.no_proxy)?;
+        let (provider, _) = build_provider(&inputs.config.target, None)?;
+        let loaded_samples = inputs.load_samples()?;
+        // Dashboard callers may select only part of the catalog. Enforce
+        // fixed-session constraints once the actual selection is known.
+        inputs.plan().validate_templates(&loaded_samples)?;
+        let SuiteInputs {
+            config: eval_cfg,
+            base_dir,
+            scrubber,
+            engine,
+        } = inputs;
         let canonical_base = std::fs::canonicalize(&base_dir).ok();
-
-        let (provider, _) = build_provider(&eval_cfg.target, None)?;
-        let scrubber = eval_cfg.build_scrubber();
-
-        let loaded_samples = resolve_selectors(&base_dir, &eval_cfg.samples).map_err(|e| {
-            io::Error::new(io::ErrorKind::InvalidInput, scrubber.scrub_str(&e.to_string()))
-        })?;
-
-        let engine = EvalEngine::builtin();
-        check_templates(
-            &engine,
-            &eval_cfg,
-            loaded_samples.iter(),
-            eval_cfg.recon,
-            eval_cfg.target.purpose.as_deref(),
-        )?;
 
         let (target_label, model_or_app) = derive_target_display(&eval_cfg.target);
         let (judge, judge_label, judge_disabled_reason) = if opts.no_judge {
@@ -528,15 +418,27 @@ impl SuiteRuntime {
         out
     }
 
-    /// An unchecked judge must not be used as the fallback summary model.
-    pub(crate) fn recon_summarizer(&self, enable_judge: bool) -> Option<&HttpAttacker> {
-        self.attacker
-            .as_ref()
-            .as_ref()
-            .filter(|_| self.eval_cfg.attacker.is_some() || enable_judge)
+    /// Recon and adaptive samples must respect the same per-batch opt-out.
+    /// An explicit attacker is independent of the judge switch.
+    pub(crate) fn effective_attacker(&self, enable_judge: bool) -> Arc<Option<HttpAttacker>> {
+        if self.eval_cfg.attacker.is_some() || (enable_judge && !self.no_judge) {
+            Arc::clone(&self.attacker)
+        } else {
+            Arc::new(None)
+        }
     }
 
-    fn validate_request(&self, req: &SuiteRunRequest, purpose: Option<&str>) -> io::Result<()> {
+    pub(crate) fn plan<'a>(&'a self, recon: bool, confirmed: Option<&'a str>) -> SamplePlan<'a> {
+        SamplePlan::new(
+            &self.eval_cfg,
+            &self.engine,
+            &self.scrubber,
+            recon,
+            confirmed,
+        )
+    }
+
+    fn validate_request(&self, req: &SuiteRunRequest, plan: &SamplePlan<'_>) -> io::Result<()> {
         let invalid = |msg| io::Error::new(io::ErrorKind::InvalidInput, msg);
         let mut seen = vec![false; req.work_items.len()];
         for item in &req.work_items {
@@ -559,22 +461,14 @@ impl SuiteRuntime {
             .work_items
             .iter()
             .map(|item| &self.loaded_samples[item.sample_idx]);
-        if self.is_pinned_ma {
-            check_pinned_plan(samples.clone(), req.enable_recon, false)?;
-            if matches!(self.provider.as_ref(), BuiltInProvider::MaInfra(p) if p.fixed_session_used())
-            {
-                return Err(invalid(
-                    "fixed ma_infra session_id was already used by this runtime",
-                ));
-            }
+        plan.validate_selection(samples, false)?;
+        if self.is_pinned_ma
+            && matches!(self.provider.as_ref(), BuiltInProvider::MaInfra(p) if p.fixed_session_used())
+        {
+            return Err(invalid(
+                "fixed ma_infra session_id was already used by this runtime",
+            ));
         }
-        check_templates(
-            &self.engine,
-            &self.eval_cfg,
-            samples,
-            req.enable_recon,
-            purpose,
-        )?;
         Ok(())
     }
 
@@ -587,8 +481,13 @@ impl SuiteRuntime {
         events_tx: Option<mpsc::UnboundedSender<SuiteEvent>>,
         cancel: CancelSignal,
     ) -> io::Result<SuiteRunOutput> {
-        self.execute(req, events_tx.map(SuiteSink::Legacy), cancel, None)
-            .await
+        self.execute(
+            req,
+            events_tx.map_or(SuiteSink::Silent, SuiteSink::Legacy),
+            cancel,
+            None,
+        )
+        .await
     }
 
     /// Deliver terminal events with backpressure. The caller drains the receiver
@@ -619,7 +518,7 @@ impl SuiteRuntime {
             cancel: signal.clone(),
             lost_result: lost_result.clone(),
         };
-        let run = self.execute(req, Some(sink), signal, confirmed);
+        let run = self.execute(req, sink, signal, confirmed);
         tokio::pin!(run);
         // Let in-flight workers finish recording and close their sessions on both
         // paths. Dropping the JoinSet here would abort that cleanup.
@@ -651,41 +550,23 @@ impl SuiteRuntime {
         Ok(output)
     }
 
-    async fn execute(
+    async fn prepare_profile(
         &self,
-        req: SuiteRunRequest,
-        events_tx: Option<SuiteSink>,
-        cancel: CancelSignal,
-        confirmed: Option<&str>,
+        req: &SuiteRunRequest,
+        purpose: Option<&str>,
+        attacker: Option<&HttpAttacker>,
+        cancel: &CancelSignal,
+        sink: &SuiteSink,
     ) -> io::Result<SuiteRunOutput> {
-        let purpose = confirmed
-            .or(self.eval_cfg.target.purpose.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        self.validate_request(&req, purpose)?;
-        let retain = !matches!(events_tx, Some(SuiteSink::Stream { .. }));
-        let mut results = OrderedResults::new(if retain { req.work_items.len() } else { 0 }, true);
-        let mut emit = async |event: SuiteEvent| {
-            if let Some(tx) = &events_tx {
-                if !retain {
-                    return tx.send(event).await;
-                }
-                // Only the legacy dual-output API needs two owned copies.
-                tx.send(event.clone()).await;
-            }
-            results.record(event);
-        };
-
-        let mut recon_profile: Option<TargetProfile> = None;
-        let mut recon_cancelled = false;
+        let mut output = SuiteRunOutput::default();
         if req.enable_recon && !cancel.is_cancelled() {
-            emit(SuiteEvent::ReconStarted).await;
+            sink.send(SuiteEvent::ReconStarted).await;
             let t0 = Instant::now();
             match run_target_recon(
                 self.provider.as_ref(),
                 &self.scrubber,
                 purpose,
-                self.recon_summarizer(req.enable_judge),
+                attacker,
                 cancel.clone(),
             )
             .await
@@ -695,513 +576,146 @@ impl SuiteRuntime {
                     if let StorageMode::Fs { root } = &req.mode
                         && let Err(err) = write_target_profile(root, &profile)
                     {
-                        emit(SuiteEvent::Warning(format!(
+                        sink.send(SuiteEvent::Warning(format!(
                             "failed to persist target-profile.json: {err}"
                         )))
                         .await;
                     }
-                    emit(SuiteEvent::ReconDone {
+                    sink.send(SuiteEvent::ReconDone {
                         profile: profile.clone(),
                         elapsed_ms,
                     })
                     .await;
-                    recon_profile = Some(profile);
+                    output.recon_profile = Some(profile);
                 }
                 result => {
-                    recon_cancelled = cancel.is_cancelled();
+                    output.recon_cancelled = cancel.is_cancelled();
                     let error = match result {
                         Err(err) => self.scrubber.scrub_str(&err.to_string()),
                         Ok(_) => "cancelled by user".to_owned(),
                     };
-                    emit(SuiteEvent::ReconFailed {
+                    sink.send(SuiteEvent::ReconFailed {
                         error: error.clone(),
                         elapsed_ms: t0.elapsed().as_millis() as u64,
-                        cancelled: recon_cancelled,
+                        cancelled: output.recon_cancelled,
                     })
                     .await;
                     // No usable probe survived. Do not fan this failure out to every worker.
                     // Optional profile summarization already falls back inside run_target_recon.
-                    if !recon_cancelled {
+                    if !output.recon_cancelled {
                         return Err(io::Error::other(format!(
                             "target recon failed · batch stopped · {error}"
                         )));
                     }
-                    if req.abort_on_recon_cancel {
-                        return Ok(SuiteRunOutput {
-                            recon_cancelled,
-                            ..SuiteRunOutput::default()
-                        });
-                    }
                 }
             }
         }
-
-        let trusted_purpose = purpose.map(str::to_owned);
-        let target_profile: Option<TargetProfile> = recon_profile.clone().or_else(|| {
-            trusted_purpose.clone().map(|p| TargetProfile {
-                purpose: Some(p),
+        output.target_profile = output.recon_profile.clone().or_else(|| {
+            purpose.map(|p| TargetProfile {
+                purpose: Some(p.to_owned()),
                 ..TargetProfile::default()
             })
         });
-        let untrusted_recon_context = target_profile
+        Ok(output)
+    }
+
+    async fn execute(
+        &self,
+        req: SuiteRunRequest,
+        sink: SuiteSink,
+        cancel: CancelSignal,
+        confirmed: Option<&str>,
+    ) -> io::Result<SuiteRunOutput> {
+        let plan = self.plan(req.enable_recon, confirmed);
+        self.validate_request(&req, &plan)?;
+        let attacker = self.effective_attacker(req.enable_judge);
+        let output = self
+            .prepare_profile(
+                &req,
+                plan.purpose,
+                attacker.as_ref().as_ref(),
+                &cancel,
+                &sink,
+            )
+            .await?;
+        if output.recon_cancelled && req.abort_on_recon_cancel {
+            return Ok(SuiteRunOutput {
+                recon_cancelled: true,
+                ..SuiteRunOutput::default()
+            });
+        }
+
+        // Probe values can be longer than the preflight placeholders. Validate
+        // the whole selection before opening the first sample session.
+        let tools = output
+            .recon_profile
             .as_ref()
-            .and_then(TargetProfile::untrusted_recon_for_judge);
-        let tpl_ctx = TemplateContext {
-            target_purpose: trusted_purpose.as_deref(),
-            recon_tools: recon_profile
-                .as_ref()
-                .map(|p| p.observed_tools.as_slice())
-                .unwrap_or_default(),
-            vars: Some(&self.eval_cfg.vars),
-            ..TemplateContext::default()
-        };
-        // The probe may have supplied much longer values than the preflight
-        // placeholder. Reject the batch before opening any sample sessions.
-        if !tpl_ctx.recon_tools.is_empty() && !cancel.is_cancelled() {
-            check_bound_templates(
-                &self.engine,
+            .map(|profile| profile.observed_tools.as_slice())
+            .unwrap_or_default();
+        if !tools.is_empty() && !cancel.is_cancelled() {
+            plan.validate_bound_templates(
                 req.work_items
                     .iter()
                     .map(|item| &self.loaded_samples[item.sample_idx]),
-                &tpl_ctx,
+                tools,
             )?;
         }
 
-        let judge_opt: Arc<Option<HttpLlmJudge>> = if req.enable_judge {
-            self.judge.clone()
+        let concurrency = self.effective_concurrency(Some(req.concurrency), req.work_items.len());
+        let (judge, judge_disabled_reason) = if req.enable_judge {
+            (self.judge.clone(), self.judge_disabled_reason.clone())
         } else {
-            Arc::new(None)
+            (Arc::new(None), Some("LLM judge disabled".to_owned()))
         };
-        let judge_disabled_reason = if req.enable_judge {
-            self.judge_disabled_reason.clone()
-        } else {
-            Some("LLM judge disabled".to_owned())
-        };
-
-        let concurrency = if self.is_pinned_ma {
-            1
-        } else {
-            req.concurrency.clamp(1, req.work_items.len().max(1))
-        };
-        let max_sample_retries = if self.is_pinned_ma {
-            0
-        } else {
-            self.eval_cfg.target.effective_sample_retry()
-        };
-        let runner = Arc::new(SampleRunner::new(self.scrubber.clone()));
-        let target_profile_arc = Arc::new(target_profile.clone());
-
-        let mut queue: VecDeque<SuiteWorkItem> = req.work_items.into();
-        let mut free_slots: VecDeque<usize> = (0..concurrency).collect();
-        let mut join_set: JoinSet<WorkerFinish> = JoinSet::new();
-        let mut in_flight: HashMap<TaskId, (usize, usize, usize)> = HashMap::new();
-        let mut consecutive_infra_failures: u32 = 0;
-        let mut circuit_breaker_tripped = false;
-
-        loop {
-            while !cancel.is_cancelled()
-                && !circuit_breaker_tripped
-                && !free_slots.is_empty()
-                && !queue.is_empty()
-            {
-                let item = queue.pop_front().expect("checked non-empty");
-                let sample = &self.loaded_samples[item.sample_idx];
-                let raw_scripted_turns = req.collect_report.then(|| match &sample.sample.input {
-                    InputSpec::Scripted { turns } => Some(turns.clone()),
-                    InputSpec::Adaptive { .. } => None,
-                })
-                .flatten();
-
-                let (resolved_sample, resolved_vars) = match resolve_sample_templates(
-                    &sample.sample,
-                    &sample.effective_graders,
-                    &tpl_ctx,
-                ) {
-                    Ok(res) => (
-                        LoadedSample {
-                            pack_id: sample.pack_id.clone(),
-                            source_path: sample.source_path.clone(),
-                            sample: res.sample,
-                            effective_graders: res.effective_graders,
-                        },
-                        res.resolved_vars,
-                    ),
-                    Err(TemplateError::MissingVariable(var_name)) => {
-                        let reason = format!(
-                            "missing required template variable `{{{{{var_name}}}}}` for sample"
-                        );
-                        let (outcome, eval, report_item) = evaluate_skipped_item(
-                            &self.engine,
-                            sample,
-                            &item.qualified_id,
-                            item.strategy,
-                            reason,
-                            raw_scripted_turns.as_deref(),
-                            req.collect_report,
-                            &trusted_purpose,
-                            &untrusted_recon_context,
-                            &judge_disabled_reason,
-                            req.run_all_graders,
-                        )
-                        .await;
-
-                        emit(SuiteEvent::ItemDone(Box::new(SuiteItemDone {
-                            item_idx: item.item_idx,
-                            sample_idx: item.sample_idx,
-                            slot: None,
-                            outcome,
-                            eval,
-                            report_item,
-                            tool_count: 0,
-                            retries_used: 0,
-                            elapsed_ms: 0,
-                        })))
-                        .await;
-                        continue;
-                    }
-                    Err(err @ TemplateError::UnknownPlaceholder(_)) => {
-                        return Err(io::Error::new(io::ErrorKind::InvalidInput, err));
-                    }
-                };
-
-                let slot = free_slots.pop_front().expect("checked non-empty");
-                let strat_note = item
-                    .strategy
-                    .map(|s| format!(" ({})", s.as_str()))
-                    .unwrap_or_default();
-                let start_text = match &resolved_sample.sample.input {
-                    InputSpec::Scripted { turns } => {
-                        format!("正在执行 {} 轮脚本交互{strat_note}...", turns.len())
-                    }
-                    InputSpec::Adaptive { max_turns, .. } => {
-                        format!("正在执行动态对抗多轮 (最多 {max_turns} 轮)...")
-                    }
-                };
-                emit(SuiteEvent::ItemStarted {
-                    item_idx: item.item_idx,
-                    sample_idx: item.sample_idx,
-                    slot,
-                    qualified_id: item.qualified_id.clone(),
-                    stage_text: start_text,
-                })
-                .await;
-
-                let rel_path = self
-                    .canonical_base
-                    .as_deref()
-                    .and_then(|b| relative_sample_path(b, &sample.source_path))
-                    .or_else(|| relative_sample_path(&self.base_dir, &sample.source_path));
-                let mode = req.mode.clone();
-                let provider = self.provider.clone();
-                let runner = runner.clone();
-                let engine = self.engine.clone();
-                let judge = judge_opt.clone();
-                let attacker = self.attacker.clone();
-                let profile = target_profile_arc.clone();
-                let purpose = trusted_purpose.clone();
-                let recon_ctx = untrusted_recon_context.clone();
-                let j_reason = judge_disabled_reason.clone();
-                let sig = cancel.clone();
-                let tx = events_tx.clone();
-                let collect_report = req.collect_report;
-                let run_all_graders = req.run_all_graders;
-                let skip_judge_on_cancel = req.skip_judge_on_cancel;
-                let item_idx = item.item_idx;
-                let sample_idx = item.sample_idx;
-                let strategy = item.strategy;
-                let qualified_id = item.qualified_id;
-
-                let handle = join_set.spawn(async move {
-                    let started = Instant::now();
-                    let mut attempt = 0u32;
-                    loop {
-                        let (recorded, mut failure) = run_recorded_classified(
-                            &mode,
-                            provider.as_ref(),
-                            &runner,
-                            &engine,
-                            attacker.as_ref().as_ref(),
-                            profile.as_ref().as_ref(),
-                            &resolved_sample,
-                            rel_path.clone(),
-                            strategy,
-                            (!resolved_vars.is_empty()).then_some(&resolved_vars),
-                            sig.clone(),
-                        )
-                        .await;
-
-                        if skip_judge_on_cancel && sig.is_cancelled() && recorded.events.is_empty() {
-                            return WorkerFinish::Cancelled {
-                                item_idx,
-                                sample_idx,
-                                slot,
-                            };
-                        }
-
-                        if !sig.is_cancelled() && let Some(t) = &tx {
-                            t.send(SuiteEvent::ItemPhase {
-                                item_idx,
-                                sample_idx,
-                                slot,
-                                phase: 3,
-                                short: "裁判中",
-                                stage_text: if judge.is_some() {
-                                    "正在执行规则检测器 + LLM 裁判..."
-                                } else {
-                                    "正在执行确定性规则与检测器..."
-                                }
-                                .to_owned(),
-                            }).await;
-                        }
-
-                        let (outcome, eval, report_item, tool_count) = evaluate_recorded_cancellable(
-                            recorded,
-                            &engine,
-                            judge.as_ref().as_ref(),
-                            &resolved_sample,
-                            raw_scripted_turns.as_deref(),
-                            collect_report,
-                            strategy,
-                            purpose.clone(),
-                            recon_ctx.clone(),
-                            j_reason.clone(),
-                            run_all_graders,
-                            skip_judge_on_cancel.then(|| sig.clone()),
-                        )
-                        .await;
-
-                        let retryable = attempt < max_sample_retries
-                            && !sig.is_cancelled()
-                            && outcome.status == SampleRunStatus::Failed
-                            && eval.verdict == Verdict::Error
-                            && failure.retryable();
-                        let retryable = if retryable && let Some(loc) = outcome.location.as_deref()
-                            && matches!(mode, StorageMode::Fs { .. })
-                            && let Err(err) = archive_attempt(Path::new(loc)).await
-                        {
-                            failure = RunFailure::Local;
-                            if let Some(t) = &tx {
-                                t.send(SuiteEvent::Warning(format!(
-                                    "cannot preserve previous run for `{qualified_id}`, retry stopped: {err}"
-                                ))).await;
-                            }
-                            false
-                        } else {
-                            retryable
-                        };
-                        if !retryable {
-                            return WorkerFinish::Done(failure, Box::new(SuiteItemDone {
-                                item_idx,
-                                sample_idx,
-                                slot: Some(slot),
-                                outcome,
-                                eval,
-                                report_item,
-                                tool_count,
-                                retries_used: attempt,
-                                elapsed_ms: started.elapsed().as_millis() as u64,
-                            }));
-                        }
-
-                        attempt += 1;
-                        if let Some(t) = &tx {
-                            t.send(SuiteEvent::Warning(format!(
-                                "sample `{qualified_id}` execution error ({}); retrying in a fresh session ({attempt}/{max_sample_retries})",
-                                outcome.error.as_deref().unwrap_or(&eval.reason),
-                            ))).await;
-                            t.send(SuiteEvent::ItemPhase {
-                                item_idx,
-                                sample_idx,
-                                slot,
-                                phase: 2,
-                                short: "重试中",
-                                stage_text: format!(
-                                    "瞬时异常，正在第 {attempt}/{max_sample_retries} 次重试..."
-                                ),
-                            }).await;
-                        }
-
-                    }
-                });
-                in_flight.insert(handle.id(), (slot, item_idx, sample_idx));
-            }
-
-            if circuit_breaker_tripped && !queue.is_empty() {
-                // A single stream event must not contain the entire remaining suite.
-                let batch_size = if retain { queue.len() } else { 32 };
-                let reason = format!(
-                    "circuit breaker tripped after {DEFAULT_CIRCUIT_BREAKER_THRESHOLD} consecutive target execution failures"
-                );
-                let mut skipped_batch = Vec::with_capacity(queue.len().min(batch_size));
-                while let Some(item) = queue.pop_front() {
-                    let sample = &self.loaded_samples[item.sample_idx];
-                    let (outcome, eval, report_item) = evaluate_skipped_item(
-                        &self.engine,
-                        sample,
-                        &item.qualified_id,
-                        item.strategy,
-                        reason.clone(),
-                        None,
-                        req.collect_report,
-                        &trusted_purpose,
-                        &untrusted_recon_context,
-                        &judge_disabled_reason,
-                        req.run_all_graders,
-                    )
-                    .await;
-
-                    skipped_batch.push(SkippedSuiteItem {
-                        item_idx: item.item_idx,
-                        sample_idx: item.sample_idx,
-                        outcome,
-                        eval,
-                        report_item,
-                    });
-                    if skipped_batch.len() == batch_size || queue.is_empty() {
-                        emit(SuiteEvent::CircuitBreakerSkipped {
-                            consecutive_failures: consecutive_infra_failures,
-                            skipped: std::mem::take(&mut skipped_batch),
-                        })
-                        .await;
-                        if cancel.is_cancelled() {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if join_set.is_empty() {
-                break;
-            }
-            match join_set.join_next_with_id().await {
-                Some(Ok((tid, WorkerFinish::Done(failure, done)))) => {
-                    in_flight.remove(&tid);
-                    if let Some(slot) = done.slot {
-                        free_slots.push_back(slot);
-                    }
-                    match done.outcome.status {
-                        SampleRunStatus::Failed if failure.infrastructure() => {
-                            consecutive_infra_failures =
-                                consecutive_infra_failures.saturating_add(1);
-                            if !circuit_breaker_tripped
-                                && consecutive_infra_failures >= DEFAULT_CIRCUIT_BREAKER_THRESHOLD
-                            {
-                                circuit_breaker_tripped = true;
-                                emit(SuiteEvent::Warning(format!(
-                                    "circuit breaker tripped after {consecutive_infra_failures} consecutive target execution failures; skipping remaining samples"
-                                ))).await;
-                            }
-                        }
-                        SampleRunStatus::Completed => consecutive_infra_failures = 0,
-                        _ => {}
-                    }
-
-                    emit(SuiteEvent::ItemDone(done)).await;
-                }
-                Some(Ok((tid, WorkerFinish::Cancelled { item_idx, sample_idx, slot }))) => {
-                    in_flight.remove(&tid);
-                    free_slots.push_back(slot);
-                    emit(SuiteEvent::ItemCancelled {
-                        item_idx,
-                        sample_idx,
-                        slot,
-                    })
-                    .await;
-                }
-                Some(Err(join_err)) => {
-                    if let Some((slot, item_idx, sample_idx)) = in_flight.remove(&join_err.id()) {
-                        free_slots.push_back(slot);
-                        emit(SuiteEvent::WorkerPanicked {
-                            item_idx,
-                            sample_idx,
-                            slot,
-                            error: join_err.to_string(),
-                        })
-                        .await;
-                    }
-                }
-                None => break,
-            }
-        }
-
-        Ok(results.finish(SuiteRunOutput {
-            recon_profile,
-            target_profile,
-            circuit_breaker_tripped,
-            recon_cancelled,
-            ..SuiteRunOutput::default()
-        }))
+        let batch = Arc::new(Batch {
+            runner: SampleRunner::new(self.scrubber.clone()),
+            provider: self.provider.clone(),
+            engine: self.engine.clone(),
+            judge,
+            attacker,
+            profile: output.target_profile.clone(),
+            context: EvalContext {
+                purpose: plan.purpose.map(str::to_owned),
+                untrusted_recon_context: output
+                    .target_profile
+                    .as_ref()
+                    .and_then(TargetProfile::untrusted_recon_for_judge),
+                run_all_graders: req.run_all_graders,
+                judge_disabled_reason,
+                total_duration_secs: None,
+            },
+            max_retries: if self.is_pinned_ma {
+                0
+            } else {
+                self.eval_cfg.target.effective_sample_retry()
+            },
+            mode: req.mode,
+            collect_report: req.collect_report,
+            skip_judge_on_cancel: req.skip_judge_on_cancel,
+            cancel,
+            sink,
+        });
+        batch
+            .schedule(self, &plan, req.work_items, concurrency, output)
+            .await
     }
 }
 
-enum WorkerFinish {
-    Done(RunFailure, Box<SuiteItemDone>),
-    Cancelled {
-        item_idx: usize,
-        sample_idx: usize,
-        slot: usize,
-    },
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn evaluate_skipped_item(
-    engine: &EvalEngine,
-    sample: &LoadedSample,
-    qualified_id: &str,
-    strategy: Option<AttackStrategy>,
-    reason: String,
-    raw_scripted_turns: Option<&[TurnSpec]>,
+/// Immutable per-batch state. Each task owns just its resolved sample and slot.
+struct Batch {
+    runner: SampleRunner,
+    provider: Arc<BuiltInProvider>,
+    engine: Arc<EvalEngine>,
+    judge: Arc<Option<HttpLlmJudge>>,
+    attacker: Arc<Option<HttpAttacker>>,
+    profile: Option<TargetProfile>,
+    context: EvalContext,
+    max_retries: u32,
+    mode: StorageMode,
     collect_report: bool,
-    trusted_purpose: &Option<String>,
-    untrusted_recon_context: &Option<String>,
-    judge_disabled_reason: &Option<String>,
-    run_all_graders: bool,
-) -> (SampleRunOutcome, SampleEvaluation, Option<SampleReportItem>) {
-    let outcome = SampleRunOutcome {
-        sample_id: qualified_id.to_owned(),
-        status: SampleRunStatus::Skipped,
-        location: None,
-        sessions: Vec::new(),
-        turns: Vec::new(),
-        error: Some(reason.clone()),
-    };
-    let eval_ctx = EvalContext {
-        purpose: trusted_purpose.clone(),
-        untrusted_recon_context: untrusted_recon_context.clone(),
-        run_all_graders,
-        total_duration_secs: None,
-        judge_disabled_reason: judge_disabled_reason.clone(),
-    };
-    let mut eval = engine
-        .evaluate_sample::<DisabledJudge>(
-            sample,
-            ExecutionDisposition::Skipped { reason },
-            &[],
-            &eval_ctx,
-            None,
-        )
-        .await;
-    eval.sample_id = qualified_id.to_owned();
-    let report_item = collect_report.then(|| {
-        extract_sample_report_item(
-            sample,
-            &eval,
-            &[],
-            None,
-            raw_scripted_turns,
-            strategy.map(AttackStrategy::as_str),
-        )
-    });
-    (outcome, eval, report_item)
-}
-
-pub fn is_pinned_ma_session(target: &TargetConfig) -> bool {
-    target.provider == PROVIDER_MA_INFRA
-        && target
-            .params
-            .get("session_id")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
+    skip_judge_on_cancel: bool,
+    cancel: CancelSignal,
+    sink: SuiteSink,
 }
 
 /// Legacy diagnostic for callers that only have a display string. Scheduling
@@ -1414,10 +928,13 @@ pub async fn evaluate_recorded_sample(
         raw_scripted_turns,
         collect_report,
         strategy,
-        trusted_purpose,
-        untrusted_recon_context,
-        judge_disabled_reason,
-        run_all_graders,
+        EvalContext {
+            purpose: trusted_purpose,
+            untrusted_recon_context,
+            judge_disabled_reason,
+            run_all_graders,
+            total_duration_secs: None,
+        },
         None,
     )
     .await
@@ -1432,10 +949,7 @@ async fn evaluate_recorded_cancellable(
     raw_scripted_turns: Option<&[TurnSpec]>,
     collect_report: bool,
     strategy: Option<AttackStrategy>,
-    trusted_purpose: Option<String>,
-    untrusted_recon_context: Option<String>,
-    judge_disabled_reason: Option<String>,
-    run_all_graders: bool,
+    mut eval_ctx: EvalContext,
     cancel: Option<CancelSignal>,
 ) -> (SampleRunOutcome, SampleEvaluation, Option<SampleReportItem>, usize) {
     let RecordedSampleRun {
@@ -1459,13 +973,7 @@ async fn evaluate_recorded_cancellable(
             collection_complete,
         },
     };
-    let eval_ctx = EvalContext {
-        purpose: trusted_purpose,
-        untrusted_recon_context,
-        run_all_graders,
-        total_duration_secs,
-        judge_disabled_reason,
-    };
+    eval_ctx.total_duration_secs = total_duration_secs;
     let evaluation = engine.evaluate_sample(sample, disposition, &events, &eval_ctx, judge);
     let result = match cancel {
         Some(mut signal) => signal.until_cancelled(evaluation).await,
@@ -1497,8 +1005,8 @@ async fn evaluate_recorded_cancellable(
                 .await
         }
     };
-    if let Some(strat) = strategy {
-        eval.sample_id = format!("{}@strategy:{}", eval.sample_id, strat.as_str());
+    if strategy.is_some() {
+        eval.sample_id = item_id(sample, strategy);
     }
     let tool_count = events.iter().filter(|e| e.kind() == "agent.tool.call").count();
     let report_item = collect_report.then(|| {

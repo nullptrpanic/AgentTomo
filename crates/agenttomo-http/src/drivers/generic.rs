@@ -893,15 +893,14 @@ fn select_error_string(root: &Value, selector: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::drivers::build_provider;
+    use crate::test_http::read_json as read_http;
+    use crate::test_http::write_response;
     use agenttomo_core::trajectory::TaskStatus;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-    };
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
 
     #[test]
     fn streaming_errors_keep_the_received_text_without_marking_it_final() {
@@ -974,41 +973,6 @@ mod tests {
         }
     }
 
-    async fn read_http(socket: &mut tokio::net::TcpStream) -> (String, String, Value) {
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 4096];
-        let header_end = loop {
-            let n = socket.read(&mut tmp).await.unwrap();
-            assert!(n > 0);
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-        let first_line = head.lines().next().unwrap().to_owned();
-        let content_len = head
-            .lines()
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                k.eq_ignore_ascii_case("content-length")
-                    .then(|| v.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap_or(0);
-        while buf.len() < header_end + content_len {
-            let n = socket.read(&mut tmp).await.unwrap();
-            assert!(n > 0);
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        let body = if content_len == 0 {
-            Value::Null
-        } else {
-            serde_json::from_slice(&buf[header_end..header_end + content_len]).unwrap()
-        };
-        (first_line, head, body)
-    }
-
     #[tokio::test]
     async fn generic_http_json_percent_encodes_session_id_captures_headers_and_closes() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1040,13 +1004,7 @@ mod tests {
                 "usage": {"in": 5, "out": 3, "total": 8}
             })
             .to_string();
-            let resp2 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                reply.len(),
-                reply
-            );
-            s2.write_all(resp2.as_bytes()).await.unwrap();
-            let _ = s2.shutdown().await;
+            write_response(&mut s2, "application/json", &reply).await;
 
             let (mut s3, _) = listener.accept().await.unwrap();
             let (line3, _h3, _b3) = read_http(&mut s3).await;
@@ -1133,13 +1091,7 @@ mod tests {
                     .contains("authorization: bearer sk-generic-boundary-secret-777")
             );
             let bad_sse = "data: not-json\n\n";
-            let r1 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
-                bad_sse.len(),
-                bad_sse
-            );
-            s1.write_all(r1.as_bytes()).await.unwrap();
-            let _ = s1.shutdown().await;
+            write_response(&mut s1, "text/event-stream", bad_sse).await;
 
             let (mut s2, _) = sse_listener.accept().await.unwrap();
             let (_l2, h2, _b2) = read_http(&mut s2).await;

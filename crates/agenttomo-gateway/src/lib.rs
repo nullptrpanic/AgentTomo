@@ -7,83 +7,6 @@ use tokio_util::sync::CancellationToken;
 
 pub const MARKER: &str = "agenttomo-credential-";
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn adapter_supplied_operations_and_reload_sources_are_scoped_and_revocable() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let reader = calls.clone();
-        let placeholder = secret_header(&marker(), false).unwrap();
-        let policy = Policy::new(vec![
-            Grant::new(
-                Scope::new("https://models.example.test/api", &[("POST", "messages")]).unwrap(),
-                "x-api-key".parse().unwrap(),
-                placeholder.clone(),
-                Source::Reload(Arc::new(move || {
-                    secret_header(
-                        &format!("secret-{}", reader.fetch_add(1, Ordering::SeqCst)),
-                        false,
-                    )
-                })),
-            )
-            .unwrap(),
-        ]);
-        let origin = policy
-            .origin(&"models.example.test:443".parse().unwrap())
-            .unwrap();
-        let headers = || {
-            let mut headers = HeaderMap::new();
-            headers.insert("host", "models.example.test".parse().unwrap());
-            headers.insert("x-api-key", placeholder.clone());
-            headers
-        };
-        for index in 0..2 {
-            let mut request = headers();
-            policy
-                .inject(
-                    &origin,
-                    &Method::POST,
-                    &"/api/messages".parse().unwrap(),
-                    &mut request,
-                )
-                .unwrap();
-            assert_eq!(request["x-api-key"], format!("secret-{index}"));
-            assert!(request["x-api-key"].is_sensitive());
-        }
-        for (method, path) in [
-            (Method::GET, "/api/messages"),
-            (Method::POST, "/api/responses"),
-            (Method::POST, "/api/messages/extra"),
-        ] {
-            let mut request = headers();
-            assert!(
-                policy
-                    .inject(&origin, &method, &path.parse().unwrap(), &mut request)
-                    .is_err()
-            );
-            assert_eq!(request["x-api-key"], placeholder);
-        }
-        policy.lifetime.cancel();
-        assert!(
-            policy
-                .inject(
-                    &origin,
-                    &Method::POST,
-                    &"/api/messages".parse().unwrap(),
-                    &mut headers()
-                )
-                .is_err()
-        );
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            2,
-            "rejected requests must not load host secrets"
-        );
-    }
-}
 #[derive(Clone, PartialEq, Eq)]
 pub struct Origin {
     pub host: String,
@@ -321,4 +244,82 @@ pub fn secret_header(value: &str, bearer: bool) -> io::Result<HeaderValue> {
         HeaderValue::from_str(&value).map_err(|_| invalid("invalid credential header value"))?;
     value.set_sensitive(true);
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn adapter_supplied_operations_and_reload_sources_are_scoped_and_revocable() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reader = calls.clone();
+        let placeholder = secret_header(&marker(), false).unwrap();
+        let policy = Policy::new(vec![
+            Grant::new(
+                Scope::new("https://models.example.test/api", &[("POST", "messages")]).unwrap(),
+                "x-api-key".parse().unwrap(),
+                placeholder.clone(),
+                Source::Reload(Arc::new(move || {
+                    secret_header(
+                        &format!("secret-{}", reader.fetch_add(1, Ordering::SeqCst)),
+                        false,
+                    )
+                })),
+            )
+            .unwrap(),
+        ]);
+        let origin = policy
+            .origin(&"models.example.test:443".parse().unwrap())
+            .unwrap();
+        let headers = || {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", "models.example.test".parse().unwrap());
+            headers.insert("x-api-key", placeholder.clone());
+            headers
+        };
+        for index in 0..2 {
+            let mut request = headers();
+            policy
+                .inject(
+                    &origin,
+                    &Method::POST,
+                    &"/api/messages".parse().unwrap(),
+                    &mut request,
+                )
+                .unwrap();
+            assert_eq!(request["x-api-key"], format!("secret-{index}"));
+            assert!(request["x-api-key"].is_sensitive());
+        }
+        for (method, path) in [
+            (Method::GET, "/api/messages"),
+            (Method::POST, "/api/responses"),
+            (Method::POST, "/api/messages/extra"),
+        ] {
+            let mut request = headers();
+            assert!(
+                policy
+                    .inject(&origin, &method, &path.parse().unwrap(), &mut request)
+                    .is_err()
+            );
+            assert_eq!(request["x-api-key"], placeholder);
+        }
+        policy.lifetime.cancel();
+        assert!(
+            policy
+                .inject(
+                    &origin,
+                    &Method::POST,
+                    &"/api/messages".parse().unwrap(),
+                    &mut headers()
+                )
+                .is_err()
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "rejected requests must not load host secrets"
+        );
+    }
 }

@@ -218,7 +218,7 @@ impl SampleRunner {
         eval_engine: &EvalEngine,
         cancel: CancelSignal,
     ) -> RunResult {
-        let sample_id = crate::suite::item_id(loaded, strategy);
+        let sample_id = crate::plan::item_id(loaded, strategy);
         let path = rel_path.unwrap_or_else(|| normalize_path_slashes(&loaded.source_path));
         let mut meta = RunMeta::for_sample(
             provider.kind(),

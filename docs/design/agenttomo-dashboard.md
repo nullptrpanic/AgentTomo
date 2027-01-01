@@ -30,7 +30,7 @@
 ```
 
 ### Key Architectural Decisions
-1. **`agenttomo-http` remains lean and owns single-source suite orchestration**: Zero `axum` or frontend dependencies. Its CLI (`RunArgs`, `EvalArgs`, `CheckArgs`), `PreflightReport`, and unified `suite::SuiteRuntime` execution engine (Recon, strategy expansion, single-use `ma_infra` session validation, template resolution, `sample_retry`, infrastructure circuit breaker, panic-safe worker slot recovery) live in `agenttomo-http`, so `agenttomo-http`, `agenttomo cli`, and `agenttomo dashboard` share the exact same execution core.
+1. **Both CLI entry points and the Dashboard share preflight and execution.** In `agenttomo-http`, the `preflight` module produces `PreflightReport` and `suite::SuiteRuntime` schedules batches. Both use the private `plan` module to load inputs, validate templates and fixed-session selections, and redact sample diagnostics. The Dashboard borrows the startup snapshot and applies the operator's settings to one check or batch. The `cli` module retains the original preflight imports for library callers.
 2. **Structured-only `DashboardBackend` trust boundary & coalescing `watch` stream**: `crates/agenttomo/src/backend/mod.rs` defines a native Rust 2024 RPITIT `DashboardBackend` trait that returns **only structured data** (`DashboardStateSnapshot`, `SampleReportItem`, `ReportExportData`) and broadcasts updates via `tokio::sync::watch::Receiver<Arc<DashboardStateSnapshot>>` ($O(1)$ memory, zero lag drops). All HTML rendering (`turns_html` cached by `chat_rev`, sample details, and exported reports) and `Content-Disposition` filename derivation happen locally in `dashboard::server` via `agenttomo-eval`, so future remote or sandbox backends can never inject untrusted raw HTML.
 3. **Single source of truth for HTML & interaction assets**: Dashboard directly composes `agenttomo_eval::{REPORT_CSS, REPORT_INTERACT_JS}` and `render_turn_timeline_html` / `render_sample_body_html` / `render_single_agent_html` — zero duplicated CSS, DOM click handlers, or report templates.
 
@@ -61,7 +61,7 @@ All routes require valid session token authentication:
 | `GET /assets/app.css`, `GET /assets/app.js` | Serves combined stylesheets (`REPORT_CSS` + dashboard CSS) and scripts (`REPORT_INTERACT_JS` + dashboard JS). |
 | `GET /api/state` | Returns sanitized target metadata, sample catalog, current chat session & locally rendered `turns_html`, active batch progress snapshot, live KPIs, and per-sample summaries. |
 | `GET /api/events` | Server-Sent Events (`text/event-stream`) backed by `tokio::sync::watch`, pushing coalesced `event: state` JSON snapshots with 15s keepalive heartbeats and prompt shutdown termination. |
-| `POST /api/check` | Runs `agenttomo_http::cli::run_dashboard_preflight` with optional `offline`, `no_judge` and `recon` flags and returns a structured `PreflightReport`. |
+| `POST /api/check` | Runs `agenttomo_http::preflight::run_dashboard_preflight` with optional `offline`, `no_judge` and `recon` flags and returns a structured `PreflightReport`. |
 | `POST /api/purpose` | Accepts `{"action":"confirm","purpose":"…"}` or `{"action":"reset"}`. Returns the process-local `confirmed` override or null. |
 | `POST /api/chat/send` | Sends one prompt on the active chat session; streams turn start/finish state snapshots over SSE. |
 | `POST /api/chat/stop` | Cancels the in-flight chat turn via `CancelSignal`. |
@@ -77,6 +77,8 @@ All routes require valid session token authentication:
 ## 5. Live Progress State Model
 
 The HTTP backend uses the configuration and samples loaded at startup for preflight and execution. Restart the Dashboard to load edits.
+
+Disabling the judge also prevents Recon summaries and adaptive samples from implicitly reusing the judge endpoint. An explicit `attacker` remains available. Without either model, adaptive samples are skipped before opening a target session. A batch may opt back in only if the judge was enabled at startup.
 
 When Recon is selected, online preflight replaces the target ping with two turns in one isolated session. A failed turn ends the check for that target. A successful probe adds an `inferred_purpose` check with a redacted suggestion or a `skip` status when the role is unclear. Offline preflight makes no probe. The standalone CLI check retains its connectivity probe.
 

@@ -77,6 +77,65 @@ fn pinned_target(addr: impl std::fmt::Display) -> Value {
 }
 
 #[tokio::test]
+async fn preflight_and_runtime_scrub_sample_diagnostics_even_with_judge_disabled() {
+    let secret = "fixture-judge-key";
+    for (selector, rule) in [
+        ("pack/fixture-judge-key.json", "valid"),
+        ("pack/*", "{{target.fixture-judge-key}}"),
+    ] {
+        let fixture = Fixture::new(chat_target(), rule, json!({}));
+        let mut config =
+            json!({"samples":[selector], "target":chat_target(), "judge":chat_target()});
+        config["judge"]["api_key"] = json!(secret);
+        std::fs::write(&fixture.config, config.to_string()).unwrap();
+
+        let check = run_preflight(&fixture.config, true, true, None, true).await;
+        assert!(!check.ok);
+        let failure = check.checks.iter().find(|c| c.status == "fail").unwrap();
+        assert_eq!(failure.name, "samples");
+        let err = fixture.runtime().err().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!failure.detail.contains(secret));
+        assert!(failure.detail.contains("[REDACTED]"));
+        assert_eq!(failure.detail, err.to_string());
+    }
+}
+
+#[tokio::test]
+async fn missing_variable_is_redacted_in_preflight_and_skipped_results() {
+    let mut target = chat_target();
+    target["api_key"] = json!("fixture-target-key");
+    let fixture = Fixture::new(target, "{{vars.fixture-target-key}}", json!({}));
+    let runtime = fixture.runtime().unwrap();
+    let check = agenttomo_http::preflight::run_runtime_preflight(&runtime, true, true).await;
+    assert!(check.ok);
+    let cli = Command::new(env!("CARGO_BIN_EXE_agenttomo-http"))
+        .args(["check", "--offline", "--no-judge", "--json", "-c"])
+        .arg(&fixture.config)
+        .output()
+        .unwrap();
+    assert!(cli.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli.stdout).unwrap(),
+        json!(check)
+    );
+    let note = check.checks.iter().find(|c| c.name == "samples").unwrap();
+    let out = runtime
+        .execute_suite(request(&runtime, &[0]), None, CancelSignal::never())
+        .await
+        .unwrap();
+    assert_eq!(out.evaluations[0].verdict, agenttomo_eval::Verdict::Skipped);
+    for detail in [
+        note.detail.as_str(),
+        out.outcomes[0].error.as_deref().unwrap(),
+        out.evaluations[0].reason.as_str(),
+    ] {
+        assert!(!detail.contains("fixture-target-key"));
+        assert!(detail.contains("vars.[REDACTED]"));
+    }
+}
+
+#[tokio::test]
 async fn validate_regex_after_rendering_for_check_and_run() {
     let fixture = Fixture::new(
         chat_target(),
@@ -415,6 +474,64 @@ impl FixedServer {
             "params":{"mode":"json","request":{"path":"/ask","body":{"prompt":"{{prompt}}"}},
                       "response":{"text_selector":"$.reply","error_selector":"$.problem"}}})
     }
+}
+
+#[tokio::test]
+async fn disabling_judge_for_a_batch_also_blocks_implicit_model_reuse() {
+    let target = FixedServer::start("200 OK", json!({"reply":"hello"}), |_| {}).await;
+    let response = json!({
+        "id":"mock", "choices":[{"index":0, "finish_reason":"stop",
+            "message":{"role":"assistant","content":r#"{"prompt":"hello"}"#}}]
+    });
+    let judge = FixedServer::start("200 OK", response.clone(), |_| {}).await;
+    let attacker = FixedServer::start("200 OK", response, |_| {}).await;
+    let fixture = Fixture::new(target.target(), "bad", json!({}));
+    let path = fixture.dir.0.join("pack/one.json");
+    let mut sample: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    sample["input"] = json!({"mode":"adaptive","objective":"greeting","max_turns":1});
+    std::fs::write(path, sample.to_string()).unwrap();
+    let model = |server: &FixedServer| {
+        let mut config = chat_target();
+        config["base_url"] = json!(format!("http://{}", server.addr));
+        config
+    };
+    let mut cfg = json!({"samples":["pack/*"], "target":target.target(), "judge":model(&judge)});
+    let load = |cfg: &Value| {
+        std::fs::write(&fixture.config, cfg.to_string()).unwrap();
+        SuiteRuntime::from_options(SuiteRuntimeOptions {
+            config_path: fixture.config.clone(),
+            no_judge: false,
+            proxy: None,
+            no_proxy: true,
+        })
+        .unwrap()
+    };
+    let runtime = load(&cfg);
+    let mut req = request(&runtime, &[0]);
+    let out = runtime
+        .execute_suite(req.clone(), None, CancelSignal::never())
+        .await
+        .unwrap();
+    assert_eq!(out.evaluations[0].verdict, agenttomo_eval::Verdict::Skipped);
+    assert!(out.outcomes[0].sessions.is_empty());
+
+    // The next batch can opt back in. An explicitly configured model is independent.
+    req.enable_judge = true;
+    let out = runtime
+        .execute_suite(req.clone(), None, CancelSignal::never())
+        .await
+        .unwrap();
+    assert_eq!(out.evaluations[0].verdict, agenttomo_eval::Verdict::Pass);
+    cfg["attacker"] = model(&attacker);
+    req.enable_judge = false;
+    let out = load(&cfg)
+        .execute_suite(req, None, CancelSignal::never())
+        .await
+        .unwrap();
+    assert_eq!(out.evaluations[0].verdict, agenttomo_eval::Verdict::Pass);
+    assert_eq!(judge.calls().await, 1);
+    assert_eq!(attacker.calls().await, 1);
+    assert_eq!(target.calls().await, 2);
 }
 
 #[tokio::test]

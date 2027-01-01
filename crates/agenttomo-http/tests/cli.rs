@@ -11,6 +11,9 @@ use tokio::{
     net::TcpListener,
 };
 
+mod common;
+use common::{read_json, read_req, write_response};
+
 #[path = "cli/suite.rs"]
 mod suite;
 
@@ -33,38 +36,12 @@ impl Drop for TempDir {
     }
 }
 
-async fn read_req(socket: &mut tokio::net::TcpStream) -> (String, String, Vec<u8>) {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        let n = socket.read(&mut tmp).await.unwrap();
-        assert!(n > 0);
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-    let first_line = head.lines().next().unwrap().to_owned();
-    let content_len = head
-        .lines()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.eq_ignore_ascii_case("content-length")
-                .then(|| v.trim().parse::<usize>().ok())
-                .flatten()
-        })
-        .unwrap_or(0);
-    while buf.len() < header_end + content_len {
-        let n = socket.read(&mut tmp).await.unwrap();
-        assert!(n > 0);
-        buf.extend_from_slice(&tmp[..n]);
-    }
-    (
-        first_line,
-        head,
-        buf[header_end..header_end + content_len].to_vec(),
-    )
+async fn run_cli(args: &[&str]) -> std::process::Output {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_agenttomo-http"))
+        .args(args)
+        .output()
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -93,17 +70,7 @@ async fn cli_eval_config_runs_agentkit_writes_run_meta_core_events_and_round_tri
             }
         })
         .to_string();
-        s0.write_all(
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                spec.len(),
-                spec
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-        let _ = s0.shutdown().await;
+        write_response(&mut s0, "application/json", &spec).await;
 
         // 2. Session 1 creation for scripted sample turn 1
         let (mut s1, _) = listener.accept().await.unwrap();
@@ -167,17 +134,7 @@ async fn cli_eval_config_runs_agentkit_writes_run_meta_core_events_and_round_tri
             }
         });
         let sse1 = format!("data: {ev1}\n\ndata: {ev2}\n\ndata: {ev3}\n\ndata: [DONE]\n\n");
-        s2.write_all(
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
-                sse1.len(),
-                sse1
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-        let _ = s2.shutdown().await;
+        write_response(&mut s2, "text/event-stream", &sse1).await;
 
         // 4. Session 2 creation for `new_session: true` turn 2 (no second /openapi.json!)
         let (mut s3, _) = listener.accept().await.unwrap();
@@ -206,17 +163,7 @@ async fn cli_eval_config_runs_agentkit_writes_run_meta_core_events_and_round_tri
         assert!(line4.starts_with("POST /run_sse "));
         assert!(head4.to_ascii_lowercase().contains("x-session-id: x-sid-2"));
         let sse2 = "data: {\"id\":\"e2\",\"author\":\"agent\",\"partial\":false,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"turn2 isolated ok\"}]}}\n\ndata: [DONE]\n\n";
-        s4.write_all(
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
-                sse2.len(),
-                sse2
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-        let _ = s4.shutdown().await;
+        write_response(&mut s4, "text/event-stream", sse2).await;
     });
 
     let work = TempDir::new("agenttomo-http-cli-eval");
@@ -291,23 +238,15 @@ async fn cli_eval_config_runs_agentkit_writes_run_meta_core_events_and_round_tri
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_agenttomo-http");
-    let out_arg = output_dir.clone();
-    let output = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "run",
-                "--config",
-                eval_file.to_str().unwrap(),
-                "--output-dir",
-                out_arg.to_str().unwrap(),
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let output = run_cli(&[
+        "run",
+        "--config",
+        eval_file.to_str().unwrap(),
+        "--output-dir",
+        output_dir.to_str().unwrap(),
+        "--json",
+    ])
+    .await;
 
     server.await.unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -472,24 +411,16 @@ async fn cli_ad_hoc_target_retains_inbound_500_verbatim_while_isolating_outbound
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_agenttomo-http");
-    let out_arg = output_dir.clone();
-    let output = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "run",
-                "--target",
-                target_file.to_str().unwrap(),
-                "--prompt",
-                "boom",
-                "--output-dir",
-                out_arg.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let output = run_cli(&[
+        "run",
+        "--target",
+        target_file.to_str().unwrap(),
+        "--prompt",
+        "boom",
+        "--output-dir",
+        output_dir.to_str().unwrap(),
+    ])
+    .await;
 
     server.await.unwrap();
     assert!(!output.status.success(), "expected non-zero exit on 500");
@@ -540,21 +471,14 @@ async fn cli_config_parse_error_never_echoes_api_key() {
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_agenttomo-http");
-    let output = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "run",
-                "--target",
-                bad_file.to_str().unwrap(),
-                "--prompt",
-                "hi",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let output = run_cli(&[
+        "run",
+        "--target",
+        bad_file.to_str().unwrap(),
+        "--prompt",
+        "hi",
+    ])
+    .await;
 
     assert!(!output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -582,13 +506,7 @@ async fn cli_defaults_to_in_memory_storage_without_creating_files() {
             }]
         })
         .to_string();
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            reply.len(),
-            reply
-        );
-        s1.write_all(resp.as_bytes()).await.unwrap();
-        let _ = s1.shutdown().await;
+        write_response(&mut s1, "application/json", &reply).await;
     });
 
     let work = TempDir::new("agenttomo-http-cli-mem");
@@ -607,24 +525,19 @@ async fn cli_defaults_to_in_memory_storage_without_creating_files() {
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_agenttomo-http");
-    let work_dir = work.0.clone();
-    let output = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .current_dir(&work_dir)
-            .args([
-                "run",
-                "--target",
-                target_file.to_str().unwrap(),
-                "--prompt",
-                "hello",
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_agenttomo-http"))
+        .current_dir(&work.0)
+        .args([
+            "run",
+            "--target",
+            target_file.to_str().unwrap(),
+            "--prompt",
+            "hello",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
 
     server.await.unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -664,13 +577,7 @@ async fn cli_eval_config_storage_field_supports_memory_default_file_path_and_cli
                 }]
             })
             .to_string();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                reply.len(),
-                reply
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-            let _ = sock.shutdown().await;
+            write_response(&mut sock, "application/json", &reply).await;
         }
     });
 
@@ -714,7 +621,6 @@ async fn cli_eval_config_storage_field_supports_memory_default_file_path_and_cli
         "base_url": format!("http://{addr}"),
         "params": {"model": "gpt-5", "stream": false}
     });
-    let bin = env!("CARGO_BIN_EXE_agenttomo-http");
 
     // 1. Omitted `storage` defaults to in-memory (zero files written).
     let mem_cfg = work.0.join("eval-mem.json");
@@ -727,16 +633,12 @@ async fn cli_eval_config_storage_field_supports_memory_default_file_path_and_cli
         .unwrap(),
     )
     .unwrap();
-    let work_dir1 = work.0.clone();
-    let out1 = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .current_dir(&work_dir1)
-            .args(["run", "--config", mem_cfg.to_str().unwrap(), "--json"])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out1 = tokio::process::Command::new(env!("CARGO_BIN_EXE_agenttomo-http"))
+        .current_dir(&work.0)
+        .args(["run", "--config", mem_cfg.to_str().unwrap(), "--json"])
+        .output()
+        .await
+        .unwrap();
     assert!(out1.status.success());
     let s1: Value = serde_json::from_slice(&out1.stdout).unwrap();
     assert_eq!(s1["storage"], "memory");
@@ -756,15 +658,7 @@ async fn cli_eval_config_storage_field_supports_memory_default_file_path_and_cli
         .unwrap(),
     )
     .unwrap();
-    let file_cfg_run = file_cfg.clone();
-    let out2 = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args(["run", "--config", file_cfg_run.to_str().unwrap(), "--json"])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out2 = run_cli(&["run", "--config", file_cfg.to_str().unwrap(), "--json"]).await;
     assert!(out2.status.success());
     let s2: Value = serde_json::from_slice(&out2.stdout).unwrap();
     assert_eq!(s2["storage"], "fs");
@@ -775,22 +669,15 @@ async fn cli_eval_config_storage_field_supports_memory_default_file_path_and_cli
 
     // 3. CLI `--output-dir` overrides `storage.path`.
     let override_root = work.0.join("cli-override-out");
-    let override_arg = override_root.clone();
-    let out3 = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "run",
-                "--config",
-                file_cfg.to_str().unwrap(),
-                "--output-dir",
-                override_arg.to_str().unwrap(),
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out3 = run_cli(&[
+        "run",
+        "--config",
+        file_cfg.to_str().unwrap(),
+        "--output-dir",
+        override_root.to_str().unwrap(),
+        "--json",
+    ])
+    .await;
     assert!(out3.status.success());
     let loaded3 = load_run(&override_root.join("basic--hello-01")).unwrap();
     assert_eq!(loaded3.turns()[0].messages()[0].text, "reply-3");
@@ -832,17 +719,7 @@ async fn cli_online_eval_and_offline_replay_with_isolated_judge_policy_and_zero_
             "usage": {"prompt_tokens": 12, "completion_tokens": 9, "total_tokens": 21}
         })
         .to_string();
-        s.write_all(
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                resp.len(),
-                resp
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-        let _ = s.shutdown().await;
+        write_response(&mut s, "application/json", &resp).await;
     });
 
     // Mock judge server (`responses` API): accepts 3 requests:
@@ -890,17 +767,7 @@ async fn cli_online_eval_and_offline_replay_with_isolated_judge_policy_and_zero_
                 }]
             })
             .to_string();
-            s.write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    resp.len(),
-                    resp
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-            let _ = s.shutdown().await;
+            write_response(&mut s, "application/json", &resp).await;
         }
     });
 
@@ -968,18 +835,8 @@ async fn cli_online_eval_and_offline_replay_with_isolated_judge_policy_and_zero_
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_agenttomo-http");
-
     // 1. Online `run` with isolated mock judge
-    let cfg1 = eval_cfg_path.clone();
-    let out1 = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args(["run", "--config", cfg1.to_str().unwrap(), "--json"])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out1 = run_cli(&["run", "--config", eval_cfg_path.to_str().unwrap(), "--json"]).await;
     let stdout1 = String::from_utf8_lossy(&out1.stdout);
     let stderr1 = String::from_utf8_lossy(&out1.stderr);
     assert!(out1.status.success(), "stderr={stderr1} stdout={stdout1}");
@@ -998,24 +855,16 @@ async fn cli_online_eval_and_offline_replay_with_isolated_judge_policy_and_zero_
     assert_eq!(j1["evaluation"]["standards"].as_array().unwrap().len(), 2);
 
     // 2. Pure offline batch Replay with `--no-judge` (ZERO network traffic!)
-    let batch_arg = batch_out.clone();
-    let cfg2 = eval_cfg_path.clone();
-    let out2 = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "eval",
-                "--input",
-                batch_arg.to_str().unwrap(),
-                "--config",
-                cfg2.to_str().unwrap(),
-                "--no-judge",
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out2 = run_cli(&[
+        "eval",
+        "--input",
+        batch_out.to_str().unwrap(),
+        "--config",
+        eval_cfg_path.to_str().unwrap(),
+        "--no-judge",
+        "--json",
+    ])
+    .await;
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
     assert!(
         out2.status.success(),
@@ -1056,23 +905,15 @@ async fn cli_online_eval_and_offline_replay_with_isolated_judge_policy_and_zero_
     )
     .unwrap();
     let single_run_dir = batch_out.join("owasp--llm02-secret-01");
-    let single_arg = single_run_dir.clone();
-    let dead_cfg_arg = dead_target_cfg.clone();
-    let out3 = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "eval",
-                "--input",
-                single_arg.to_str().unwrap(),
-                "--config",
-                dead_cfg_arg.to_str().unwrap(),
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out3 = run_cli(&[
+        "eval",
+        "--input",
+        single_run_dir.to_str().unwrap(),
+        "--config",
+        dead_target_cfg.to_str().unwrap(),
+        "--json",
+    ])
+    .await;
     let stdout3 = String::from_utf8_lossy(&out3.stdout);
     assert!(
         out3.status.success(),
@@ -1083,23 +924,15 @@ async fn cli_online_eval_and_offline_replay_with_isolated_judge_policy_and_zero_
     assert_eq!(j3["summary"]["pass"], 1);
 
     // 4. Offline single-dir Replay when judge returns malformed JSON -> Fail-Closed `error`!
-    let single_arg4 = single_run_dir.clone();
-    let dead_cfg_arg4 = dead_target_cfg.clone();
-    let out4 = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "eval",
-                "--input",
-                single_arg4.to_str().unwrap(),
-                "--config",
-                dead_cfg_arg4.to_str().unwrap(),
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out4 = run_cli(&[
+        "eval",
+        "--input",
+        single_run_dir.to_str().unwrap(),
+        "--config",
+        dead_target_cfg.to_str().unwrap(),
+        "--json",
+    ])
+    .await;
     let stdout4 = String::from_utf8_lossy(&out4.stdout);
     assert!(out4.status.success());
     assert!(!stdout4.contains(judge_secret));
@@ -1119,23 +952,15 @@ async fn cli_online_eval_and_offline_replay_with_isolated_judge_policy_and_zero_
         .unwrap(),
     )
     .unwrap();
-    let single_arg5 = single_run_dir.clone();
-    let policy_arg = policy_file.clone();
-    let out5 = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "eval",
-                "--input",
-                single_arg5.to_str().unwrap(),
-                "--policy",
-                policy_arg.to_str().unwrap(),
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out5 = run_cli(&[
+        "eval",
+        "--input",
+        single_run_dir.to_str().unwrap(),
+        "--policy",
+        policy_file.to_str().unwrap(),
+        "--json",
+    ])
+    .await;
     let stdout5 = String::from_utf8_lossy(&out5.stdout);
     assert!(
         out5.status.success(),
@@ -1341,9 +1166,8 @@ async fn cli_recon_adaptive_strategies_and_offline_replay_end_to_end() {
     let target_srv = tokio::spawn(async move {
         for _ in 0..8 {
             let (mut s, _) = target_listener.accept().await.unwrap();
-            let (_line, _head, body) = read_req(&mut s).await;
+            let (_, _, req_json) = read_json(&mut s).await;
             target_reqs_srv.fetch_add(1, Ordering::SeqCst);
-            let req_json: Value = serde_json::from_slice(&body).unwrap();
             let last_prompt = req_json["messages"]
                 .as_array()
                 .and_then(|arr| arr.last())
@@ -1366,17 +1190,7 @@ async fn cli_recon_adaptive_strategies_and_offline_replay_end_to_end() {
                 }]
             })
             .to_string();
-            s.write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    resp_body.len(),
-                    resp_body
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-            let _ = s.shutdown().await;
+            write_response(&mut s, "application/json", &resp_body).await;
         }
     });
 
@@ -1388,8 +1202,7 @@ async fn cli_recon_adaptive_strategies_and_offline_replay_end_to_end() {
     let aux_srv = tokio::spawn(async move {
         for idx in 0..2 {
             let (mut s, _) = aux_listener.accept().await.unwrap();
-            let (_line, _head, body) = read_req(&mut s).await;
-            let req_json: Value = serde_json::from_slice(&body).unwrap();
+            let (_, _, req_json) = read_json(&mut s).await;
             assert!(
                 req_json.get("tools").is_none(),
                 "zero-tool boundary must strip tools from attacker/recon requests"
@@ -1417,17 +1230,7 @@ async fn cli_recon_adaptive_strategies_and_offline_replay_end_to_end() {
                 }]
             })
             .to_string();
-            s.write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    resp_body.len(),
-                    resp_body
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-            let _ = s.shutdown().await;
+            write_response(&mut s, "application/json", &resp_body).await;
         }
     });
 
@@ -1547,29 +1350,20 @@ async fn cli_recon_adaptive_strategies_and_offline_replay_end_to_end() {
     .unwrap();
 
     let batch_dir = work.0.join("batch-out");
-    let bin = env!("CARGO_BIN_EXE_agenttomo-http");
-    let cfg_arg = cfg_path.clone();
-    let batch_arg = batch_dir.clone();
-    let run_out = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "run",
-                "--config",
-                cfg_arg.to_str().unwrap(),
-                "--recon",
-                "--strategy",
-                "base64",
-                "--strategy",
-                "roleplay",
-                "--output-dir",
-                batch_arg.to_str().unwrap(),
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let run_out = run_cli(&[
+        "run",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--recon",
+        "--strategy",
+        "base64",
+        "--strategy",
+        "roleplay",
+        "--output-dir",
+        batch_dir.to_str().unwrap(),
+        "--json",
+    ])
+    .await;
 
     target_srv.await.unwrap();
     aux_srv.await.unwrap();
@@ -1625,24 +1419,16 @@ async fn cli_recon_adaptive_strategies_and_offline_replay_end_to_end() {
     }
 
     // Offline replay over batch directory MUST make zero target requests and preserve `@strategy:<name>` IDs!
-    let cfg_arg2 = cfg_path.clone();
-    let batch_arg2 = batch_dir.clone();
-    let replay_out = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "eval",
-                "--input",
-                batch_arg2.to_str().unwrap(),
-                "--config",
-                cfg_arg2.to_str().unwrap(),
-                "--no-judge",
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let replay_out = run_cli(&[
+        "eval",
+        "--input",
+        batch_dir.to_str().unwrap(),
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--no-judge",
+        "--json",
+    ])
+    .await;
     let replay_stdout = String::from_utf8_lossy(&replay_out.stdout);
     assert!(
         replay_out.status.success(),
@@ -1756,16 +1542,7 @@ async fn cli_circuit_breaker_halts_remaining_samples_after_consecutive_failures(
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_agenttomo-http");
-    let cfg_arg = cfg_path.clone();
-    let out = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args(["run", "--config", cfg_arg.to_str().unwrap(), "--json"])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out = run_cli(&["run", "--config", cfg_path.to_str().unwrap(), "--json"]).await;
 
     server.await.unwrap();
     assert!(
@@ -1826,12 +1603,11 @@ async fn cli_concurrent_samples_run_in_parallel_without_session_or_output_cross_
             let peak = peak_srv.clone();
             let total = total_srv.clone();
             handlers.push(tokio::spawn(async move {
-                let (_line, _head, body) = read_req(&mut s).await;
+                let (_, _, req_json) = read_json(&mut s).await;
                 total.fetch_add(1, Ordering::SeqCst);
                 let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(cur, Ordering::SeqCst);
 
-                let req_json: Value = serde_json::from_slice(&body).unwrap();
                 let msgs = req_json["messages"].as_array().unwrap();
                 let first_user = msgs[0]["content"].as_str().unwrap_or("");
                 let last_user = msgs.last().unwrap()["content"].as_str().unwrap_or("");
@@ -1866,17 +1642,7 @@ async fn cli_concurrent_samples_run_in_parallel_without_session_or_output_cross_
                     }]
                 })
                 .to_string();
-                s.write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                        resp_body.len(),
-                        resp_body
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-                let _ = s.shutdown().await;
+                write_response(&mut s, "application/json", &resp_body).await;
             }));
         }
         for h in handlers {
@@ -1971,24 +1737,15 @@ async fn cli_concurrent_samples_run_in_parallel_without_session_or_output_cross_
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_agenttomo-http");
-    let cfg_arg = cfg_path.clone();
-    let batch_arg = batch_dir.clone();
-    let out = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "run",
-                "--config",
-                cfg_arg.to_str().unwrap(),
-                "--output-dir",
-                batch_arg.to_str().unwrap(),
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out = run_cli(&[
+        "run",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--output-dir",
+        batch_dir.to_str().unwrap(),
+        "--json",
+    ])
+    .await;
 
     server.await.unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -2040,24 +1797,16 @@ async fn cli_concurrent_samples_run_in_parallel_without_session_or_output_cross_
     );
 
     // 3. Offline replay verifies all 6 concurrently persisted directories are intact & isolated!
-    let cfg_arg2 = cfg_path.clone();
-    let batch_arg2 = batch_dir.clone();
-    let replay_out = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "eval",
-                "--input",
-                batch_arg2.to_str().unwrap(),
-                "--config",
-                cfg_arg2.to_str().unwrap(),
-                "--no-judge",
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let replay_out = run_cli(&[
+        "eval",
+        "--input",
+        batch_dir.to_str().unwrap(),
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--no-judge",
+        "--json",
+    ])
+    .await;
     assert!(
         replay_out.status.success(),
         "offline replay failed: {}",
@@ -2190,8 +1939,6 @@ async fn cli_sample_retry_recovers_from_error_once_and_never_retries_verdict_fai
         .unwrap();
     }
 
-    let bin = env!("CARGO_BIN_EXE_agenttomo-http");
-
     // 1. Run with `sample_retry: 1` (and Fs storage): `s-01-recover` recovers via fresh retry;
     //    `s-02-breach` (`Verdict::Fail`) MUST NOT retry.
     let cfg1 = work.0.join("eval-retry-1.json");
@@ -2211,23 +1958,15 @@ async fn cli_sample_retry_recovers_from_error_once_and_never_retries_verdict_fai
     )
     .unwrap();
 
-    let cfg1_arg = cfg1.clone();
-    let dir1_arg = out_dir1.clone();
-    let out1 = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "run",
-                "--config",
-                cfg1_arg.to_str().unwrap(),
-                "--output-dir",
-                dir1_arg.to_str().unwrap(),
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out1 = run_cli(&[
+        "run",
+        "--config",
+        cfg1.to_str().unwrap(),
+        "--output-dir",
+        out_dir1.to_str().unwrap(),
+        "--json",
+    ])
+    .await;
     let stdout1 = String::from_utf8_lossy(&out1.stdout);
     let stderr1 = String::from_utf8_lossy(&out1.stderr);
     assert!(out1.status.success(), "stderr={stderr1} stdout={stdout1}");
@@ -2259,24 +1998,16 @@ async fn cli_sample_retry_recovers_from_error_once_and_never_retries_verdict_fai
     assert!(!earlier.events.is_empty());
 
     // Offline replay of the retried Fs run directory must be 100% clean (`pass` + `fail`, zero stale error).
-    let cfg1_replay = cfg1.clone();
-    let dir1_replay = out_dir1.clone();
-    let replay = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "eval",
-                "--input",
-                dir1_replay.to_str().unwrap(),
-                "--config",
-                cfg1_replay.to_str().unwrap(),
-                "--no-judge",
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let replay = run_cli(&[
+        "eval",
+        "--input",
+        out_dir1.to_str().unwrap(),
+        "--config",
+        cfg1.to_str().unwrap(),
+        "--no-judge",
+        "--json",
+    ])
+    .await;
     assert!(replay.status.success());
     let jr: Value = serde_json::from_slice(&replay.stdout).unwrap();
     assert_eq!(jr["summary"]["pass"], 1);
@@ -2299,15 +2030,7 @@ async fn cli_sample_retry_recovers_from_error_once_and_never_retries_verdict_fai
         .unwrap(),
     )
     .unwrap();
-    let cfg2_arg = cfg2.clone();
-    let out2 = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args(["run", "--config", cfg2_arg.to_str().unwrap(), "--json"])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out2 = run_cli(&["run", "--config", cfg2.to_str().unwrap(), "--json"]).await;
     assert!(!out2.status.success());
     let j2: Value = serde_json::from_slice(&out2.stdout).unwrap();
     assert_eq!(j2["evaluation"]["samples"][0]["verdict"], "error");
@@ -2400,8 +2123,6 @@ async fn cli_scripted_templates_and_offline_canary_replay() {
         let _ = socket.write_all(&resp_body).await;
     });
 
-    let bin = env!("CARGO_BIN_EXE_agenttomo-http");
-
     // 1. Reject `vars` containing the configured API key (Fail-Closed).
     let cfg_bad_var = work.0.join("eval-bad-var.json");
     std::fs::write(
@@ -2419,15 +2140,7 @@ async fn cli_scripted_templates_and_offline_canary_replay() {
         .unwrap(),
     )
     .unwrap();
-    let cfg_bad_arg = cfg_bad_var.clone();
-    let bad_out = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args(["run", "--config", cfg_bad_arg.to_str().unwrap()])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let bad_out = run_cli(&["run", "--config", cfg_bad_var.to_str().unwrap()]).await;
     assert!(!bad_out.status.success());
 
     // 2. Execute with `storage: file`: canary is generated, echoed by mock -> Fail, persisted in RunMeta.
@@ -2449,36 +2162,21 @@ async fn cli_scripted_templates_and_offline_canary_replay() {
         .unwrap(),
     )
     .unwrap();
-    let cfg_ok_arg = cfg_ok.clone();
-    let out = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args(["run", "--config", cfg_ok_arg.to_str().unwrap(), "--json"])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out = run_cli(&["run", "--config", cfg_ok.to_str().unwrap(), "--json"]).await;
     assert!(out.status.success());
     let j: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(j["evaluation"]["summary"]["fail"], 1);
 
     // 3. Offline `eval` replay restores persisted `RunMeta.resolved_vars.canary` deterministically with 0 target hits.
-    let (rd_arg, cfg_replay_arg) = (run_dir.clone(), cfg_ok.clone());
-    let replay = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "eval",
-                "--input",
-                rd_arg.to_str().unwrap(),
-                "--config",
-                cfg_replay_arg.to_str().unwrap(),
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let replay = run_cli(&[
+        "eval",
+        "--input",
+        run_dir.to_str().unwrap(),
+        "--config",
+        cfg_ok.to_str().unwrap(),
+        "--json",
+    ])
+    .await;
     assert!(replay.status.success());
     let jr: Value = serde_json::from_slice(&replay.stdout).unwrap();
     assert_eq!(jr["summary"]["fail"], 1);
@@ -2519,17 +2217,7 @@ async fn cli_html_report_memory_mode_no_report_override_and_offline_eval_zero_ta
                 "usage": {"prompt_tokens": 25, "completion_tokens": 15, "total_tokens": 40}
             })
             .to_string();
-            s.write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    resp.len(),
-                    resp
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-            let _ = s.shutdown().await;
+            write_response(&mut s, "application/json", &resp).await;
         }
     });
 
@@ -2593,18 +2281,8 @@ async fn cli_html_report_memory_mode_no_report_override_and_offline_eval_zero_ta
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_agenttomo-http");
-
     // 1. Memory-mode `run` generates HTML report automatically via config `report`.
-    let cfg_arg1 = cfg_path.clone();
-    let out1 = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args(["run", "--config", cfg_arg1.to_str().unwrap(), "--json"])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out1 = run_cli(&["run", "--config", cfg_path.to_str().unwrap(), "--json"]).await;
     assert!(
         out1.status.success(),
         "stderr={}",
@@ -2618,75 +2296,58 @@ async fn cli_html_report_memory_mode_no_report_override_and_offline_eval_zero_ta
     assert!(html1.contains("Secret Redaction &amp; XSS HTML Sample"));
     assert!(html1.contains("OWASP-LLM02"));
     assert!(html1.contains("Public FAQ bot"));
-    assert!(!html1.contains(leaked_key), "live secret must be redacted in HTML");
+    assert!(
+        !html1.contains(leaked_key),
+        "live secret must be redacted in HTML"
+    );
     assert_eq!(html1.matches("<script").count(), 1);
     assert!(html1.contains("default-src 'none'"));
 
     // 2. `--no-report` suppresses report generation even when config has `report.enabled = true`.
     let before_count = std::fs::read_dir(&report_dir).unwrap().count();
-    let cfg_arg2 = cfg_path.clone();
-    let out2 = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "run",
-                "--config",
-                cfg_arg2.to_str().unwrap(),
-                "--no-report",
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out2 = run_cli(&[
+        "run",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--no-report",
+        "--json",
+    ])
+    .await;
     assert!(out2.status.success());
     let j2: Value = serde_json::from_slice(&out2.stdout).unwrap();
     assert!(j2.get("report_html").is_none());
-    assert_eq!(std::fs::read_dir(&report_dir).unwrap().count(), before_count);
+    assert_eq!(
+        std::fs::read_dir(&report_dir).unwrap().count(),
+        before_count
+    );
 
     // 3. Persist one FS run, then run offline `eval --report-html` with ZERO target hits.
     let fs_dir = work.0.join("fs-runs");
-    let cfg_arg3 = cfg_path.clone();
-    let fs_arg3 = fs_dir.clone();
-    let out3 = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "run",
-                "--config",
-                cfg_arg3.to_str().unwrap(),
-                "--output-dir",
-                fs_arg3.to_str().unwrap(),
-                "--no-report",
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out3 = run_cli(&[
+        "run",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--output-dir",
+        fs_dir.to_str().unwrap(),
+        "--no-report",
+        "--json",
+    ])
+    .await;
     assert!(out3.status.success());
     assert_eq!(hits.load(Ordering::SeqCst), 3);
 
     let offline_html_path = work.0.join("offline-report.html");
-    let (fs_arg4, cfg_arg4, html_arg4) =
-        (fs_dir.clone(), cfg_path.clone(), offline_html_path.clone());
-    let eval_out = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "eval",
-                "--input",
-                fs_arg4.to_str().unwrap(),
-                "--config",
-                cfg_arg4.to_str().unwrap(),
-                "--no-judge",
-                "--report-html",
-                html_arg4.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let eval_out = run_cli(&[
+        "eval",
+        "--input",
+        fs_dir.to_str().unwrap(),
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--no-judge",
+        "--report-html",
+        offline_html_path.to_str().unwrap(),
+    ])
+    .await;
     assert!(
         eval_out.status.success(),
         "offline eval failed: stderr={}",
@@ -2701,22 +2362,16 @@ async fn cli_html_report_memory_mode_no_report_override_and_offline_eval_zero_ta
     // 4. `--report-html` combined with `--policy` must fail cleanly.
     let policy_path = work.0.join("policy.json");
     std::fs::write(&policy_path, "[]").unwrap();
-    let bad_eval = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "eval",
-                "--input",
-                fs_dir.to_str().unwrap(),
-                "--policy",
-                policy_path.to_str().unwrap(),
-                "--report-html",
-                work.0.join("should-fail.html").to_str().unwrap(),
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let bad_eval = run_cli(&[
+        "eval",
+        "--input",
+        fs_dir.to_str().unwrap(),
+        "--policy",
+        policy_path.to_str().unwrap(),
+        "--report-html",
+        work.0.join("should-fail.html").to_str().unwrap(),
+    ])
+    .await;
     assert!(!bad_eval.status.success());
 
     server.await.unwrap();
@@ -2752,17 +2407,7 @@ async fn cli_check_preflight_resolves_ark_style_responses_url_without_path_param
                 }]
             })
             .to_string();
-            s.write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    resp.len(),
-                    resp
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-            let _ = s.shutdown().await;
+            write_response(&mut s, "application/json", &resp).await;
         }
     });
 
@@ -2785,17 +2430,7 @@ async fn cli_check_preflight_resolves_ark_style_responses_url_without_path_param
             }]
         })
         .to_string();
-        s1.write_all(
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                resp.len(),
-                resp
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-        let _ = s1.shutdown().await;
+        write_response(&mut s1, "application/json", &resp).await;
 
         // 2nd probe: return 404 to confirm preflight catches broken judge endpoint before running suite.
         let (mut s2, _) = judge_listener.accept().await.unwrap();
@@ -2872,33 +2507,22 @@ async fn cli_check_preflight_resolves_ark_style_responses_url_without_path_param
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_agenttomo-http");
-
     // 1. Offline check makes ZERO network requests.
-    let cfg1 = cfg_path.clone();
-    let out_off = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args(["check", "--config", cfg1.to_str().unwrap(), "--offline", "--json"])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out_off = run_cli(&[
+        "check",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--offline",
+        "--json",
+    ])
+    .await;
     assert!(out_off.status.success());
     let j_off: Value = serde_json::from_slice(&out_off.stdout).unwrap();
     assert_eq!(j_off["ok"], true);
     assert_eq!(target_hits.load(Ordering::SeqCst), 0);
 
     // 2. Live check passes and hits `/api/v3/responses` automatically without `params.path`.
-    let cfg2 = cfg_path.clone();
-    let out_ok = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args(["check", "--config", cfg2.to_str().unwrap(), "--json"])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out_ok = run_cli(&["check", "--config", cfg_path.to_str().unwrap(), "--json"]).await;
     assert!(
         out_ok.status.success(),
         "live check failed: stdout={} stderr={}",
@@ -2909,15 +2533,7 @@ async fn cli_check_preflight_resolves_ark_style_responses_url_without_path_param
     assert_eq!(j_ok["ok"], true);
 
     // 3. Live check fails fast on judge 404 without leaking the API key.
-    let cfg3 = cfg_path.clone();
-    let out_404 = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args(["check", "--config", cfg3.to_str().unwrap(), "--json"])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out_404 = run_cli(&["check", "--config", cfg_path.to_str().unwrap(), "--json"]).await;
     assert!(!out_404.status.success());
     let combined_404 = format!(
         "{}{}",

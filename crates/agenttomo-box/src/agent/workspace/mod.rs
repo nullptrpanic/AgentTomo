@@ -36,7 +36,9 @@ use tokio::{
     task::JoinHandle,
 };
 
-pub const SOCKET: &str = "/records/control/workspace.sock";
+// The control directory is mounted read-only before this process starts.
+// Bind on the session tmpfs, outside the protected configuration mount.
+const SOCKET: &str = "/records/workspace.sock";
 const MAX_STDERR_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn load_spec() -> io::Result<Option<WorkspaceSpec>> {

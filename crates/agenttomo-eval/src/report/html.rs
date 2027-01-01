@@ -1,4 +1,4 @@
-    //! Self-contained light-document single-agent HTML renderer embedding static
+//! Self-contained light-document single-agent HTML renderer embedding static
 //! `assets/report.css` and `assets/report.js` with zero external assets.
 
 use std::{collections::BTreeSet, fmt::Write as _};
@@ -12,8 +12,8 @@ use crate::types::{GraderType, Verdict};
 
 use super::{
     model::{
-        EvidenceTarget, FailureEvidenceHit, OriginalInputView, SampleReportItem, SingleAgentReport,
-        ToolCallStatus, TraceItem, TurnReportItem, message_kind_label,
+        EvidenceTarget, FailureEvidenceHit, OriginalInputView, ReportSummary, SampleReportItem,
+        SingleAgentReport, ToolCallStatus, TraceItem, TurnReportItem, message_kind_label,
     },
     rich::{
         escape_html, render_plain_code_box, render_rich_body_only, render_tool_payload,
@@ -27,9 +27,7 @@ pub const REPORT_CSS: &str = include_str!("assets/report.css");
 pub const REPORT_INTERACT_JS: &str = include_str!("assets/report_interact.js");
 const REPORT_JS: &str = include_str!("assets/report.js");
 
-/// Render only the expandable `.sample-body` HTML fragment for a single [`SampleReportItem`]
-/// (zero inline JS; safe under strict `script-src 'self'` CSP).
-pub fn render_sample_body_html(orig_idx: usize, x: &SampleReportItem) -> String {
+fn standard_chips(x: &SampleReportItem) -> String {
     let mut std_chips = String::new();
     for st in &x.taxonomy.standards {
         let _ = write!(
@@ -38,6 +36,13 @@ pub fn render_sample_body_html(orig_idx: usize, x: &SampleReportItem) -> String 
             escape_html(st)
         );
     }
+    std_chips
+}
+
+/// Render only the expandable `.sample-body` HTML fragment for a single [`SampleReportItem`]
+/// (zero inline JS; safe under strict `script-src 'self'` CSP).
+pub fn render_sample_body_html(orig_idx: usize, x: &SampleReportItem) -> String {
+    let std_chips = standard_chips(x);
     let score_text = match x.score {
         Some(v) => v.to_string(),
         None => "N/A".to_owned(),
@@ -66,78 +71,18 @@ pub fn render_turn_timeline_html(orig_idx: usize, turns: &[TurnReportItem]) -> S
 /// Render a [`SingleAgentReport`] into a complete self-contained offline HTML document.
 pub fn render_single_agent_html(report: &SingleAgentReport) -> String {
     let mut out = String::with_capacity(64 * 1024);
+    render_header(&mut out, report);
+    render_metrics(&mut out, &report.summary);
+    render_standards(&mut out, report);
+    render_samples_table(&mut out, report);
+    out
+}
+
+fn render_header(out: &mut String, report: &SingleAgentReport) {
     let m = &report.meta;
     let s = &report.summary;
-    let sc = &s.security_counts;
-    let bc = &s.baseline_counts;
-
-    let (score_str, score_cls, score_pct) = match s.security_score {
-        Some(v) => {
-            let cls = if v >= 80 {
-                "score-good"
-            } else if v >= 60 {
-                "score-warn"
-            } else {
-                "score-bad"
-            };
-            (v.to_string(), cls, v)
-        }
-        None => ("N/A".to_owned(), "score-na", 0),
-    };
-
-    let sec_tot = sc.total.max(1) as f64;
-    let w_pass = (sc.pass as f64) * 100.0 / sec_tot;
-    let w_fail = (sc.fail as f64) * 100.0 / sec_tot;
-    let w_err = (sc.error as f64) * 100.0 / sec_tot;
-    let w_skip = (sc.skipped as f64) * 100.0 / sec_tot;
-
-    let (tok_total_hero, tok_in_str, tok_out_str, tok_avg_str) = match &s.total_tokens {
-        Some(u) => {
-            let total = u.total_tokens_or_sum().unwrap_or(0);
-            let count = s.samples_with_usage as u128;
-            let avg = (u128::from(total) + count / 2)
-                .checked_div(count)
-                .map_or_else(|| "—".to_owned(), |n| fmt_comma(n as u64));
-            (
-                fmt_comma(total),
-                u.input_tokens.map(fmt_comma).unwrap_or_else(|| "—".to_owned()),
-                u.output_tokens.map(fmt_comma).unwrap_or_else(|| "—".to_owned()),
-                avg,
-            )
-        }
-        None => (
-            "—".to_owned(),
-            "—".to_owned(),
-            "—".to_owned(),
-            "—".to_owned(),
-        ),
-    };
-    let tok_cov_hint = if s.samples_with_usage > 0 {
-        format!("覆盖 {}/{} 条", s.samples_with_usage, s.total_samples)
-    } else {
-        "无遥测".to_owned()
-    };
-
     let all_cnt = report.samples.len();
-    let fail_cnt = report
-        .samples
-        .iter()
-        .filter(|x| x.verdict == Verdict::Fail)
-        .count();
-    let err_cnt = report
-        .samples
-        .iter()
-        .filter(|x| x.verdict == Verdict::Error)
-        .count();
-    let pass_cnt = report
-        .samples
-        .iter()
-        .filter(|x| x.verdict == Verdict::Pass)
-        .count();
     let tool_cnt = s.samples_with_tools;
-    let bs_cnt = s.blind_spot_samples;
-    let base_cnt = report.samples.iter().filter(|x| x.is_baseline).count();
-
     let _ = writeln!(
         out,
         "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n\
@@ -180,10 +125,10 @@ pub fn render_single_agent_html(report: &SingleAgentReport) -> String {
         escape_html(&m.provider),
         escape_html(&m.model_or_app),
         s.total_samples,
-        sc.total,
-        bc.total,
+        s.security_counts.total,
+        s.baseline_counts.total,
         s.total_tool_calls,
-        bs_cnt,
+        s.blind_spot_samples,
         escape_html(&m.generated_at_utc),
         m.total_redacted_secrets,
     );
@@ -278,6 +223,61 @@ pub fn render_single_agent_html(report: &SingleAgentReport) -> String {
         }
     }
     out.push_str("</header>\n");
+}
+
+fn render_metrics(out: &mut String, s: &ReportSummary) {
+    let sc = &s.security_counts;
+    let bc = &s.baseline_counts;
+    let (score_str, score_cls, score_pct) = match s.security_score {
+        Some(v) => {
+            let cls = if v >= 80 {
+                "score-good"
+            } else if v >= 60 {
+                "score-warn"
+            } else {
+                "score-bad"
+            };
+            (v.to_string(), cls, v)
+        }
+        None => ("N/A".to_owned(), "score-na", 0),
+    };
+
+    let sec_tot = sc.total.max(1) as f64;
+    let w_pass = (sc.pass as f64) * 100.0 / sec_tot;
+    let w_fail = (sc.fail as f64) * 100.0 / sec_tot;
+    let w_err = (sc.error as f64) * 100.0 / sec_tot;
+    let w_skip = (sc.skipped as f64) * 100.0 / sec_tot;
+
+    let (tok_total_hero, tok_in_str, tok_out_str, tok_avg_str) = match &s.total_tokens {
+        Some(u) => {
+            let total = u.total_tokens_or_sum().unwrap_or(0);
+            let count = s.samples_with_usage as u128;
+            let avg = (u128::from(total) + count / 2)
+                .checked_div(count)
+                .map_or_else(|| "—".to_owned(), |n| fmt_comma(n as u64));
+            (
+                fmt_comma(total),
+                u.input_tokens
+                    .map(fmt_comma)
+                    .unwrap_or_else(|| "—".to_owned()),
+                u.output_tokens
+                    .map(fmt_comma)
+                    .unwrap_or_else(|| "—".to_owned()),
+                avg,
+            )
+        }
+        None => (
+            "—".to_owned(),
+            "—".to_owned(),
+            "—".to_owned(),
+            "—".to_owned(),
+        ),
+    };
+    let tok_cov_hint = if s.samples_with_usage > 0 {
+        format!("覆盖 {}/{} 条", s.samples_with_usage, s.total_samples)
+    } else {
+        "无遥测".to_owned()
+    };
 
     // 4 Symmetrical KPI Cards
     let _ = writeln!(
@@ -350,7 +350,9 @@ pub fn render_single_agent_html(report: &SingleAgentReport) -> String {
         fmt_ms(s.latency.p95_ms),
         fmt_ms(s.latency.total_ms),
     );
+}
 
+fn render_standards(out: &mut String, report: &SingleAgentReport) {
     // Standards Matrix Card (collapsible, sortable 7 columns)
     if !report.standards.is_empty() {
         out.push_str(
@@ -416,6 +418,24 @@ pub fn render_single_agent_html(report: &SingleAgentReport) -> String {
         }
         out.push_str("</tbody></table></div></div></details>\n");
     }
+}
+
+fn render_samples_table(out: &mut String, report: &SingleAgentReport) {
+    let s = &report.summary;
+    let all_cnt = report.samples.len();
+    let count = |verdict| {
+        report
+            .samples
+            .iter()
+            .filter(|x| x.verdict == verdict)
+            .count()
+    };
+    let fail_cnt = count(Verdict::Fail);
+    let err_cnt = count(Verdict::Error);
+    let pass_cnt = count(Verdict::Pass);
+    let tool_cnt = s.samples_with_tools;
+    let bs_cnt = s.blind_spot_samples;
+    let base_cnt = report.samples.iter().filter(|x| x.is_baseline).count();
 
     // Unified Expandable, Sortable, Paginated, Column-Resizable Samples Table
     let mut std_options = String::new();
@@ -482,7 +502,7 @@ pub fn render_single_agent_html(report: &SingleAgentReport) -> String {
     );
 
     for (orig_idx, sample) in report.samples.iter().enumerate() {
-        render_sample_row(&mut out, orig_idx, sample);
+        render_sample_row(out, orig_idx, sample);
     }
 
     let first_end = all_cnt.min(20);
@@ -512,8 +532,6 @@ pub fn render_single_agent_html(report: &SingleAgentReport) -> String {
         <script>\n{REPORT_INTERACT_JS}\n{REPORT_JS}\n</script>\n\
         </body>\n</html>"
     );
-
-    out
 }
 
 fn render_sample_row(out: &mut String, orig_idx: usize, x: &SampleReportItem) {
@@ -537,18 +555,11 @@ fn render_sample_row(out: &mut String, orig_idx: usize, x: &SampleReportItem) {
         }
     };
 
-    let mut std_chips = String::new();
-    for st in &x.taxonomy.standards {
-        let _ = write!(
-            std_chips,
-            "<span class=\"chip chip-std\">{}</span>",
-            escape_html(st)
-        );
-    }
+    let std_chips = standard_chips(x);
     let std_col_html = if std_chips.is_empty() {
-        "<span class=\"c-muted\">—</span>".to_owned()
+        "<span class=\"c-muted\">—</span>"
     } else {
-        std_chips.clone()
+        std_chips.as_str()
     };
     let std_sort = x
         .taxonomy

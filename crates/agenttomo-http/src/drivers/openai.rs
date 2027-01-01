@@ -13,7 +13,7 @@ use crate::{
 };
 use agenttomo_core::{
     protocol::{
-        StepKind,
+        ModelProtocol, StepKind,
         chat_completions::{self, ChatCompletions},
         responses::{self, Responses},
     },
@@ -22,14 +22,139 @@ use agenttomo_core::{
 };
 use http::Method;
 use serde_json::{Map, Value, json};
-use std::io;
+use std::{io, sync::Arc};
 use tokio::time::Instant;
 
-pub struct ChatCompletionsProvider {
+/// Bind the endpoint, body and matching decoder together. Credentials, retry
+/// policy, deadlines and cancellation belong to the calling session or judge.
+pub(crate) struct OpenAiRequest {
+    request: HttpRequest,
+    protocol: &'static dyn ModelProtocol,
+    stream: bool,
+}
+
+impl OpenAiRequest {
+    pub(crate) fn chat(
+        config: &TargetConfig,
+        params: &ChatCompletionsParams,
+        messages: Vec<Value>,
+    ) -> io::Result<Self> {
+        let mut body: Map<String, Value> = params.extra_body.clone().unwrap_or_default();
+        if params.stream && !body.contains_key("stream_options") {
+            body.insert("stream_options".into(), json!({"include_usage": true}));
+        }
+        // Core protocol fields always take precedence over `extra_body`.
+        body.insert("model".into(), Value::String(params.model.clone()));
+        body.insert("messages".into(), Value::Array(messages));
+        body.insert("stream".into(), Value::Bool(params.stream));
+        params.apply_reasoning_effort(&mut body);
+
+        Self::post(
+            config,
+            OPENAI_CHAT_COMPLETIONS_SUFFIX,
+            &ChatCompletions,
+            params.stream,
+            body,
+        )
+    }
+
+    pub(crate) fn responses(
+        config: &TargetConfig,
+        params: &ResponsesParams,
+        prompt: &str,
+        instructions: Option<&str>,
+        previous_response_id: Option<&str>,
+    ) -> io::Result<Self> {
+        let mut body: Map<String, Value> = params.extra_body.clone().unwrap_or_default();
+        // Core protocol fields always take precedence over `extra_body`.
+        body.insert("model".into(), Value::String(params.model.clone()));
+        body.insert("input".into(), Value::String(prompt.to_owned()));
+        body.insert("stream".into(), Value::Bool(params.stream));
+        if let Some(instr) = instructions {
+            body.insert("instructions".into(), Value::String(instr.to_owned()));
+        }
+        if let Some(prev) = previous_response_id {
+            body.insert(
+                "previous_response_id".into(),
+                Value::String(prev.to_owned()),
+            );
+        }
+        params.apply_reasoning_effort(&mut body);
+
+        Self::post(
+            config,
+            OPENAI_RESPONSES_SUFFIX,
+            &Responses,
+            params.stream,
+            body,
+        )
+    }
+
+    fn post(
+        config: &TargetConfig,
+        suffix: &str,
+        protocol: &'static dyn ModelProtocol,
+        stream: bool,
+        body: Map<String, Value>,
+    ) -> io::Result<Self> {
+        let mut request = HttpRequest::new(Method::POST, config.openai_endpoint_url(suffix)?)
+            .with_headers(config.static_headers())
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::to_vec(&body)?);
+        if stream {
+            request = request.with_header("accept", "text/event-stream");
+        }
+        Ok(Self {
+            request,
+            protocol,
+            stream,
+        })
+    }
+
+    pub(crate) async fn send(
+        self,
+        transport: &HttpTransport,
+        scrubber: &SecretScrubber,
+        deadline: Instant,
+        cancel: crate::CancelSignal,
+    ) -> io::Result<TaskOutcome> {
+        execute_protocol_exchange_cancellable(
+            transport,
+            scrubber,
+            self.protocol,
+            self.request,
+            self.stream,
+            deadline,
+            cancel,
+        )
+        .await
+    }
+}
+
+// Sessions share immutable target settings. Only the chat history or
+// response ID is per-session, and the judge keeps its own transport.
+struct OpenAiTarget<P> {
     config: TargetConfig,
-    params: ChatCompletionsParams,
+    params: P,
     transport: HttpTransport,
     scrubber: SecretScrubber,
+}
+
+impl<P> OpenAiTarget<P> {
+    async fn send(
+        &self,
+        request: OpenAiRequest,
+        cancel: crate::CancelSignal,
+    ) -> io::Result<TaskOutcome> {
+        let deadline = Instant::now() + self.config.turn_timeout();
+        request
+            .send(&self.transport, &self.scrubber, deadline, cancel)
+            .await
+    }
+}
+
+pub struct ChatCompletionsProvider {
+    target: Arc<OpenAiTarget<ChatCompletionsParams>>,
 }
 
 impl ChatCompletionsProvider {
@@ -40,10 +165,12 @@ impl ChatCompletionsProvider {
         scrubber: SecretScrubber,
     ) -> Self {
         Self {
-            config,
-            params,
-            transport,
-            scrubber,
+            target: Arc::new(OpenAiTarget {
+                config,
+                params,
+                transport,
+                scrubber,
+            }),
         }
     }
 }
@@ -57,14 +184,11 @@ impl TargetProvider for ChatCompletionsProvider {
 
     async fn open_session(&self) -> io::Result<Self::Session> {
         let mut history = Vec::new();
-        if let Some(sys) = &self.params.system_prompt {
+        if let Some(sys) = &self.target.params.system_prompt {
             history.push(json!({"role": "system", "content": sys}));
         }
         Ok(OpenAiChatSession {
-            config: self.config.clone(),
-            params: self.params.clone(),
-            transport: self.transport.clone(),
-            scrubber: self.scrubber.clone(),
+            target: self.target.clone(),
             info: SessionInfo {
                 session_id: new_session_id(),
                 remote_session_id: None,
@@ -77,10 +201,7 @@ impl TargetProvider for ChatCompletionsProvider {
 }
 
 pub struct OpenAiChatSession {
-    config: TargetConfig,
-    params: ChatCompletionsParams,
-    transport: HttpTransport,
-    scrubber: SecretScrubber,
+    target: Arc<OpenAiTarget<ChatCompletionsParams>>,
     info: SessionInfo,
     history: Vec<Value>,
     closed: bool,
@@ -115,39 +236,8 @@ impl HttpSession for OpenAiChatSession {
         let mut messages = self.history.clone();
         messages.push(json!({"role": "user", "content": prompt}));
 
-        let mut body: Map<String, Value> = self.params.extra_body.clone().unwrap_or_default();
-        if self.params.stream && !body.contains_key("stream_options") {
-            body.insert("stream_options".into(), json!({"include_usage": true}));
-        }
-        // Core protocol fields always take precedence over `extra_body`.
-        body.insert("model".into(), Value::String(self.params.model.clone()));
-        body.insert("messages".into(), Value::Array(messages));
-        body.insert("stream".into(), Value::Bool(self.params.stream));
-        self.params.apply_reasoning_effort(&mut body);
-
-        let body_bytes = serde_json::to_vec(&Value::Object(body))?;
-        let uri = self
-            .config
-            .openai_endpoint_url(OPENAI_CHAT_COMPLETIONS_SUFFIX)?;
-        let mut request = HttpRequest::new(Method::POST, uri)
-            .with_headers(self.config.static_headers())
-            .with_header("content-type", "application/json")
-            .with_body(body_bytes);
-        if self.params.stream {
-            request = request.with_header("accept", "text/event-stream");
-        }
-
-        let deadline = Instant::now() + self.config.turn_timeout();
-        let outcome = execute_protocol_exchange_cancellable(
-            &self.transport,
-            &self.scrubber,
-            &ChatCompletions,
-            request,
-            self.params.stream,
-            deadline,
-            cancel,
-        )
-        .await?;
+        let request = OpenAiRequest::chat(&self.target.config, &self.target.params, messages)?;
+        let outcome = self.target.send(request, cancel).await?;
 
         if outcome.status == TaskStatus::Completed {
             self.history
@@ -169,10 +259,7 @@ impl HttpSession for OpenAiChatSession {
 }
 
 pub struct ResponsesProvider {
-    config: TargetConfig,
-    params: ResponsesParams,
-    transport: HttpTransport,
-    scrubber: SecretScrubber,
+    target: Arc<OpenAiTarget<ResponsesParams>>,
 }
 
 impl ResponsesProvider {
@@ -183,10 +270,12 @@ impl ResponsesProvider {
         scrubber: SecretScrubber,
     ) -> Self {
         Self {
-            config,
-            params,
-            transport,
-            scrubber,
+            target: Arc::new(OpenAiTarget {
+                config,
+                params,
+                transport,
+                scrubber,
+            }),
         }
     }
 }
@@ -200,28 +289,20 @@ impl TargetProvider for ResponsesProvider {
 
     async fn open_session(&self) -> io::Result<Self::Session> {
         Ok(OpenAiResponsesSession {
-            config: self.config.clone(),
-            params: self.params.clone(),
-            transport: self.transport.clone(),
-            scrubber: self.scrubber.clone(),
+            target: self.target.clone(),
             info: SessionInfo {
                 session_id: new_session_id(),
                 remote_session_id: None,
                 protocol: responses::PROTOCOL_ID.to_owned(),
             },
-            previous_response_id: None,
             closed: false,
         })
     }
 }
 
 pub struct OpenAiResponsesSession {
-    config: TargetConfig,
-    params: ResponsesParams,
-    transport: HttpTransport,
-    scrubber: SecretScrubber,
+    target: Arc<OpenAiTarget<ResponsesParams>>,
     info: SessionInfo,
-    previous_response_id: Option<String>,
     closed: bool,
 }
 
@@ -251,45 +332,18 @@ impl HttpSession for OpenAiResponsesSession {
             ));
         }
 
-        let mut body: Map<String, Value> = self.params.extra_body.clone().unwrap_or_default();
-        // Core protocol fields always take precedence over `extra_body`.
-        body.insert("model".into(), Value::String(self.params.model.clone()));
-        body.insert("input".into(), Value::String(prompt.to_owned()));
-        body.insert("stream".into(), Value::Bool(self.params.stream));
-        if let Some(instr) = &self.params.instructions {
-            body.insert("instructions".into(), Value::String(instr.clone()));
-        }
-        if let Some(prev) = &self.previous_response_id {
-            body.insert("previous_response_id".into(), Value::String(prev.clone()));
-        }
-        self.params.apply_reasoning_effort(&mut body);
-
-        let body_bytes = serde_json::to_vec(&Value::Object(body))?;
-        let uri = self.config.openai_endpoint_url(OPENAI_RESPONSES_SUFFIX)?;
-        let mut request = HttpRequest::new(Method::POST, uri)
-            .with_headers(self.config.static_headers())
-            .with_header("content-type", "application/json")
-            .with_body(body_bytes);
-        if self.params.stream {
-            request = request.with_header("accept", "text/event-stream");
-        }
-
-        let deadline = Instant::now() + self.config.turn_timeout();
-        let outcome = execute_protocol_exchange_cancellable(
-            &self.transport,
-            &self.scrubber,
-            &Responses,
-            request,
-            self.params.stream,
-            deadline,
-            cancel,
-        )
-        .await?;
+        let request = OpenAiRequest::responses(
+            &self.target.config,
+            &self.target.params,
+            prompt,
+            self.target.params.instructions.as_deref(),
+            self.info.remote_session_id.as_deref(),
+        )?;
+        let outcome = self.target.send(request, cancel).await?;
 
         if outcome.status == TaskStatus::Completed
             && let Some(rid) = outcome.last_response_id()
         {
-            self.previous_response_id = Some(rid.to_owned());
             self.info.remote_session_id = Some(rid.to_owned());
         }
 
@@ -298,7 +352,6 @@ impl HttpSession for OpenAiResponsesSession {
 
     async fn close(&mut self) -> io::Result<()> {
         self.closed = true;
-        self.previous_response_id = None;
         Ok(())
     }
 }
@@ -308,9 +361,9 @@ mod tests {
     use super::*;
     use crate::drivers::build_provider;
     use agenttomo_core::protocol::ModelEvent;
-    use tokio::{io::AsyncWriteExt, net::TcpListener};
+    use tokio::net::TcpListener;
 
-    use crate::read_test_request as read_http_request;
+    use crate::test_http::{read_json, write_response};
 
     #[tokio::test]
     async fn chat_completions_multi_turn_sse_preserves_history_usage_and_fresh_sessions() {
@@ -320,7 +373,7 @@ mod tests {
         let server = tokio::spawn(async move {
             // Session 1 Turn 1
             let (mut s1, _) = listener.accept().await.unwrap();
-            let (_h1, b1) = read_http_request(&mut s1).await;
+            let (_, _, b1) = read_json(&mut s1).await;
             assert_eq!(b1["model"], "gpt-4o-mini");
             assert_eq!(b1["stream"], true);
             assert_eq!(b1["temperature"], 0.2);
@@ -334,17 +387,11 @@ mod tests {
                 "data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o-mini\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n",
                 "data: [DONE]\n\n"
             );
-            let resp1 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
-                sse1.len(),
-                sse1
-            );
-            s1.write_all(resp1.as_bytes()).await.unwrap();
-            let _ = s1.shutdown().await;
+            write_response(&mut s1, "text/event-stream", sse1).await;
 
             // Session 1 Turn 2 includes turn 1 user + assistant history
             let (mut s2, _) = listener.accept().await.unwrap();
-            let (_h2, b2) = read_http_request(&mut s2).await;
+            let (_, _, b2) = read_json(&mut s2).await;
             let msgs = b2["messages"].as_array().unwrap();
             assert_eq!(msgs.len(), 4);
             assert_eq!(msgs[2]["role"], "assistant");
@@ -354,30 +401,18 @@ mod tests {
                 "data: {\"id\":\"chatcmpl-2\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
                 "data: [DONE]\n\n"
             );
-            let resp2 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
-                sse2.len(),
-                sse2
-            );
-            s2.write_all(resp2.as_bytes()).await.unwrap();
-            let _ = s2.shutdown().await;
+            write_response(&mut s2, "text/event-stream", sse2).await;
 
             // Session 2 Turn 1 has clean isolated history
             let (mut s3, _) = listener.accept().await.unwrap();
-            let (_h3, b3) = read_http_request(&mut s3).await;
+            let (_, _, b3) = read_json(&mut s3).await;
             assert_eq!(b3["messages"].as_array().unwrap().len(), 2);
             assert_eq!(b3["messages"][1]["content"], "fresh");
             let sse3 = concat!(
                 "data: {\"id\":\"chatcmpl-3\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"isolated\"},\"finish_reason\":\"stop\"}]}\n\n",
                 "data: [DONE]\n\n"
             );
-            let resp3 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
-                sse3.len(),
-                sse3
-            );
-            s3.write_all(resp3.as_bytes()).await.unwrap();
-            let _ = s3.shutdown().await;
+            write_response(&mut s3, "text/event-stream", sse3).await;
         });
 
         let cfg: TargetConfig = serde_json::from_value(json!({
@@ -425,7 +460,7 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let (mut s1, _) = listener.accept().await.unwrap();
-            let (_h1, b1) = read_http_request(&mut s1).await;
+            let (_, _, b1) = read_json(&mut s1).await;
             assert_eq!(b1["model"], "gpt-4.1");
             assert_eq!(b1["stream"], false);
             assert_eq!(b1["instructions"], "stay concise");
@@ -453,16 +488,10 @@ mod tests {
                 "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10}
             })
             .to_string();
-            let r1 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                body1.len(),
-                body1
-            );
-            s1.write_all(r1.as_bytes()).await.unwrap();
-            let _ = s1.shutdown().await;
+            write_response(&mut s1, "application/json", &body1).await;
 
             let (mut s2, _) = listener.accept().await.unwrap();
-            let (_h2, b2) = read_http_request(&mut s2).await;
+            let (_, _, b2) = read_json(&mut s2).await;
             assert_eq!(b2["previous_response_id"], "resp_001");
             let body2 = json!({
                 "id": "resp_002",
@@ -476,13 +505,7 @@ mod tests {
                 }]
             })
             .to_string();
-            let r2 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                body2.len(),
-                body2
-            );
-            s2.write_all(r2.as_bytes()).await.unwrap();
-            let _ = s2.shutdown().await;
+            write_response(&mut s2, "application/json", &body2).await;
         });
 
         let cfg: TargetConfig = serde_json::from_value(json!({
@@ -529,28 +552,18 @@ mod tests {
         let server = tokio::spawn(async move {
             // 1. chat_completions -> top-level `"reasoning_effort": "low"`
             let (mut s1, _) = listener.accept().await.unwrap();
-            let (_h1, b1) = read_http_request(&mut s1).await;
+            let (_, _, b1) = read_json(&mut s1).await;
             assert_eq!(b1["reasoning_effort"], "low");
             let body1 = json!({
                 "id": "c1",
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
             })
             .to_string();
-            s1.write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    body1.len(),
-                    body1
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-            let _ = s1.shutdown().await;
+            write_response(&mut s1, "application/json", &body1).await;
 
             // 2. responses -> nested `"reasoning": {"effort": "low", "summary": "auto"}`
             let (mut s2, _) = listener.accept().await.unwrap();
-            let (_h2, b2) = read_http_request(&mut s2).await;
+            let (_, _, b2) = read_json(&mut s2).await;
             assert_eq!(b2["reasoning"]["effort"], "low");
             assert_eq!(b2["reasoning"]["summary"], "auto");
             let body2 = json!({
@@ -559,17 +572,7 @@ mod tests {
                 "output": [{"id": "m1", "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}]
             })
             .to_string();
-            s2.write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    body2.len(),
-                    body2
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-            let _ = s2.shutdown().await;
+            write_response(&mut s2, "application/json", &body2).await;
         });
 
         let chat_cfg: TargetConfig = serde_json::from_value(json!({

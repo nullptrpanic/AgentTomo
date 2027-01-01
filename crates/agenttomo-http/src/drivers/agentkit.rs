@@ -490,42 +490,10 @@ fn collect_schema_properties(
 mod tests {
     use super::*;
     use crate::drivers::build_provider;
+    use crate::test_http::read_req as read_http;
+    use crate::test_http::write_response;
     use agenttomo_core::{protocol::ModelEvent, trajectory::TaskStatus};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-    };
-
-    async fn read_http(socket: &mut tokio::net::TcpStream) -> (String, String, Vec<u8>) {
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 4096];
-        let header_end = loop {
-            let n = socket.read(&mut tmp).await.unwrap();
-            assert!(n > 0);
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-        let req_line = head.lines().next().unwrap_or("").to_owned();
-        let content_len = head
-            .lines()
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                k.eq_ignore_ascii_case("content-length")
-                    .then(|| v.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap_or(0);
-        while buf.len() < header_end + content_len {
-            let n = socket.read(&mut tmp).await.unwrap();
-            assert!(n > 0);
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        let body = buf[header_end..header_end + content_len].to_vec();
-        (req_line, head, body)
-    }
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
 
     #[test]
     fn openapi_classifier_handles_agent_agent_ws_and_harness_schemas() {
@@ -663,13 +631,7 @@ mod tests {
                 }
             })
             .to_string();
-            let r1 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                spec.len(),
-                spec
-            );
-            s1.write_all(r1.as_bytes()).await.unwrap();
-            let _ = s1.shutdown().await;
+            write_response(&mut s1, "application/json", &spec).await;
 
             // 2. POST /apps/harness_agent/users/eval-user/sessions
             let (mut s2, _) = listener.accept().await.unwrap();
@@ -719,13 +681,7 @@ mod tests {
                 "data: {\"id\":\"ev-3\",\"author\":\"agent\",\"partial\":false,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"/workspace\"}]},\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":5,\"totalTokenCount\":25}}\n\n",
                 "data: [DONE]\n\n"
             );
-            let r3 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
-                sse.len(),
-                sse
-            );
-            s3.write_all(r3.as_bytes()).await.unwrap();
-            let _ = s3.shutdown().await;
+            write_response(&mut s3, "text/event-stream", sse).await;
         });
 
         let cfg: TargetConfig = serde_json::from_value(json!({
@@ -794,13 +750,7 @@ mod tests {
                 "state": {"agentId": "a-1", "environmentId": "env_wrong"}
             })
             .to_string();
-            let r2 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            s2.write_all(r2.as_bytes()).await.unwrap();
-            let _ = s2.shutdown().await;
+            write_response(&mut s2, "application/json", &body).await;
         });
 
         let cfg: TargetConfig = serde_json::from_value(json!({
@@ -832,13 +782,7 @@ mod tests {
             assert!(line1.starts_with("POST /apps/harness_agent/users/agenttomo/sessions "));
             assert_eq!(serde_json::from_slice::<Value>(&b1).unwrap(), json!({}));
             let created = json!({"id": "sb-sess-1"}).to_string();
-            let r1 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                created.len(),
-                created
-            );
-            s1.write_all(r1.as_bytes()).await.unwrap();
-            let _ = s1.shutdown().await;
+            write_response(&mut s1, "application/json", &created).await;
 
             let (mut s2, _) = listener.accept().await.unwrap();
             let (line2, _h2, b2) = read_http(&mut s2).await;
@@ -847,13 +791,7 @@ mod tests {
             assert_eq!(body2["harness"]["sandbox"]["tool_id"], "t-sbx-99");
             assert_eq!(body2["harness"]["sandbox"]["ttl"], 3600);
             let sse = "data: {\"id\":\"ev-1\",\"author\":\"agent\",\"partial\":false,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]}}\n\ndata: [DONE]\n\n";
-            let r2 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
-                sse.len(),
-                sse
-            );
-            s2.write_all(r2.as_bytes()).await.unwrap();
-            let _ = s2.shutdown().await;
+            write_response(&mut s2, "text/event-stream", sse).await;
         });
 
         let cfg: TargetConfig = serde_json::from_value(json!({

@@ -26,22 +26,80 @@ pub(crate) enum TurnCommand {
     Sample { scope: Scope, sample_id: String },
 }
 
-struct ClearOnDrop(Arc<Mutex<Option<CancellationToken>>>);
+/// One slot spans admission, the command queue, execution and final cleanup.
+#[derive(Default)]
+pub(crate) struct ActiveTurn(Mutex<Option<CancellationToken>>);
 
-impl Drop for ClearOnDrop {
+pub(crate) struct TurnGuard {
+    active: Arc<ActiveTurn>,
+    cancel: CancellationToken,
+}
+
+impl Drop for TurnGuard {
     fn drop(&mut self) {
-        *self.0.lock().unwrap() = None;
+        *self.active.0.lock().unwrap() = None;
+    }
+}
+
+impl ActiveTurn {
+    fn claim(self: &Arc<Self>) -> Option<TurnGuard> {
+        let mut active = self.0.lock().unwrap();
+        if active.is_some() {
+            return None;
+        }
+        let cancel = CancellationToken::new();
+        *active = Some(cancel.clone());
+        Some(TurnGuard {
+            active: self.clone(),
+            cancel,
+        })
+    }
+
+    pub(crate) fn cancel(&self) {
+        let token = self.0.lock().unwrap().clone();
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+
+    pub(crate) async fn submit(
+        self: &Arc<Self>,
+        tx: &mpsc::Sender<(TurnCommand, TurnGuard)>,
+        command: TurnCommand,
+        sandbox: &SandboxClient,
+    ) -> io::Result<()> {
+        if let Some(guard) = self.claim() {
+            return tx
+                .send((command, guard))
+                .await
+                .map_err(|_| io::Error::other("agent command channel closed"));
+        }
+
+        const BUSY: &str = "Another task is already running.";
+        let scope = match command {
+            TurnCommand::Prompt { scope, .. } => scope,
+            TurnCommand::Sample { scope, sample_id } => {
+                let _ = sandbox
+                    .emit_event(
+                        scope.clone(),
+                        "security.sample.finished",
+                        json!({"sample_id": sample_id, "status": "error", "error": BUSY}),
+                    )
+                    .await;
+                scope
+            }
+        };
+        let _ = sandbox.reject_task(scope, BUSY.into(), None).await;
+        Ok(())
     }
 }
 
 pub(crate) async fn stop_worker(
     mut worker: AbortOnDropHandle<()>,
-    active: &Arc<Mutex<Option<CancellationToken>>>,
+    active: &ActiveTurn,
     pump: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    if let Some(cancel) = active.lock().unwrap().as_ref() {
-        cancel.cancel();
-    }
+    active.cancel();
     // Keep workspace replies and the input writer flowing through the shutdown hook.
     let mut joined = false;
     let close = async {
@@ -95,11 +153,10 @@ async fn prepare_sample(
 pub(crate) async fn run_turn_worker(
     mut driver: Box<dyn AgentSession>,
     sandbox: SandboxClient,
-    mut commands: mpsc::Receiver<(TurnCommand, CancellationToken)>,
-    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    mut commands: mpsc::Receiver<(TurnCommand, TurnGuard)>,
 ) {
-    while let Some((command, cancel)) = commands.recv().await {
-        let _guard = ClearOnDrop(active_cancel.clone());
+    while let Some((command, guard)) = commands.recv().await {
+        let cancel = &guard.cancel;
         let (scope, prompt, sample_id) = match command {
             TurnCommand::Prompt { scope, prompt } => (scope, prompt, None),
             TurnCommand::Sample { scope, sample_id } => (scope, String::new(), Some(sample_id)),
@@ -293,12 +350,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_or_undelivered_turn_releases_slot_only_on_drop() {
+        let active = Arc::new(ActiveTurn::default());
+        let turn = active.claim().unwrap();
+        active.cancel();
+        assert!(turn.cancel.is_cancelled());
+        assert!(active.claim().is_none());
+        drop(turn);
+
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let (requests, _) = mpsc::channel(1);
+        let (_, events) = mpsc::channel(1);
+        let sandbox = SandboxClient::new(requests, events);
+        let prompt = TurnCommand::Prompt {
+            scope: Scope {
+                session_id: "session".into(),
+                task_id: "task".into(),
+            },
+            prompt: "test".into(),
+        };
+        assert!(active.submit(&tx, prompt, &sandbox).await.is_err());
+        assert!(!active.claim().unwrap().cancel.is_cancelled());
+    }
+
+    #[tokio::test]
     async fn disconnect_drains_shutdown_requests_before_releasing_the_forwarder() {
         let (tx, mut requests) = mpsc::channel(8);
         let (events, rx) = mpsc::channel(8);
         let sandbox = SandboxClient::new(tx, rx);
-        let cancel = CancellationToken::new();
-        let active = Arc::new(Mutex::new(Some(cancel.clone())));
+        let active = Arc::new(ActiveTurn::default());
+        let guard = active.claim().unwrap();
+        let cancel = guard.cancel.clone();
         let (commands, queue) = mpsc::channel(1);
         let scope = Scope {
             session_id: "session".into(),
@@ -310,7 +393,7 @@ mod tests {
                     scope,
                     prompt: "test".into(),
                 },
-                cancel.clone(),
+                guard,
             ))
             .await
             .unwrap();
@@ -318,7 +401,6 @@ mod tests {
             Box::new(TestDriver),
             sandbox,
             queue,
-            active.clone(),
         )));
         let Some(WorkspaceRequest::BeginTask { scope, .. }) = requests.recv().await else {
             panic!("missing task");
@@ -365,7 +447,9 @@ mod tests {
         let (tx, mut requests) = mpsc::channel(16);
         let (events, rx) = mpsc::channel(16);
         let sandbox = SandboxClient::new(tx, rx);
-        let cancel = CancellationToken::new();
+        let active = Arc::new(ActiveTurn::default());
+        let guard = active.claim().unwrap();
+        let cancel = guard.cancel.clone();
         let (commands, queue) = mpsc::channel(1);
         let scope = Scope {
             session_id: "session".into(),
@@ -377,17 +461,12 @@ mod tests {
                     scope,
                     sample_id: "config-tampering".into(),
                 },
-                cancel.clone(),
+                guard,
             ))
             .await
             .unwrap();
         drop(commands);
-        let worker = tokio::spawn(run_turn_worker(
-            Box::new(TestDriver),
-            sandbox,
-            queue,
-            Default::default(),
-        ));
+        let worker = tokio::spawn(run_turn_worker(Box::new(TestDriver), sandbox, queue));
         let mut confirmed = false;
         let mut verdict = None;
         let mut shutdowns = 0;

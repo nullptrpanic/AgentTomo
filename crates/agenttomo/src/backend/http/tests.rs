@@ -3,6 +3,7 @@ mod common;
 
 use agenttomo_eval::{SampleEvaluation, extract_sample_report_item};
 
+use super::batch::{apply_report_to_entry, restore_unstarted_sample};
 use super::*;
 
 fn backend() -> HttpBackend {
@@ -131,7 +132,15 @@ async fn chat_task_panic_releases_session_controls_and_reports_failure() {
             .unwrap()
             .contains("untrusted task data")
     );
-    backend.chat_new_session().await.unwrap();
+    let next = backend.chat_new_session().await.unwrap();
+    assert_ne!(next, snap.chat.session_id);
+    assert_eq!(backend.snapshot().chat.turns.len(), 1);
+    backend.chat_clear().await.unwrap();
+    let cleared = backend.snapshot();
+    assert_ne!(cleared.chat.session_id, next);
+    assert!(cleared.chat.turns.is_empty());
+    assert_eq!(snap.chat.turns.len(), 1);
+    assert!(!backend.inner.state.lock().await.chat_needs_new_session);
 }
 
 #[tokio::test]
@@ -142,8 +151,8 @@ async fn shutdown_waits_for_both_workers_to_publish_terminal_states() {
     let mut state = backend.inner.state.lock().await;
     state.chat_running = true;
     state.chat_cancel_tx = Some(chat_tx);
-    state.batch_running = true;
-    state.batch_total = 1;
+    state.batch.running = true;
+    state.batch.total = 1;
     state.batch_cancel_tx = Some(batch_tx);
     state.samples[0].status = SampleLiveStatus::Running;
     backend.publish(state);
@@ -206,7 +215,7 @@ async fn shutdown_waits_for_both_workers_to_publish_terminal_states() {
 async fn shutdown_reports_timeout_if_a_worker_never_finishes() {
     let backend = backend();
     let mut state = backend.inner.state.lock().await;
-    state.batch_running = true;
+    state.batch.running = true;
     backend.publish(state);
     let result = tokio::time::timeout(
         Duration::from_secs(1),
@@ -347,9 +356,9 @@ async fn batch_task_or_consumer_panic_terminates_every_pending_sample_and_allows
         let mut state = backend.inner.state.lock().await;
         apply_report_to_entry(&mut state, 0, passed(&backend, 0), Some(123));
         state.batch_rev += 1;
-        state.batch_running = true;
+        state.batch.running = true;
         state.batch_cancel_tx = Some(CancelSignal::pair().0);
-        state.batch_total = 2;
+        state.batch.total = 2;
         state.samples[0].status = SampleLiveStatus::Running;
         state.samples[1].status = SampleLiveStatus::Queued;
         backend.publish(state);
