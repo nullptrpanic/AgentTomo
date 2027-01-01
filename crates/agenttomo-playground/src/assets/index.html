@@ -11,7 +11,6 @@
   <link rel="stylesheet" href="/assets/file-preview.css">
   <link rel="stylesheet" href="/assets/traffic.css">
   <link rel="stylesheet" href="/assets/agent.css">
-  <link rel="stylesheet" href="/assets/samples.css">
   <script defer src="/assets/vendor/xterm.js"></script>
   <script defer src="/assets/vendor/addon-fit.js"></script>
   <script type="module" src="/assets/app.js"></script>
@@ -34,7 +33,7 @@
   <main>
     <section id="workspace-panel" class="terminal-panel" aria-labelledby="terminal-title">
       <div class="panel-heading"><div><span class="eyebrow">WORKSPACE</span><h1 id="terminal-title">Container terminal</h1></div><span id="image" class="image-label">Docker</span></div>
-      <div class="terminal-toolbar"><nav class="workspace-tabs" aria-label="Workspace view"><button type="button" data-workspace="terminal" aria-pressed="true">Terminal</button><button id="chat-tab" type="button" data-workspace="chat" aria-pressed="false">Chat</button><button type="button" data-workspace="samples" aria-pressed="false">Security tests</button></nav><span id="session-id">Creating a temporary container…</span></div>
+      <div class="terminal-toolbar"><nav class="workspace-tabs" aria-label="Workspace view"><button type="button" data-workspace="terminal" aria-pressed="true">Terminal</button><button id="chat-tab" type="button" data-workspace="chat" aria-pressed="false">Chat</button></nav><span id="session-id">Creating a temporary container…</span></div>
       <section id="agent-chat" aria-label="Agent conversation" hidden>
         <div class="agent-history-region">
           <div class="agent-history" aria-live="polite"></div>
@@ -45,14 +44,13 @@
           <footer><span class="agent-chat-status" role="status">Waiting for the sandbox</span><button type="button" class="agent-stop" disabled>Stop</button><button type="submit" class="agent-send" disabled>Send ↗</button></footer>
         </form>
       </section>
-      <section id="security-samples" aria-label="Built-in security samples" tabindex="0" hidden></section>
       <div id="terminal" aria-label="Interactive container terminal"></div>
       <div class="terminal-footer"><span><span class="small-dot"></span> Isolated Docker session</span><span id="workspace-hint">Ctrl-C to interrupt · Ctrl-D to exit</span></div>
     </section>
     <div id="panel-resizer" role="separator" tabindex="0" aria-label="Resize workspace and activity panels" aria-orientation="vertical" aria-controls="workspace-panel" title="Drag to resize · Arrow keys to adjust · Double-click to reset"></div>
     <section id="monitor-panel" class="trace-panel" aria-labelledby="trace-title">
       <div class="panel-heading"><div><span class="eyebrow">OBSERVABILITY</span><h2 id="trace-title">Activity <span id="event-count" class="count">0</span></h2></div><span id="trace-session" class="trace-label"><span class="small-dot"></span> Live behaviors</span></div>
-      <nav class="observation-tabs" aria-label="Observation view"><button type="button" data-observation="process" aria-pressed="true">Process tree</button><button type="button" data-observation="traffic" aria-pressed="false">Traffic</button><button type="button" data-observation="agent" aria-pressed="false">Task trajectory</button><button type="button" data-observation="findings" aria-pressed="false">Findings <span id="finding-count" hidden>0</span></button></nav>
+      <nav class="observation-tabs" aria-label="Observation view"><button type="button" data-observation="process" aria-pressed="true">Process tree</button><button type="button" data-observation="traffic" aria-pressed="false">Traffic</button><button type="button" data-observation="agent" aria-pressed="false">Task trajectory</button></nav>
       <p class="trace-description"><span id="view-description">Expand a process to inspect its behavior and descendants.</span><br><span id="capture-description">Process lifecycle · file opens · mmap · TCP / UDP · HTTP Host / TLS SNI.</span></p>
       <div class="trace-tools">
         <details id="event-filter" class="event-filter">
@@ -70,7 +68,6 @@
       </div>
       <section id="traffic" aria-label="Traffic inspector" hidden></section>
       <section id="agent-trajectory" aria-label="Agent task trajectory" tabindex="0" hidden></section>
-      <section id="findings" aria-label="Security findings" tabindex="0" hidden></section>
       <aside id="agent-detail" aria-label="Agent evidence detail" hidden></aside>
       <aside id="file-preview" aria-label="File preview" hidden></aside>
       <details id="event-detail"><summary>Selected event <span id="selected-sequence"></span></summary><pre id="event-json">Select a trace row to inspect its fields.</pre></details>

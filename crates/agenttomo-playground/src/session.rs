@@ -24,7 +24,7 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::{
     App,
     agents::{AgentSession, Installation},
-    bridge, docker, samples,
+    bridge, docker,
     sandbox::SandboxClient,
     trace_feed::{self, Frame},
     turns::{ActiveTurn, TurnCommand, run_turn_worker, stop_worker},
@@ -35,7 +35,6 @@ use crate::{
 enum Control {
     Resize { rows: u16, cols: u16 },
     AgentPrompt { task_id: String, prompt: String },
-    SampleRun { task_id: String, sample_id: String },
     AgentCancel,
 }
 
@@ -349,31 +348,10 @@ async fn drive(
                             }
                             continue;
                         }
-                        Control::SampleRun { task_id, sample_id }
-                            if agent_available
-                                && valid_session(&task_id)
-                                && samples::contains(&sample_id) =>
-                        {
-                            if let Some(tx) = &turn_tx {
-                                let scope = Scope {
-                                    session_id: id.to_owned(),
-                                    task_id,
-                                };
-                                active
-                                    .submit(
-                                        tx,
-                                        TurnCommand::Sample { scope, sample_id },
-                                        &sandbox_client,
-                                    )
-                                    .await?;
-                            }
-                            continue;
-                        }
                         Control::AgentCancel if agent_available => {
                             active.cancel();
                             Input::Workspace(WorkspaceRequest::CancelTask { scope: None })
                         }
-                        Control::SampleRun { .. } if !agent_available => continue,
                         Control::Resize { rows, cols }
                             if (1..=1000).contains(&rows) && (1..=1000).contains(&cols) =>
                         {

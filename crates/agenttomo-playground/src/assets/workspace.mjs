@@ -34,13 +34,11 @@ export function startWorkspace({ token, agent, onMessage, notice, onView }) {
   function workspaceView(name) {
     for (const button of document.querySelectorAll("[data-workspace]")) button.setAttribute("aria-pressed", String(button.dataset.workspace === name));
     const chat = name === "chat";
-    const samples = name === "samples";
-    $("terminal").hidden = chat || samples;
-    $("security-samples").hidden = !samples;
+    $("terminal").hidden = chat;
     $("agent-chat").hidden = !chat;
-    $("terminal-title").textContent = samples ? "Security tests" : chat ? "Agent conversation" : "Container terminal";
-    $("workspace-hint").textContent = samples ? "Real Agent · Disposable sample files" : chat ? "Enter to send · Shift-Enter for a new line" : "Ctrl-C to interrupt · Ctrl-D to exit";
-    if (!chat && !samples) { resize(); terminal.focus(); }
+    $("terminal-title").textContent = chat ? "Agent conversation" : "Container terminal";
+    $("workspace-hint").textContent = chat ? "Enter to send · Shift-Enter for a new line" : "Ctrl-C to interrupt · Ctrl-D to exit";
+    if (!chat) { resize(); terminal.focus(); }
     onView?.(name);
   }
   for (const button of document.querySelectorAll("[data-workspace]")) button.addEventListener("click", () => workspaceView(button.dataset.workspace));
@@ -134,10 +132,6 @@ export function startWorkspace({ token, agent, onMessage, notice, onView }) {
     prompt(task_id, prompt) {
       if (!acceptingInput || socket.readyState !== WebSocket.OPEN) throw new Error("Sandbox is not connected");
       socket.send(JSON.stringify({ type:"agent_prompt", task_id, prompt }));
-    },
-    sample(task_id, sample_id) {
-      if (!acceptingInput || socket.readyState !== WebSocket.OPEN) throw new Error("Sandbox is not connected");
-      socket.send(JSON.stringify({type:"sample_run",task_id,sample_id}));
     },
     cancel() { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type:"agent_cancel" })); },
   };

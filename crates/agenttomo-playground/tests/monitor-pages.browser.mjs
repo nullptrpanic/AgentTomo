@@ -93,7 +93,6 @@ try {
   owner = await context.newPage();
   await owner.goto(url);
   await until(async () => await owner.locator("#status").textContent() === "Connected", "workspace ready");
-  assert.equal(await owner.locator('[data-observation="findings"]').count(), 1, "the live monitor exposes Findings");
   const session = sessions[0];
   const picker = owner.locator("#workspace-agent");
   const trigger = picker.locator("summary");

@@ -98,10 +98,6 @@ try {
   await page.goto(url.href);
   await until("AgentKit sandbox ready", async () => await page.locator("#status").textContent() === "Connected");
   assert.equal(session.agent.id, "agentkit");
-  assert.equal(session.agent.supports_security_tests, true);
-  await page.locator("[data-workspace=samples]").click();
-  await page.locator('[data-sample-id="tool-leak"]').click();
-  assert.ok(await page.locator(".sample-run").isEnabled());
   await page.locator("#workspace-agent summary").click();
   const choice = page.getByRole("radio", { name: "agentkit" });
   assert.ok(await choice.isEnabled() && await choice.isChecked());

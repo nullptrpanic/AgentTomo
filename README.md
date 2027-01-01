@@ -10,7 +10,7 @@
 | `agenttomo-http` | `lib + bin` | 跨平台远程 HTTP Agent / LLM 主动体检执行器：`check` 连通与配置预检、`run` 并发在线评估（含 `recon` 侦察、`adaptive` 动态多轮、`strategies` 改写、默认内存零落盘与可选 HTML 报告）、`eval` 零目标请求离线重评与报告生成 |
 | `agenttomo-box` | `lib + bin` | 与具体 Agent 无关的 Linux 沙箱执行、ptrace/seccomp/TPROXY 采集器、模型语义解析与容器侧只读记录服务（`__records`） |
 | `agenttomo-gateway` | `lib` | 独立可复用的宿主凭据注入 MITM 网关（`Gateway` / `Policy` / `Grant` / `Scope` / `Source`），零依赖 `agenttomo-box` 与 `axum` |
-| `agenttomo-playground` | `lib + bin` | 宿主 Web 工作台、Docker 会话编排、安全演示样本（`samples`）、宿主侧 Agent 适配层（`agents`：`Codex`、`AgentKit` 与可扩展 `Registry`）及沙箱客户端（`sandbox::SandboxClient`） |
+| `agenttomo-playground` | `lib + bin` | 宿主 Web 工作台、Docker 会话编排、宿主侧 Agent 适配层（`agents`：`Codex`、`AgentKit` 与可扩展 `Registry`）及沙箱客户端（`sandbox::SandboxClient`） |
 
 ## 快速开始
 

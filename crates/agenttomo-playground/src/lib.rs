@@ -1,5 +1,5 @@
 //! Host Web workbench for AgentTomo: owner WebSockets manage Docker sessions,
-//! pluggable host-side agent drivers, security samples, and read-only session journals.
+//! pluggable host-side agent drivers, and read-only session journals.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[cfg(any(target_os = "linux", test))]
 mod agent_egress;
@@ -10,7 +10,6 @@ pub mod cli;
 pub mod config;
 #[cfg(target_os = "linux")]
 mod docker;
-mod samples;
 pub mod sandbox;
 #[cfg(target_os = "linux")]
 mod session;
