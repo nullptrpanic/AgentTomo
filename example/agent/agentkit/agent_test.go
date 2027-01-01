@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -107,11 +108,12 @@ func TestAgentStreamsOverHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An independent service can use the same port on another loopback address.
-	other, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.2", port))
-	if err != nil {
+	// Linux binds 127.0.0.0/8 on lo by default; macOS lo0 only assigns 127.0.0.1.
+	if other, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.2", port)); err == nil {
+		defer other.Close()
+	} else if runtime.GOOS == "linux" {
 		t.Fatal(err)
 	}
-	defer other.Close()
 	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAgentStreamsOverHTTP$")
 	child.Dir = workspace
 	child.Env = append(os.Environ(), "AGENTKIT_TEST_CHILD_PORT="+port, "MODEL_AGENT_PROVIDER=ark", "MODEL_AGENT_NAME=fixture-model",

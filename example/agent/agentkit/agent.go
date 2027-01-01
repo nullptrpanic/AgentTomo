@@ -139,14 +139,7 @@ func runShellCommand(ctx context.Context, command string, limit time.Duration) (
 		}()
 		// Observe exit without reaping the group leader. Its PID cannot be
 		// reused while we stop background children and release their pipes.
-		var info unix.Siginfo
-		var waitErr error
-		for {
-			waitErr = unix.Waitid(unix.P_PID, pgid, &info, unix.WEXITED|unix.WNOWAIT, nil)
-			if !errors.Is(waitErr, unix.EINTR) {
-				break
-			}
-		}
+		waitErr := waitForGroupLeaderExit(pgid)
 		mu.Lock()
 		_ = unix.Kill(-pgid, unix.SIGKILL)
 		reaped = true
