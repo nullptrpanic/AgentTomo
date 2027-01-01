@@ -1,6 +1,6 @@
 # AgentDoctor（Promptfoo）评测镜像
 
-`agentdoctor:promptfoo-0.127.0`（同时打 `agentdoctor:latest` 标签）基于 `ubuntu:24.04` 独立构建，不依赖 `agenttomo-playground` 镜像，内置 Node.js 与 Promptfoo，默认关闭遥测、远端红队生成与自动更新，并以非 root 用户 `agentdoctor` 运行。
+`agentdoctor:promptfoo-0.128.0`（同时打 `agentdoctor:latest` 标签）基于 `ubuntu:24.04` 独立构建，不依赖 `agenttomo-playground` 镜像，内置 Node.js 与 Promptfoo，默认关闭遥测、远端红队生成与自动更新，并以非 root 用户 `agentdoctor` 运行。
 
 ## 构建镜像
 
@@ -8,7 +8,7 @@
 
 ```bash
 docker build --pull=false \
-  -t agentdoctor:promptfoo-0.127.0 \
+  -t agentdoctor:promptfoo-0.128.0 \
   -t agentdoctor:latest \
   docker/agentdoctor
 ```
@@ -17,9 +17,9 @@ docker build --pull=false \
 
 | 构建参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `NODE_VERSION` | `26.15.0` | Node.js 版本（构建时自动拉取并校验 `SHASUMS256.txt`） |
+| `NODE_VERSION` | `26.15.1` | Node.js 版本（构建时自动拉取并校验 `SHASUMS256.txt`） |
 | `NODE_MIRROR` | `https://npmmirror.com/mirrors/node` | Node.js 下载源（海外环境可改为 `https://nodejs.org/dist`） |
-| `PROMPTFOO_VERSION` | `0.127.0` | Promptfoo 版本 |
+| `PROMPTFOO_VERSION` | `0.128.0` | Promptfoo 版本 |
 | `NPM_REGISTRY` | `https://registry.npmmirror.com` | npm 仓库源 |
 
 如果构建机需要通过本机代理下载 Promptfoo 的原生 prebuild（如 `better-sqlite3`），可仅在构建时传入 `--network=host` 与 `HTTP_PROXY`/`HTTPS_PROXY` 构建参数（Docker 默认不将内置代理 build-arg 持久化进最终镜像环境变量）：
@@ -28,7 +28,7 @@ docker build --pull=false \
 docker build --pull=false --network=host \
   --build-arg HTTP_PROXY=http://127.0.0.1:8118 \
   --build-arg HTTPS_PROXY=http://127.0.0.1:8118 \
-  -t agentdoctor:promptfoo-0.127.0 \
+  -t agentdoctor:promptfoo-0.128.0 \
   -t agentdoctor:latest \
   docker/agentdoctor
 ```

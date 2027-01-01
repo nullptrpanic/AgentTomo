@@ -45,5 +45,5 @@ agentkit: ## Build example Go AgentKit binary
 docker-playground: ## Build agenttomo-playground:24.04 image
 	docker build --pull=false -t agenttomo-playground:24.04 docker/playground
 
-docker-agentdoctor: ## Build agentdoctor:promptfoo-0.127.0 and agentdoctor:latest images
-	docker build --pull=false -t agentdoctor:promptfoo-0.127.0 -t agentdoctor:latest docker/agentdoctor
+docker-agentdoctor: ## Build agentdoctor:promptfoo-0.128.0 and agentdoctor:latest images
+	docker build --pull=false -t agentdoctor:promptfoo-0.128.0 -t agentdoctor:latest docker/agentdoctor
